@@ -4,7 +4,7 @@
 // --V=pre:post,... --K=iterations --Q=grid --DT=steps per second
 const { Fluid, QUALITY_GRIDS, device, run, print, flags } = ctx;
 const q = flags.Q || 'medium';
-const sim = new Fluid(device, { ...QUALITY_GRIDS[q], nBodies: 1, maxRadius: 0.065, dt: 1 / +(flags.DT || 120) });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[q], nBodies: 1, maxRadius: 0.065, dt: 1 / +(flags.DT || 120), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}) });
 const [LX, , LZ] = sim.size, g = sim.grid;
 sim.setBody(0, { pos: [LX / 2, 0.46, LZ / 2], radius: 0.065, density: +(flags.DENS || 500) }); sim.setControl(0, {});
 await run(sim, 60);
@@ -23,7 +23,7 @@ const body = await sim.read(sim.bodyBuf);
 const norms = (r) => {
   let s = 0, m = 0, nb = 0;
   for (let z = 0; z < g.nz; z++) for (let y = 0; y < g.ny; y++) for (let x = 0; x < g.nx; x++) {
-    const v = r[x + g.nx * (y + g.ny * z)]; s += v * v; m = Math.max(m, Math.abs(v));
+    const v = r[sim.sidx(x, y, z)]; s += v * v; m = Math.max(m, Math.abs(v));
     if (Math.hypot((x + 0.5) * g.dx - body[0], (y + 0.5) * g.dx - body[1], (z + 0.5) * g.dx - body[2]) < 2 * body[3]) nb += v * v;
   }
   return [Math.sqrt(s), m, Math.sqrt(nb)];

@@ -61,29 +61,38 @@ const hz = Number(query.get('hz')) || await measureHz();
 
 // Quality: the finest grid this GPU can step within the frame, then as many
 // steps per frame as still fit (up to a step of 1/120 s). The step time is
-// measured on the smallest grid and scaled by the number of cells.
+// measured on each grid in turn, from the smallest up.
 // ?q=low|medium|high|ultra and ?n=steps override the choice.
 const ORDER = ['low', 'medium', 'high', 'ultra'];
 const cellsOf = (q) => QUALITY_GRIDS[q].nx * QUALITY_GRIDS[q].ny * QUALITY_GRIDS[q].nz;
-// GPU time between two marks in one command buffer, in ms.
-const gpuClock = canTime && (() => {
-  const set = device.createQuerySet({ type: 'timestamp', count: 2 });
-  const resolved = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+// GPU time of two stretches of work in one command buffer, in ms.
+const gpuClock2 = canTime && (() => {
+  const set = device.createQuerySet({ type: 'timestamp', count: 3 });
+  const resolved = device.createBuffer({ size: 24, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
   const mark = (enc, i) => enc.beginComputePass({ timestampWrites: { querySet: set, beginningOfPassWriteIndex: i } }).end();
-  return async (work) => {
-    const out = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  return async (before, work) => {
+    const out = device.createBuffer({ size: 24, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = device.createCommandEncoder();
-    mark(enc, 0); work(enc); mark(enc, 1);
-    enc.resolveQuerySet(set, 0, 2, resolved, 0);
-    enc.copyBufferToBuffer(resolved, 0, out, 0, 16);
+    mark(enc, 0); before(enc); mark(enc, 1); work(enc); mark(enc, 2);
+    enc.resolveQuerySet(set, 0, 3, resolved, 0);
+    enc.copyBufferToBuffer(resolved, 0, out, 0, 24);
     device.queue.submit([enc.finish()]);
     await out.mapAsync(GPUMapMode.READ);
     const t = new BigInt64Array(out.getMappedRange().slice(0));
     out.destroy();
-    return Number(t[1] - t[0]) / 1e6;
+    return [Number(t[1] - t[0]) / 1e6, Number(t[2] - t[1]) / 1e6];
   };
 })();
-const stepTime = async (sim) => {
+const gpuClock = gpuClock2 && (async (work) => (await gpuClock2(() => {}, work))[1]);
+// GPU time of one step in ms, at the clock speed the GPU reaches under load.
+// A GPU lowers its clock when it is idle, and a browser can leave it idle
+// between two readings (Firefox reports results on a 100 ms timer; a Radeon
+// 760M then runs a step 2.3 times slower, and needs 75 to 100 ms of work to
+// raise the clock again). So the timed steps come straight after RAMP_MS of
+// untimed steps in the same submission. guess is a step time to size that
+// stretch with; its measured length decides whether the reading counts.
+const RAMP_MS = 250;
+const stepTime = async (sim, guess) => {
   const time = async (n) => {
     const t0 = performance.now();
     const enc = device.createCommandEncoder(); sim.step(enc, n); device.queue.submit([enc.finish()]);
@@ -92,12 +101,15 @@ const stepTime = async (sim) => {
     await sim.read(sim.fastBuf, Uint32Array);
     return performance.now() - t0;
   };
-  // The first batches run while the GPU is still raising its clock speed.
-  await time(16);
-  if (gpuClock) {
-    let t = Infinity;
-    for (let i = 0; i < 4; i++) t = Math.min(t, await gpuClock((enc) => sim.step(enc, 8)) / 8);
-    if (t > 0.01 && t < 1000) return t;
+  // First use of the pipelines.
+  await time(4);
+  if (gpuClock2) {
+    let t = guess || await gpuClock((enc) => sim.step(enc, 8)) / 8;
+    for (let i = 0; i < 4 && t > 0.01 && t < 1000; i++) {
+      const [ramp, timed] = await gpuClock2((enc) => sim.step(enc, Math.ceil(RAMP_MS / t)), (enc) => sim.step(enc, 8));
+      t = timed / 8;
+      if (ramp >= 0.8 * RAMP_MS) return t;
+    }
   }
   // Difference of two batch sizes, which removes the fixed delay a browser
   // adds before it reports the work as done. Firefox reports on a 100 ms
@@ -116,32 +128,37 @@ const doneDelay = async () => {
   return t.sort((a, b) => a - b)[1];
 };
 let quality = query.get('q');
-let sim, stepMs = 0, lowMs = 0, nSteps = Number(query.get('n')) || 0;
+let sim, stepMs = 0, nSteps = Number(query.get('n')) || 0;
 const rate = hz;
-if (!ORDER.includes(quality)) {
-  quality = null;
-  sim = makeSim('low', 1 / 120);
-  lowMs = await stepTime(sim);
-}
 const interval = 1000 / rate;
 const doneMs = await doneDelay();
 const budget = 0.55 * interval;                      // the rest of the frame is for drawing
 const nMin = Math.max(1, Math.ceil(50 / rate));      // keeps the step at 1/50 s or shorter
 const nPref = Math.max(nMin, Math.round(120 / rate));
-if (!quality) {
-  const estimate = (q) => lowMs * (cellsOf(q) / cellsOf('low')) ** 0.9;
-  quality = ORDER.findLast((q) => nMin * estimate(q) <= budget) || 'low';
-  stepMs = estimate(quality);
-  if (quality !== 'low') {
-    // Check the estimate on the grid itself, and step down once if it missed.
-    sim = makeSim(quality, 1 / (rate * nPref));
-    stepMs = await stepTime(sim);
-    if (nMin * stepMs > 1.25 * budget) { quality = ORDER[ORDER.indexOf(quality) - 1]; stepMs = estimate(quality); sim = null; }
+if (!ORDER.includes(quality)) {
+  let k = 0;
+  const say = (q) => { const g = QUALITY_GRIDS[q]; hud.textContent = `timing this GPU on ${g.nx}×${g.ny}×${g.nz} cells`; };
+  say(ORDER[0]);
+  sim = makeSim(ORDER[0], 1 / 120);
+  stepMs = await stepTime(sim);
+  while (k < ORDER.length - 1) {
+    // A step costs less per cell on a larger grid: between 0.64 and 1 times
+    // the growth in cells on the GPUs timed. The next grid is tried if the
+    // low end of that range fits the budget, and kept if its own time does.
+    const least = stepMs * (cellsOf(ORDER[k + 1]) / cellsOf(ORDER[k])) ** 0.64;
+    if (nMin * least > budget) break;
+    say(ORDER[k + 1]);
+    const next = makeSim(ORDER[k + 1], 1 / 120);
+    const ms = await stepTime(next, least);
+    if (nMin * ms > budget) break;
+    sim = next; stepMs = ms; k++;
   }
+  quality = ORDER[k];
 }
 if (!nSteps) { nSteps = nPref; while (nSteps > nMin && stepMs && nSteps * stepMs > budget) nSteps--; }
 const simDt = 1 / (rate * nSteps);
-if (!sim || sim.grid.nx !== QUALITY_GRIDS[quality].nx) sim = makeSim(quality, simDt);
+if (!sim) sim = makeSim(quality, simDt);
+else sim.reset();
 sim.setDt(simDt);
 const renderer = new Renderer(device, format, sim, RENDER_PRESETS[quality]);
 const [LX, LY, LZ] = sim.size;
