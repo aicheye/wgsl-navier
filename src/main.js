@@ -108,10 +108,10 @@ if (!query.has('hz')) {
 const camera = new OrbitCamera();
 camera.target = [LX / 2, 0.24, LZ / 2];
 camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 2.15;
-const lamp = { pos: [LX * 0.62, 1.15, LZ * 0.35], intensity: 2.4 };
+const lamp = { pos: [LX * 0.62, 1.15, LZ * 0.35], intensity: 4.5 };
 
 let scale = Number(query.get('scale')) || 1;
-const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.42 };
+const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.32 };
 
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);

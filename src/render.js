@@ -1,18 +1,33 @@
 // Draws a Fluid: coarse occupancy blocks, light rays from the lamp, the floor
 // irradiance they produce, the ray-marched view, and tone mapping.
-import { coarseWgsl, gradWgsl, photonWgsl, causticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL } from './shaders.js';
+import { coarseWgsl, gradWgsl, photonWgsl, causticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
 
 export const RENDER_PRESETS = {
-  low: { photons: [256, 128], caustic: [512, 256] },
-  medium: { photons: [384, 192], caustic: [768, 384] },
-  high: { photons: [512, 256], caustic: [1024, 512] },
-  ultra: { photons: [640, 320], caustic: [1024, 512] },
+  low: { photons: [256, 128], caustic: [256, 128] },
+  medium: { photons: [384, 192], caustic: [384, 192] },
+  high: { photons: [512, 256] },
+  ultra: { photons: [640, 320] },
 };
 
 const DEFAULTS = {
-  photons: [256, 128], caustic: [512, 256], margin: 0.35, maxFocus: 24,
-  absorption: [0.75, 0.14, 0.07], wall: 0.008, lampRadius: 0.018,
-  maxSteps: 72, maxEvents: 8,
+  // caustic: the map of the light on the floor. Its texel, 2.3 mm, is the
+  // width of the lamp's penumbra on the floor (a Gaussian of about 2 mm under
+  // 0.3 m of water with the lamp 0.65 m above the surface), so a finer map
+  // holds no more. The presets with fewer rays use a map of one texel per ray,
+  // which is two texels between neighbouring rays of one lamp point.
+  photons: [256, 128], caustic: [512, 256], margin: 0.35,
+  // Absorption per metre at 611, 549 and 464 nm, the dominant wavelengths of
+  // the display's red, green and blue. Water: Pope and Fry 1997. Glass: clear
+  // float glass, 4 pi k / wavelength with k from Rubin 1985, and its index.
+  absorption: [0.265, 0.0554, 0.0101],
+  glassAbsorption: [10.7, 5.0, 4.6], glassIndex: 1.52, wall: 0.010,
+  lampRadius: 0.018,
+  // glassEvents: faces of the glass a ray is followed over. guideHits: pairs
+  // of reflections it is followed over while it runs along a pane that water
+  // may wet (each pair is at least 26 mm of glass, so 32 pairs leave 2% of
+  // the light at most). follow: share of the light a reflection must carry
+  // to be the branch followed.
+  maxSteps: 72, maxEvents: 8, glassEvents: 12, guideHits: 32, follow: 0.1,
 };
 // Pipeline descriptors by name: ['compute' or 'render', descriptor].
 // Each descriptor is a function, so that its shader module is made when the
@@ -92,7 +107,8 @@ export class Renderer {
     this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, grad]);
     this.causticPipe = pipes.caustic;
     this.causticGroup = bind(this.causticPipe, [this.sceneBuf, this.photonBuf]);
-    this.causticVerts = (o.photons[0] - 1) * (o.photons[1] - 1) * 6;
+    // One mesh per lamp point, of every second ray each way.
+    this.causticVerts = (Math.floor(o.photons[0] / 2) - 1) * (Math.floor(o.photons[1] / 2) - 1) * 6;
     this.blurPipe = pipes.blur;
     this.blurGroup = [bind(this.blurPipe, [this.causticRaw.createView(), this.lin, this.blurBuf[0]]), bind(this.blurPipe, [this.causticTmp.createView(), this.lin, this.blurBuf[1]])];
     this.scenePipe = pipes.scene;
@@ -127,9 +143,13 @@ export class Renderer {
     u.set(view.fwd, 12); u[15] = (2 * tanY) / this.hdr.height;
     u.set(lamp.pos, 16); u[19] = lamp.intensity;
     u[20] = this.hdr.width; u[21] = this.hdr.height; u[22] = exposure;
-    // Width of the lamp's penumbra on the floor for an edge at the water surface.
+    // The Gaussian around each lamp point, as wide as it falls on the floor
+    // for a feature made at the water surface: moving the lamp by s moves
+    // such a feature by s h / (n (H - h)), with h the depth of the water and
+    // H the height of the lamp. Between 0.8 and 6 texels, which is what nine
+    // taps on this map can represent.
     const h = this.sim.opts.depth, o = this.opts;
-    const sigma = 0.5 * o.lampRadius * h / Math.max(lamp.pos[1] - h, 0.05);
+    const sigma = LAMP_POINT * o.lampRadius * h / (1.333 * Math.max(lamp.pos[1] - h, 0.05));
     const tap = Math.min(Math.max(sigma / (this.sim.size[0] / o.caustic[0]), 0.8), 6) / 2;
     this.device.queue.writeBuffer(this.sceneBuf, 0, u);
     this.device.queue.writeBuffer(this.blurBuf[0], 0, new Float32Array([tap / o.caustic[0], 0, 0, 0]));
@@ -147,7 +167,8 @@ export class Renderer {
     cp.end();
 
     const ca = encoder.beginRenderPass({ colorAttachments: [{ view: this.causticRaw.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
-    ca.setPipeline(this.causticPipe); ca.setBindGroup(0, this.causticGroup); ca.draw(this.causticVerts, 5);
+    ca.setPipeline(this.causticPipe); ca.setBindGroup(0, this.causticGroup);
+    ca.draw(this.causticVerts, 12);
     ca.end();
     [this.causticTmp, this.causticTex].forEach((t, i) => {
       const bp = encoder.beginRenderPass({ colorAttachments: [{ view: t.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }] });
@@ -156,7 +177,8 @@ export class Renderer {
     });
 
     const sp = encoder.beginRenderPass({ colorAttachments: [{ view: this.hdrView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
-    sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup); sp.draw(3);
+    sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup);
+    sp.draw(3);
     sp.end();
 
     const pp = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }], ...(timing ? { timestampWrites: { querySet: timing.querySet, endOfPassWriteIndex: timing.last } } : {}) });
