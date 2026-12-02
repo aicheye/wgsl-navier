@@ -1,0 +1,153 @@
+// Draws a Fluid: coarse occupancy blocks, light rays from the lamp, the floor
+// irradiance they produce, the ray-marched view, and tone mapping.
+import { coarseWgsl, gradWgsl, photonWgsl, causticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL } from './shaders.js';
+
+export const RENDER_PRESETS = {
+  low: { photons: [256, 128], caustic: [512, 256] },
+  medium: { photons: [384, 192], caustic: [768, 384] },
+  high: { photons: [512, 256], caustic: [1024, 512] },
+};
+
+export class Renderer {
+  constructor(device, format, sim, opts = {}) {
+    const o = this.opts = {
+      photons: [256, 128], caustic: [512, 256], margin: 0.35, maxFocus: 24,
+      absorption: [0.75, 0.14, 0.07], wall: 0.008, lampRadius: 0.018,
+      maxSteps: 72, maxEvents: 8, ...opts,
+    };
+    this.device = device; this.sim = sim; this.format = format;
+    const g = sim.grid;
+    this.coarseTex = device.createTexture({
+      size: [g.nx / 4, g.ny / 4, g.nz / 4], dimension: '3d', format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.gradTex = device.createTexture({
+      size: [g.nx, g.ny, g.nz], dimension: '3d', format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.photonBuf = device.createBuffer({ size: o.photons[0] * o.photons[1] * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const ctex = () => device.createTexture({
+      size: o.caustic, format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.causticRaw = ctex(); this.causticTmp = ctex(); this.causticTex = ctex();
+    this.blurBuf = [0, 1].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    this.sceneBuf = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.postBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.lin = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
+
+    const mod = (code, label) => {
+      const module = device.createShaderModule({ code, label });
+      module.getCompilationInfo().then((info) => {
+        for (const m of info.messages) if (m.type === 'error') console.error(`[${label}] ${m.lineNum}:${m.linePos} ${m.message}\n${code.split('\n')[m.lineNum - 1]}`);
+      });
+      return module;
+    };
+    const bind = (pipeline, entries) => device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: entries.map((r, i) => ({ binding: i, resource: r instanceof GPUBuffer ? { buffer: r } : r })),
+    });
+    const field = sim.fieldTex.createView(), coarse = this.coarseTex.createView(), grad = this.gradTex.createView();
+    this.gradPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(gradWgsl(sim, o), 'grad'), entryPoint: 'main' } });
+    this.gradGroup = bind(this.gradPipe, [field, grad]);
+
+    this.coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(coarseWgsl(sim, o), 'coarse'), entryPoint: 'main' } });
+    this.coarseGroup = bind(this.coarsePipe, [field, coarse]);
+    this.photonPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(photonWgsl(sim, o), 'photon'), entryPoint: 'main' } });
+    this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, grad]);
+
+    const cm = mod(causticWgsl(sim, o), 'caustic');
+    this.causticPipe = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: cm, entryPoint: 'vs' },
+      fragment: { module: cm, entryPoint: 'fs', targets: [{ format: 'rgba16float', blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } }] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+    });
+    this.causticGroup = bind(this.causticPipe, [this.sceneBuf, this.photonBuf]);
+    this.causticVerts = (o.photons[0] - 1) * (o.photons[1] - 1) * 6;
+
+    const bm = mod(BLUR_WGSL, 'blur');
+    this.blurPipe = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: bm, entryPoint: 'vs' },
+      fragment: { module: bm, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
+    });
+    this.blurGroup = [bind(this.blurPipe, [this.causticRaw.createView(), this.lin, this.blurBuf[0]]), bind(this.blurPipe, [this.causticTmp.createView(), this.lin, this.blurBuf[1]])];
+
+    const sm = mod(sceneWgsl(sim, o), 'scene');
+    this.scenePipe = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: sm, entryPoint: 'vs' },
+      fragment: { module: sm, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
+    });
+    this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), grad]);
+
+    const pm = mod(POST_WGSL, 'post');
+    this.postPipe = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: pm, entryPoint: 'vs' },
+      fragment: { module: pm, entryPoint: 'fs', targets: [{ format }] },
+    });
+    this.hdr = null;
+  }
+
+  // HDR target of the given size in pixels.
+  resize(w, h) {
+    w = Math.max(8, Math.round(w)); h = Math.max(8, Math.round(h));
+    if (this.hdr && this.hdr.width === w && this.hdr.height === h) return;
+    this.hdr?.destroy();
+    this.hdr = this.device.createTexture({ size: [w, h], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    this.hdrView = this.hdr.createView();
+    this.postGroup = this.device.createBindGroup({
+      layout: this.postPipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: this.hdrView }, { binding: 1, resource: this.lin }, { binding: 2, resource: { buffer: this.postBuf } }],
+    });
+  }
+
+  // view: from OrbitCamera.view(). lamp: { pos, intensity }. target: canvas view.
+  draw(encoder, view, lamp, target, outW, outH, time = 0, exposure = 1) {
+    const u = new Float32Array(24);
+    const tanY = Math.tan(view.fovY / 2), tanX = tanY * view.aspect;
+    u.set(view.camPos, 0); u[3] = time;
+    u.set(view.right, 4); u[7] = tanX;
+    u.set(view.up, 8); u[11] = tanY;
+    u.set(view.fwd, 12); u[15] = (2 * tanY) / this.hdr.height;
+    u.set(lamp.pos, 16); u[19] = lamp.intensity;
+    u[20] = this.hdr.width; u[21] = this.hdr.height; u[22] = exposure;
+    // Width of the lamp's penumbra on the floor for an edge at the water surface.
+    const h = this.sim.opts.depth, o = this.opts;
+    const sigma = 0.5 * o.lampRadius * h / Math.max(lamp.pos[1] - h, 0.05);
+    const tap = Math.min(Math.max(sigma / (this.sim.size[0] / o.caustic[0]), 0.8), 6) / 2;
+    this.device.queue.writeBuffer(this.sceneBuf, 0, u);
+    this.device.queue.writeBuffer(this.blurBuf[0], 0, new Float32Array([tap / o.caustic[0], 0, 0, 0]));
+    this.device.queue.writeBuffer(this.blurBuf[1], 0, new Float32Array([0, tap / o.caustic[1], 0, 0]));
+    this.device.queue.writeBuffer(this.postBuf, 0, new Float32Array([outW, outH, 0, 0]));
+
+    const g = this.sim.grid;
+    const cp = encoder.beginComputePass();
+    cp.setPipeline(this.coarsePipe); cp.setBindGroup(0, this.coarseGroup);
+    cp.dispatchWorkgroups(Math.ceil(g.nx / 16), Math.ceil(g.ny / 16), Math.ceil(g.nz / 16));
+    cp.setPipeline(this.gradPipe); cp.setBindGroup(0, this.gradGroup);
+    cp.dispatchWorkgroups(Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4));
+    cp.setPipeline(this.photonPipe); cp.setBindGroup(0, this.photonGroup);
+    cp.dispatchWorkgroups(Math.ceil(o.photons[0] / 8), Math.ceil(o.photons[1] / 8));
+    cp.end();
+
+    const ca = encoder.beginRenderPass({ colorAttachments: [{ view: this.causticRaw.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+    ca.setPipeline(this.causticPipe); ca.setBindGroup(0, this.causticGroup); ca.draw(this.causticVerts, 5);
+    ca.end();
+    [this.causticTmp, this.causticTex].forEach((t, i) => {
+      const bp = encoder.beginRenderPass({ colorAttachments: [{ view: t.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }] });
+      bp.setPipeline(this.blurPipe); bp.setBindGroup(0, this.blurGroup[i]); bp.draw(3);
+      bp.end();
+    });
+
+    const sp = encoder.beginRenderPass({ colorAttachments: [{ view: this.hdrView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup); sp.draw(3);
+    sp.end();
+
+    const pp = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    pp.setPipeline(this.postPipe); pp.setBindGroup(0, this.postGroup); pp.draw(3);
+    pp.end();
+  }
+}

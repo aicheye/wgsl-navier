@@ -1,0 +1,13 @@
+const sim = app.sim;
+const go = async (target, frames) => { sim.setControl(0, { target, grab: 1 }); await run(frames); };
+const tag = globalThis.tag || 'final';
+await run(90);
+await snap(`${tag}-0-rest`);
+await go([0.48, 0.5, 0.24], 30);
+await go([0.48, 0.08, 0.24], 9); await snap(`${tag}-1-plunge`);
+await go([0.48, 0.08, 0.24], 12); await snap(`${tag}-2-jet`);
+await go([0.2, 0.2, 0.3], 14); await go([0.75, 0.3, 0.15], 14); await snap(`${tag}-3-sweep`);
+sim.setControl(0, {}); await run(50); await snap(`${tag}-4-waves`);
+app.camera.pitch = 0.1; app.camera.yaw = 0.25; app.camera.dist = 1.55; app.camera.target = [0.48, 0.22, 0.24];
+app.lamp.pos = [0.2, 0.9, 0.3];
+await run(20); await snap(`${tag}-5-side`);
