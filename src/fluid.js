@@ -18,24 +18,24 @@
 //      bubble's volume constant.
 //   6. velocity is made divergence free.
 //
-// Step 5 is linear in the change of body velocity dV, so the solver carries
-// four right-hand sides through the same passes: p0, the pressure if the body
-// kept its velocity, and q_x, q_y, q_z, the pressure response to a unit change
-// of body velocity along each axis. Then p = p0 - dV . q, and Newton's law for
-// the body becomes a 3 x 3 system (M + Ma) dV = dt F_ext + (force of p0),
-// where Ma = (surface integral of q) is the added mass of the water around the
-// body in its current position. Buoyancy, added mass, wave radiation damping
-// and the pull of a cavity all come out of this one solve.
+// In step 5 the body's velocity is eliminated: the pressure force on the body
+// is G^T p, where G holds the closed face areas, so the system for p alone is
+//   (A + (dx^3 / M) G G^T) p = b,
+// symmetric and positive definite like A. Buoyancy, added mass, wave radiation
+// damping and the pull of a cavity all come out of this one solve. It is
+// solved by conjugate gradients with one multigrid cycle on A as the
+// preconditioner. Every field of the solve is one f32 per cell: the passes are
+// limited by memory traffic, not by arithmetic.
 //
-// The pressure system is solved by multigrid. A bubble is a set of cells tied
-// to each other 830 times more strongly than to the water around them, and a
-// standard coarse grid cannot represent "raise the pressure of this bubble".
-// Coarse cells therefore carry two unknowns, one for their air part and one
-// for their water part, with Galerkin coupling between them. The coarsest
-// level is solved by conjugate gradients inside a single workgroup.
+// A bubble is a set of cells tied to each other 830 times more strongly than
+// to the water around them, and a standard coarse grid cannot represent
+// "raise the pressure of this bubble". Coarse cells therefore carry two
+// unknowns, one for their air part and one for their water part, with
+// Galerkin coupling between them. The coarsest level is solved by conjugate
+// gradients inside a single workgroup.
 
 export const MAX_BODIES = 2;
-// The first solver unknown is pressure times DT_REF / dx, whatever the step
+// The solver unknown is pressure times DT_REF / dx, whatever the step
 // is, so the last solution stays a good first guess when the step changes.
 // P.pk is DT_REF / dt.
 const DT_REF = 1 / 120;
@@ -59,8 +59,8 @@ struct Params {
 struct Body {
   pos: vec3f, radius: f32,
   vel: vec3f, mass: f32,
-  force: vec3f, ma: f32,     // ma: added mass for vertical motion, kg
-  dv: vec3f, pad: f32,       // dv: change of velocity in the last solve
+  force: vec3f, pad0: f32,   // force: pressure force of the last solve, N
+  dv: vec3f, pad: f32,       // dv: change of velocity by that force
 };
 fn idx(c: vec3i) -> i32 { return c.x + ${g.nx} * (c.y + ${g.ny} * c.z); }
 fn inside(c: vec3i) -> bool { return all(c >= vec3i(0)) && all(c < IDIMS); }
@@ -309,6 +309,7 @@ const coefWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
 @group(0) @binding(5) var<storage, read_write> coef: array<vec4f>;
 @group(0) @binding(6) var<storage, read_write> velOut: array<vec4f>;
+@group(0) @binding(7) var<storage, read_write> p: array<f32>;
 fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + ${g.ny} * c.z)] >> u32(c.x & 31)) & 1u) == 1u; }
 ` + BODY_AT + CELL + /* wgsl */ `
   let f0 = phi[i];
@@ -329,85 +330,136 @@ fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + 
     sumOpen += s.x;
     var u = w[d];
     if (d == 1 && !(pin0 && isOpen(c - unit(d)) && fn_ < PIN_EPS)) { u -= P.g * P.dt; }
-    w[d] = s.x * u + (1.0 - s.x) * s.yzw[d];
+    // The fluid's velocity through the open part of the face. A closed face
+    // carries the body's velocity.
+    w[d] = select(s.yzw[d], u, s.x > 0.0);
   }
   var cls = 0.0;
   if (sumOpen == 0.0) { cls = 4.0; } else if (pin0) { cls = 3.0; } else if (open0) { cls = 2.0; } else if (f0 >= 0.5) { cls = 1.0; }
   o.w = cls;
+  // A cell outside the system holds p = 0 for its neighbours.
+  if (cls > 2.5) { p[i] = 0.0; }
   coef[i] = o;
   velOut[i] = w;
 }
 `;
 
-// Right-hand side: minus the divergence of the transported velocity.
+// ---- pressure solve ---------------------------------------------------------
+// S x = b with S = A + (dx^3 / M) G G^T. A is the pressure operator of water
+// and air. Column k of G is, per cell, the open area of the lower face minus
+// that of the upper face along axis k: the volume the body pushes out of the
+// cell per unit of its velocity, and by the same numbers the pressure force on
+// the body per unit of the cell's pressure.
+const GK = /* wgsl */ `
+// A face is cut only if its centre is within radius + dx / 2 of the body, so
+// a cell further than this from it has no cut face.
+fn nearBody(c: vec3i) -> bool {
+  if (P.nBodies == 0u) { return false; }
+  let rel = (vec3f(c) + 0.5) * DX - bodies[0].pos; let reach = bodies[0].radius + 1.5 * DX;
+  return dot(rel, rel) < reach * reach;
+}
+fn gkAt(c: vec3i) -> vec3f {
+  var gk = vec3f(0.0);
+  if (!nearBody(c)) { return gk; }
+  let xc = (vec3f(c) + 0.5) * DX;
+  for (var d = 0; d < 3; d++) {
+    var am = 1.0; var ap = 1.0;
+    if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; am = solid(x).x; }
+    if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; ap = solid(x).x; }
+    gk[d] = am - ap;
+  }
+  return gk;
+}
+`;
+// sv = (S V)[i] for cell c with coefficients cf. cgs[0].xyz holds
+// (dx^3 / M) G^T V, summed by the bodyDot pass.
+const applyS = (V) => /* wgsl */ `
+    var nbs = 0.0; var dg = 0.0;
+    if (c.x > 0) { nbs += cf.x * ${V}[i - STR.x]; dg += cf.x; }
+    if (c.y > 0) { nbs += cf.y * ${V}[i - STR.y]; dg += cf.y; }
+    if (c.z > 0) { nbs += cf.z * ${V}[i - STR.z]; dg += cf.z; }
+    if (c.x < IDIMS.x - 1) { let k = coef[i + STR.x].x; nbs += k * ${V}[i + STR.x]; dg += k; }
+    if (c.y < IDIMS.y - 1) { let k = coef[i + STR.y].y; nbs += k * ${V}[i + STR.y]; dg += k; }
+    if (c.z < IDIMS.z - 1) { let k = coef[i + STR.z].z; nbs += k * ${V}[i + STR.z]; dg += k; }
+    var sv = dg * ${V}[i] - nbs;
+    let gk = gkAt(c);
+    if (any(gk != vec3f(0.0))) { sv += dot(gk, cgs[0].xyz); }
+`;
+
+// Residual of the last step's pressure: r = b - S x, where b is minus the
+// divergence of the transported velocity.
 // Transport and the unfinished pressure solve lose or gain a little water in
 // violent motion (0.02% per plunge, up to 0.5% per second while the ball is
 // thrashed at 3 m/s). To cancel that drift the water is
 // given a uniform expansion rate proportional to the missing volume, at most
 // 1% per second.
-const rhsWgsl = (g) => head(g) + /* wgsl */ `
+const residWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> vel: array<vec4f>;
 @group(0) @binding(1) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> rhs: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> p: array<vec4f>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> r: array<f32>;
 @group(0) @binding(4) var<uniform> P: Params;
 @group(0) @binding(5) var<storage, read_write> vol: atomic<u32>;
 @group(0) @binding(6) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
-` + BODY_AT + CELL + /* wgsl */ `
-  if (coef[i].w > 2.5) { rhs[i] = vec4f(0.0); p[i] = vec4f(0.0); return; }
+@group(0) @binding(7) var<storage, read> cgs: array<vec4f, 4>;
+` + BODY_AT + GK + CELL + /* wgsl */ `
+  let cf = coef[i];
+  if (cf.w > 2.5) { r[i] = 0.0; return; }
   let total = f32(atomicLoad(&vol)) / 1024.0;
   let rate = clamp(P.volGain * (P.volTarget - total) / max(P.volTarget, 1.0), -0.01, 0.01);
-  let src = select(0.0, rate * DX, abs(coef[i].w - 1.0) < 0.5);
+  let src = select(0.0, rate * DX, abs(cf.w - 1.0) < 0.5);
+  // Flux through a face: the fluid through its open part and the body through
+  // the rest.
   let v = vel[i];
-  var div = -(v.x + v.y + v.z);
-  if (c.x < IDIMS.x - 1) { div += vel[i + STR.x].x; }
-  if (c.y < IDIMS.y - 1) { div += vel[i + STR.y].y; }
-  if (c.z < IDIMS.z - 1) { div += vel[i + STR.z].z; }
-  // Volume the body pushes out of this cell per unit of its velocity: closed
-  // area of the lower face minus closed area of the upper face, per axis.
-  var gk = vec3f(0.0);
-  if (P.nBodies > 0u) {
+  var div = 0.0;
+  if (nearBody(c)) {
     let xc = (vec3f(c) + 0.5) * DX;
     for (var d = 0; d < 3; d++) {
-      var am = 1.0; var ap = 1.0;
-      if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; am = solid(x).x; }
-      if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; ap = solid(x).x; }
-      gk[d] = am - ap;
+      if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; let s = solid(x); div -= s.x * v[d] + (1.0 - s.x) * s.yzw[d]; }
+      if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; let s = solid(x); div += s.x * vel[i + STR[d]][d] + (1.0 - s.x) * s.yzw[d]; }
     }
+  } else {
+    div = -(v.x + v.y + v.z);
+    if (c.x < IDIMS.x - 1) { div += vel[i + STR.x].x; }
+    if (c.y < IDIMS.y - 1) { div += vel[i + STR.y].y; }
+    if (c.z < IDIMS.z - 1) { div += vel[i + STR.z].z; }
   }
-  rhs[i] = vec4f((src - div) * P.pk, gk);
+` + applyS('x') + /* wgsl */ `
+  r[i] = (src - div) * P.pk - sv;
 }
 `;
 
+// After the solve: the pressure gradient changes the fluid's velocity u at
+// every open face. Two fields come out. The flux through the whole face, the
+// fluid through its open part and the body through the rest, is divergence
+// free and carries the volume fraction. Momentum transport takes u itself, so
+// the body's surface does not drag the water along it.
 const projectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> p: array<vec4f>;
-@group(0) @binding(2) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(3) var<storage, read> phi: array<f32>;
-@group(0) @binding(4) var<storage, read_write> vel: array<vec4f>;
-@group(0) @binding(5) var momTex: texture_storage_3d<rgba16float, write>;
-@group(0) @binding(6) var rhoTex: texture_storage_3d<rgba16float, write>;
-@group(0) @binding(7) var<storage, read_write> fastest: atomic<u32>;
-@group(0) @binding(8) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
-` + BODY_AT + /* wgsl */ `
-// Pressure for the body velocity the coupled solve found.
-fn pr(j: i32, dv: vec3f) -> f32 { let q = p[j]; return q.x / P.pk - dot(dv, q.yzw); }
-` + CELL + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> p: array<f32>;
+@group(0) @binding(2) var<storage, read> phi: array<f32>;
+@group(0) @binding(3) var<storage, read_write> vel: array<vec4f>;
+@group(0) @binding(4) var momTex: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(5) var rhoTex: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var<storage, read_write> fastest: atomic<u32>;
+@group(0) @binding(7) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
+` + BODY_AT + CELL + /* wgsl */ `
   var w = vel[i];
-  let cf = coef[i];
   let f0 = phi[i];
-  var dv = vec3f(0.0);
-  if (P.nBodies > 0u) { dv = bodies[0].dv; }
-  let pi = pr(i, dv);
+  let pi = p[i];
   var rho = vec3f(mix(P.rhoA, P.rhoW, clamp(f0, 0.0, 1.0)));
+  var uf = vec3f(0.0);
   for (var d = 0; d < 3; d++) {
     if (c[d] == 0) { w[d] = 0.0; continue; }
     let nb = i - STR[d];
     var xf = (vec3f(c) + 0.5) * DX; xf[d] -= 0.5 * DX;
-    // The closed part of the face moves with the body's new velocity.
-    let u = w[d] - cf[d] * (pi - pr(nb, dv)) + (1.0 - solid(xf).x) * dv[d];
-    w[d] = clamp(u, -P.vmax, P.vmax);
     rho[d] = mix(P.rhoA, P.rhoW, clamp(0.5 * (f0 + phi[nb]), 0.0, 1.0));
+    // solid() returns the body's new velocity here.
+    let s = solid(xf);
+    var u = s.yzw[d];
+    if (s.x > 0.0) { u = clamp(w[d] - (pi - p[nb]) / (P.pk * rho[d]), -P.vmax, P.vmax); }
+    uf[d] = u;
+    w[d] = s.x * u + (1.0 - s.x) * s.yzw[d];
   }
   w.w = 0.0;
   vel[i] = w;
@@ -415,29 +467,150 @@ fn pr(j: i32, dv: vec3f) -> f32 { let q = p[j]; return q.x / P.pk - dot(dv, q.yz
   // transport sub-steps.
   let sp = u32(max(abs(w.x), max(abs(w.y), abs(w.z))) * 1000.0);
   if (sp > atomicLoad(&fastest)) { atomicMax(&fastest, sp); }
-  textureStore(momTex, c, vec4f(rho * w.xyz, 0.0));
+  textureStore(momTex, c, vec4f(rho * uf, 0.0));
   textureStore(rhoTex, c, vec4f(rho, 0.0));
 }
 `;
 
-// ---- multigrid -------------------------------------------------------------
-// Every unknown is a vec4: the four right-hand sides share one matrix.
-const smoothFineWgsl = (g, color) => head(g) + /* wgsl */ `
+// (dx^3 / M) G^T v into cgs[0], summed over the cells around the body by 256
+// threads.
+const bodyDotWgsl = (g, span) => head(g) + /* wgsl */ `
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> v: array<f32>;
+@group(0) @binding(2) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
+@group(0) @binding(3) var<storage, read_write> cgs: array<vec4f, 4>;
+const SPAN = ${span};
+var<workgroup> pF: array<vec3f, 256>;
+` + BODY_AT + GK + /* wgsl */ `
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+  let B = bodies[0];
+  let lo = vec3i(floor((B.pos - B.radius) * INV_DX)) - 1;
+  var F = vec3f(0.0);
+  for (var n = i32(t); n < SPAN * SPAN * SPAN; n += 256) {
+    let c = lo + vec3i(n % SPAN, (n / SPAN) % SPAN, n / (SPAN * SPAN));
+    if (!inside(c)) { continue; }
+    F += v[idx(c)] * gkAt(c);
+  }
+  pF[t] = F;
+  workgroupBarrier();
+  if (t != 0u) { return; }
+  var sum = vec3f(0.0);
+  if (P.nBodies > 0u) {
+    for (var k = 0; k < 256; k++) { sum += pF[k]; }
+    sum *= DX * DX * DX / B.mass;
+  }
+  cgs[0] = vec4f(sum, 0.0);
+}
+`;
+
+// t = S z, and per workgroup the sums of r z, z t and z s (s = S d of the
+// last iteration), which give the step length and the next direction.
+const matvecWgsl = (g, wg) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(1) var<storage, read> rhs: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> p: array<vec4f>;
+@group(0) @binding(1) var<storage, read> z: array<f32>;
+@group(0) @binding(2) var<storage, read> r: array<f32>;
+@group(0) @binding(3) var<storage, read> s: array<f32>;
+@group(0) @binding(4) var<storage, read_write> t: array<f32>;
+@group(0) @binding(5) var<storage, read_write> part: array<vec4f>;
+@group(0) @binding(6) var<storage, read> cgs: array<vec4f, 4>;
+@group(0) @binding(7) var<uniform> P: Params;
+@group(0) @binding(8) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
+var<workgroup> ws: array<vec3f, 64>;
+` + BODY_AT + GK + /* wgsl */ `
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: vec3u) {
+  let c = vec3i(gid);
+  var acc = vec3f(0.0);
+  if (inside(c)) {
+    let i = idx(c);
+    let cf = coef[i];
+    if (cf.w > 2.5) { t[i] = 0.0; } else {
+` + applyS('z') + /* wgsl */ `
+      let zi = z[i];
+      t[i] = sv;
+      acc = vec3f(r[i] * zi, zi * sv, zi * s[i]);
+    }
+  }
+  ws[li] = acc;
+  workgroupBarrier();
+  if (li == 0u) {
+    var a = vec3f(0.0);
+    for (var k = 0; k < 64; k++) { a += ws[k]; }
+    part[wid.x + ${wg[0]}u * (wid.y + ${wg[1]}u * wid.z)] = vec4f(a, 0.0);
+  }
+}
+`;
+// Step length alpha and direction weight beta from the sums. The new
+// direction d = z + beta d_old is made conjugate to the old one explicitly
+// (beta = -z.S d_old / d_old.S d_old), which does not rely on the
+// preconditioner being exactly symmetric.
+// cgs[1] = (alpha, beta, d.S d, r.z).
+const reduceWgsl = (count, first) => /* wgsl */ `
+@group(0) @binding(0) var<storage, read> part: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> cgs: array<vec4f, 4>;
+var<workgroup> ws: array<vec3f, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_index) t: u32) {
+  var a = vec3f(0.0);
+  for (var i = i32(t); i < ${count}; i += 64) { a += part[i].xyz; }
+  ws[t] = a;
+  workgroupBarrier();
+  if (t != 0u) { return; }
+  a = vec3f(0.0);
+  for (var k = 0; k < 64; k++) { a += ws[k]; }
+  var beta = 0.0;
+  ${first ? '' : 'let old = cgs[1].z; if (old > 0.0) { beta = -a.z / old; }'}
+  let delta = a.y + beta * a.z;
+  var alpha = 0.0;
+  if (delta > 0.0) { alpha = a.x / delta; }
+  cgs[1] = vec4f(alpha, beta, delta, a.x);
+}
+`;
+// d = z + beta d, s = t + beta s, x += alpha d, r -= alpha s. The last
+// iteration of a step only needs x.
+const updateWgsl = (g, last) => head(g) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> cgs: array<vec4f, 4>;
+@group(0) @binding(1) var<storage, read> z: array<f32>;
+${last ? `@group(0) @binding(2) var<storage, read> d: array<f32>;
+@group(0) @binding(3) var<storage, read_write> x: array<f32>;` : `@group(0) @binding(2) var<storage, read> t: array<f32>;
+@group(0) @binding(3) var<storage, read_write> d: array<f32>;
+@group(0) @binding(4) var<storage, read_write> s: array<f32>;
+@group(0) @binding(5) var<storage, read_write> x: array<f32>;
+@group(0) @binding(6) var<storage, read_write> r: array<f32>;`}
+` + CELL + /* wgsl */ `
+  let k = cgs[1];
+  let dn = z[i] + k.y * d[i];
+  ${last ? 'x[i] += k.x * dn;' : 'let sn = t[i] + k.y * s[i]; d[i] = dn; s[i] = sn; x[i] += k.x * dn; r[i] -= k.x * sn;'}
+}
+`;
+
+// ---- multigrid on A, the preconditioner ---------------------------------------
+// Red-black Gauss-Seidel on u for A u = f. A cycle starts from u = 0, so its
+// first two sweeps (first = true) do not read what the last cycle left in u.
+const smoothFineWgsl = (g, color, first) => head(g) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> coef: array<vec4f>;
+@group(0) @binding(1) var<storage, read> f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> u: array<f32>;
 ` + CELL + /* wgsl */ `
   if (((c.x + c.y + c.z) & 1) != ${color}) { return; }
   let cf = coef[i];
-  if (cf.w > 2.5) { return; }
-  var s = vec4f(0.0); var dg = 0.0;
-  if (c.x > 0) { s += cf.x * p[i - STR.x]; dg += cf.x; }
-  if (c.y > 0) { s += cf.y * p[i - STR.y]; dg += cf.y; }
-  if (c.z > 0) { s += cf.z * p[i - STR.z]; dg += cf.z; }
-  if (c.x < IDIMS.x - 1) { let k = coef[i + STR.x].x; s += k * p[i + STR.x]; dg += k; }
-  if (c.y < IDIMS.y - 1) { let k = coef[i + STR.y].y; s += k * p[i + STR.y]; dg += k; }
-  if (c.z < IDIMS.z - 1) { let k = coef[i + STR.z].z; s += k * p[i + STR.z]; dg += k; }
-  if (dg > 0.0) { p[i] = (rhs[i] + s) / dg; }
+  if (cf.w > 2.5) { ${first ? 'u[i] = 0.0; ' : ''}return; }
+  var s = 0.0; var dg = 0.0;
+${first && color === 0 ? `
+  if (c.x > 0) { dg += cf.x; }
+  if (c.y > 0) { dg += cf.y; }
+  if (c.z > 0) { dg += cf.z; }
+  if (c.x < IDIMS.x - 1) { dg += coef[i + STR.x].x; }
+  if (c.y < IDIMS.y - 1) { dg += coef[i + STR.y].y; }
+  if (c.z < IDIMS.z - 1) { dg += coef[i + STR.z].z; }` : `
+  if (c.x > 0) { s += cf.x * u[i - STR.x]; dg += cf.x; }
+  if (c.y > 0) { s += cf.y * u[i - STR.y]; dg += cf.y; }
+  if (c.z > 0) { s += cf.z * u[i - STR.z]; dg += cf.z; }
+  if (c.x < IDIMS.x - 1) { let k = coef[i + STR.x].x; s += k * u[i + STR.x]; dg += k; }
+  if (c.y < IDIMS.y - 1) { let k = coef[i + STR.y].y; s += k * u[i + STR.y]; dg += k; }
+  if (c.z < IDIMS.z - 1) { let k = coef[i + STR.z].z; s += k * u[i + STR.z]; dg += k; }`}
+  if (dg > 0.0) { u[i] = (f[i] + s) / dg; }${first ? ' else { u[i] = 0.0; }' : ''}
 }
 `;
 
@@ -448,32 +621,29 @@ const smoothFineWgsl = (g, color) => head(g) + /* wgsl */ `
 //            air-air, air-water, water-air, water-water (this cell first)
 // D, two vec4 per cell: the diagonal (air, water, air-water coupling) and the
 // inverse of that 2 x 2 block (air-air, water-water, air-water).
-// Coarse vectors hold two vec4 per cell: air at [2 ci], water at [2 ci + 1].
+// Coarse vectors hold one vec2 per cell: (air, water).
 const coarseHead = (L) => /* wgsl */ `
 const CN = vec3i(${L.nx}, ${L.ny}, ${L.nz});
 const CSTR = vec3i(1, ${L.nx}, ${L.nx * L.ny});
-struct AW { a: vec4f, w: vec4f };
 fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
 `;
 // Sum of coupling times neighbour value, reading values from array X (offset OFF).
-// A neighbour's value is loaded only if something couples to it: most cells
-// hold water only, and cells in open air hold nothing.
+// A neighbour's value is loaded only if something couples to it: cells in
+// open air hold nothing.
 const offdFn = (X, off = '0', name = 'C') => /* wgsl */ `
-fn offd(c: vec3i) -> AW {
+fn offd(c: vec3i) -> vec2f {
   let ci = cix(c);
-  var ta = vec4f(0.0); var tw = vec4f(0.0);
+  var t = vec2f(0.0);
 ${[0, 1, 2].map((e) => { const a = 'xyz'[e]; return `
   if (c.${a} > 0) {
-    let k = ${name}[4 * ci + ${1 + e}]; let j = ${off} + 2 * (ci - CSTR.${a});
-    if (k.x != 0.0 || k.z != 0.0) { let va = ${X}[j]; ta += k.x * va; tw += k.z * va; }
-    if (k.y != 0.0 || k.w != 0.0) { let vw = ${X}[j + 1]; ta += k.y * vw; tw += k.w * vw; }
+    let k = ${name}[4 * ci + ${1 + e}];
+    if (any(k != vec4f(0.0))) { let v = ${X}[${off} + ci - CSTR.${a}]; t += vec2f(k.x * v.x + k.y * v.y, k.z * v.x + k.w * v.y); }
   }
   if (c.${a} < CN.${a} - 1) {
-    let k = ${name}[4 * (ci + CSTR.${a}) + ${1 + e}]; let j = ${off} + 2 * (ci + CSTR.${a});
-    if (k.x != 0.0 || k.y != 0.0) { let va = ${X}[j]; ta += k.x * va; tw += k.y * va; }
-    if (k.z != 0.0 || k.w != 0.0) { let vw = ${X}[j + 1]; ta += k.z * vw; tw += k.w * vw; }
+    let k = ${name}[4 * (ci + CSTR.${a}) + ${1 + e}];
+    if (any(k != vec4f(0.0))) { let v = ${X}[${off} + ci + CSTR.${a}]; t += vec2f(k.x * v.x + k.z * v.y, k.y * v.x + k.w * v.y); }
   }`; }).join('')}
-  return AW(ta, tw);
+  return t;
 }
 `;
 const COARSE_CELL = /* wgsl */ `
@@ -569,167 +739,159 @@ const diagWgsl = (L) => /* wgsl */ `
 const smoothCoarseWgsl = (L, color) => /* wgsl */ `
 @group(0) @binding(0) var<storage, read> C: array<vec4f>;
 @group(0) @binding(1) var<storage, read> D: array<vec4f>;
-@group(0) @binding(2) var<storage, read> f: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> x: array<vec4f>;
+@group(0) @binding(2) var<storage, read> f: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> x: array<vec2f>;
 ` + coarseHead(L) + offdFn('x') + COARSE_CELL + /* wgsl */ `
   if (((c.x + c.y + c.z) & 1) != ${color}) { return; }
   let inv = D[2 * ci + 1];
   if (inv.x == 0.0 && inv.y == 0.0) { return; }
-  let t = offd(c);
-  let ra = f[2 * ci] + t.a; let rw = f[2 * ci + 1] + t.w;
-  x[2 * ci] = inv.x * ra + inv.z * rw; x[2 * ci + 1] = inv.z * ra + inv.y * rw;
+  let rr = f[ci] + offd(c);
+  x[ci] = vec2f(inv.x * rr.x + inv.z * rr.y, inv.z * rr.x + inv.y * rr.y);
 }
 `;
 const restrictFineWgsl = (g, L) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(1) var<storage, read> rhs: array<vec4f>;
-@group(0) @binding(2) var<storage, read> p: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> fc: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> xc: array<vec4f>;
+@group(0) @binding(1) var<storage, read> f: array<f32>;
+@group(0) @binding(2) var<storage, read> u: array<f32>;
+@group(0) @binding(3) var<storage, read_write> fc: array<vec2f>;
+@group(0) @binding(4) var<storage, read_write> xc: array<vec2f>;
 const CN = vec3i(${L.nx}, ${L.ny}, ${L.nz});
 fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
 ` + COARSE_CELL + /* wgsl */ `
-  var acc: array<vec4f, 2>;
+  var acc = vec2f(0.0);
   for (var o = 0; o < 8; o++) {
     let q = 2 * c + vec3i(o & 1, (o >> 1) & 1, o >> 2); let i = idx(q);
     // The last smoothing pass solved the odd cells, so their residual is zero.
     if (((q.x + q.y + q.z) & 1) == 1) { continue; }
     let cf = coef[i]; let cl = i32(cf.w + 0.5);
     if (cl > 1) { continue; }
-    var s = vec4f(0.0); var dg = 0.0;
-    if (q.x > 0) { s += cf.x * p[i - STR.x]; dg += cf.x; }
-    if (q.y > 0) { s += cf.y * p[i - STR.y]; dg += cf.y; }
-    if (q.z > 0) { s += cf.z * p[i - STR.z]; dg += cf.z; }
-    if (q.x < IDIMS.x - 1) { let k = coef[i + STR.x].x; s += k * p[i + STR.x]; dg += k; }
-    if (q.y < IDIMS.y - 1) { let k = coef[i + STR.y].y; s += k * p[i + STR.y]; dg += k; }
-    if (q.z < IDIMS.z - 1) { let k = coef[i + STR.z].z; s += k * p[i + STR.z]; dg += k; }
-    acc[cl] += rhs[i] - (dg * p[i] - s);
+    var s = 0.0; var dg = 0.0;
+    if (q.x > 0) { s += cf.x * u[i - STR.x]; dg += cf.x; }
+    if (q.y > 0) { s += cf.y * u[i - STR.y]; dg += cf.y; }
+    if (q.z > 0) { s += cf.z * u[i - STR.z]; dg += cf.z; }
+    if (q.x < IDIMS.x - 1) { let k = coef[i + STR.x].x; s += k * u[i + STR.x]; dg += k; }
+    if (q.y < IDIMS.y - 1) { let k = coef[i + STR.y].y; s += k * u[i + STR.y]; dg += k; }
+    if (q.z < IDIMS.z - 1) { let k = coef[i + STR.z].z; s += k * u[i + STR.z]; dg += k; }
+    acc[cl] += f[i] - (dg * u[i] - s);
   }
-  fc[2 * ci] = acc[0]; fc[2 * ci + 1] = acc[1];
-  xc[2 * ci] = vec4f(0.0); xc[2 * ci + 1] = vec4f(0.0);
+  fc[ci] = acc;
+  xc[ci] = vec2f(0.0);
 }
 `;
 const restrictCoarseWgsl = (Lf, L) => /* wgsl */ `
 @group(0) @binding(0) var<storage, read> Cf: array<vec4f>;
 @group(0) @binding(1) var<storage, read> Df: array<vec4f>;
-@group(0) @binding(2) var<storage, read> ff: array<vec4f>;
-@group(0) @binding(3) var<storage, read> xf: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> fc: array<vec4f>;
-@group(0) @binding(5) var<storage, read_write> xc: array<vec4f>;
+@group(0) @binding(2) var<storage, read> ff: array<vec2f>;
+@group(0) @binding(3) var<storage, read> xf: array<vec2f>;
+@group(0) @binding(4) var<storage, read_write> fc: array<vec2f>;
+@group(0) @binding(5) var<storage, read_write> xc: array<vec2f>;
 ` + coarseHead(Lf) + offdFn('xf', '0', 'Cf') + /* wgsl */ `
 const PN = vec3i(${L.nx}, ${L.ny}, ${L.nz});
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let pc = vec3i(gid);
   if (any(pc >= PN)) { return; }
-  var aa = vec4f(0.0); var aw = vec4f(0.0);
+  var acc = vec2f(0.0);
   for (var o = 0; o < 8; o++) {
     let c = 2 * pc + vec3i(o & 1, (o >> 1) & 1, o >> 2); let ci = cix(c);
     if (((c.x + c.y + c.z) & 1) == 1) { continue; }
     let d = Df[2 * ci];
     if (d.x == 0.0 && d.y == 0.0) { continue; }
-    let va = xf[2 * ci]; let vw = xf[2 * ci + 1]; let t = offd(c);
-    aa += ff[2 * ci] - (d.x * va - d.z * vw - t.a);
-    aw += ff[2 * ci + 1] - (d.y * vw - d.z * va - t.w);
+    let v = xf[ci]; let t = offd(c);
+    acc += ff[ci] - vec2f(d.x * v.x - d.z * v.y - t.x, d.y * v.y - d.z * v.x - t.y);
   }
   let pi = pc.x + ${L.nx} * (pc.y + ${L.ny} * pc.z);
-  fc[2 * pi] = aa; fc[2 * pi + 1] = aw;
-  xc[2 * pi] = vec4f(0.0); xc[2 * pi + 1] = vec4f(0.0);
+  fc[pi] = acc;
+  xc[pi] = vec2f(0.0);
 }
 `;
 const prolongFineWgsl = (g, L) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(1) var<storage, read> xc: array<vec4f>;
-@group(0) @binding(2) var<storage, read_write> p: array<vec4f>;
+@group(0) @binding(1) var<storage, read> xc: array<vec2f>;
+@group(0) @binding(2) var<storage, read_write> u: array<f32>;
 ` + CELL + /* wgsl */ `
   let cl = i32(coef[i].w + 0.5);
   if (cl > 1) { return; }
   let h = c / 2;
-  p[i] += xc[2 * (h.x + ${L.nx} * (h.y + ${L.ny} * h.z)) + cl];
+  u[i] += xc[h.x + ${L.nx} * (h.y + ${L.ny} * h.z)][cl];
 }
 `;
 const prolongCoarseWgsl = (Lf, L) => /* wgsl */ `
-@group(0) @binding(0) var<storage, read> xc: array<vec4f>;
-@group(0) @binding(1) var<storage, read_write> xf: array<vec4f>;
+@group(0) @binding(0) var<storage, read> xc: array<vec2f>;
+@group(0) @binding(1) var<storage, read_write> xf: array<vec2f>;
 const CN = vec3i(${Lf.nx}, ${Lf.ny}, ${Lf.nz});
 fn cix(c: vec3i) -> i32 { return c.x + ${Lf.nx} * (c.y + ${Lf.ny} * c.z); }
 ` + COARSE_CELL + /* wgsl */ `
-  let h = c / 2; let hi = 2 * (h.x + ${L.nx} * (h.y + ${L.ny} * h.z));
-  xf[2 * ci] += xc[hi]; xf[2 * ci + 1] += xc[hi + 1];
+  let h = c / 2;
+  xf[ci] += xc[h.x + ${L.nx} * (h.y + ${L.ny} * h.z)];
 }
 `;
 // Conjugate gradients on the coarsest level, in one workgroup of 64 threads
 // (barriers across more threads cost five times as much on the GPU this was
-// timed on): four solves
-// with one matrix, so every scalar of the method is a vec4. S holds the
-// residual, the search direction and a work vector, two vec4 per cell each.
+// timed on). S holds the residual, the search direction and a work vector,
+// one vec2 per cell each.
 const cgWgsl = (L, iters, T) => {
   const n = L.nx * L.ny * L.nz;
   return /* wgsl */ `
 @group(0) @binding(0) var<storage, read> C: array<vec4f>;
 @group(0) @binding(1) var<storage, read> D: array<vec4f>;
-@group(0) @binding(2) var<storage, read> f: array<vec4f>;
-@group(0) @binding(3) var<storage, read_write> x: array<vec4f>;
-@group(0) @binding(4) var<storage, read_write> S: array<vec4f>;
+@group(0) @binding(2) var<storage, read> f: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> x: array<vec2f>;
+@group(0) @binding(4) var<storage, read_write> S: array<vec2f>;
 const NC = ${n};
-const PD = ${2 * n};
-const WK = ${4 * n};
+const PD = ${n};
+const WK = ${2 * n};
 ` + coarseHead(L) + offdFn('S', 'PD') + /* wgsl */ `
-var<workgroup> part: array<vec4f, ${T}>;
-var<workgroup> sA: vec4f;
-var<workgroup> sB: vec4f;
+var<workgroup> part: array<f32, ${T}>;
+var<workgroup> sA: f32;
+var<workgroup> sB: f32;
 fn cell(i: i32) -> vec3i { return vec3i(i % ${L.nx}, (i / ${L.nx}) % ${L.ny}, i / ${L.nx * L.ny}); }
-fn pre(r: vec4f, d: f32) -> vec4f { if (d > 0.0) { return r / d; } return vec4f(0.0); }
-fn total() -> vec4f { var s = vec4f(0.0); for (var k = 0; k < ${T}; k++) { s += part[k]; } return s; }
-fn ratio(a: vec4f, b: vec4f) -> vec4f { return select(vec4f(0.0), a / b, b > vec4f(1e-30)); }
+fn over(a: f32, b: f32) -> f32 { if (b > 0.0) { return a / b; } return 0.0; }
+fn pre(r: vec2f, d: vec4f) -> vec2f { return vec2f(over(r.x, d.x), over(r.y, d.y)); }
+fn total() -> f32 { var s = 0.0; for (var k = 0; k < ${T}; k++) { s += part[k]; } return s; }
+fn ratio(a: f32, b: f32) -> f32 { if (b > 1e-30) { return a / b; } return 0.0; }
 
 @compute @workgroup_size(${T})
 fn main(@builtin(local_invocation_index) t: u32) {
-  var acc = vec4f(0.0);
+  var acc = 0.0;
   for (var i = i32(t); i < NC; i += ${T}) {
-    let d = D[2 * i]; let ra = f[2 * i]; let rw = f[2 * i + 1];
-    let za = pre(ra, d.x); let zw = pre(rw, d.y);
-    x[2 * i] = vec4f(0.0); x[2 * i + 1] = vec4f(0.0);
-    S[2 * i] = ra; S[2 * i + 1] = rw;
-    S[PD + 2 * i] = za; S[PD + 2 * i + 1] = zw;
-    acc += ra * za + rw * zw;
+    let r = f[i]; let z = pre(r, D[2 * i]);
+    x[i] = vec2f(0.0);
+    S[i] = r; S[PD + i] = z;
+    acc += dot(r, z);
   }
   part[t] = acc;
   workgroupBarrier(); storageBarrier();
   if (t == 0u) { sA = total(); }
   workgroupBarrier();
   for (var it = 0; it < ${iters}; it++) {
-    acc = vec4f(0.0);
+    acc = 0.0;
     for (var i = i32(t); i < NC; i += ${T}) {
       let c = cell(i); let d = D[2 * i]; let g = d.z;
-      let pa = S[PD + 2 * i]; let pw = S[PD + 2 * i + 1]; let o = offd(c);
-      let aa = d.x * pa - g * pw - o.a; let aw = d.y * pw - g * pa - o.w;
-      S[WK + 2 * i] = aa; S[WK + 2 * i + 1] = aw;
-      acc += pa * aa + pw * aw;
+      let p = S[PD + i]; let o = offd(c);
+      let w = vec2f(d.x * p.x - g * p.y - o.x, d.y * p.y - g * p.x - o.y);
+      S[WK + i] = w;
+      acc += dot(p, w);
     }
     part[t] = acc;
     workgroupBarrier(); storageBarrier();
     if (t == 0u) { sB = ratio(sA, total()); }
     workgroupBarrier();
     let alpha = sB;
-    acc = vec4f(0.0);
+    acc = 0.0;
     for (var i = i32(t); i < NC; i += ${T}) {
-      let d = D[2 * i];
-      x[2 * i] += alpha * S[PD + 2 * i]; x[2 * i + 1] += alpha * S[PD + 2 * i + 1];
-      let ra = S[2 * i] - alpha * S[WK + 2 * i]; let rw = S[2 * i + 1] - alpha * S[WK + 2 * i + 1];
-      let za = pre(ra, d.x); let zw = pre(rw, d.y);
-      S[2 * i] = ra; S[2 * i + 1] = rw; S[WK + 2 * i] = za; S[WK + 2 * i + 1] = zw;
-      acc += ra * za + rw * zw;
+      x[i] += alpha * S[PD + i];
+      let r = S[i] - alpha * S[WK + i];
+      let z = pre(r, D[2 * i]);
+      S[i] = r; S[WK + i] = z;
+      acc += dot(r, z);
     }
     part[t] = acc;
     workgroupBarrier(); storageBarrier();
     if (t == 0u) { let s = total(); sB = ratio(s, sA); sA = s; }
     workgroupBarrier();
     let beta = sB;
-    for (var i = i32(t); i < NC; i += ${T}) {
-      S[PD + 2 * i] = S[WK + 2 * i] + beta * S[PD + 2 * i];
-      S[PD + 2 * i + 1] = S[WK + 2 * i + 1] + beta * S[PD + 2 * i + 1];
-    }
+    for (var i = i32(t); i < NC; i += ${T}) { S[PD + i] = S[WK + i] + beta * S[PD + i]; }
     storageBarrier(); workgroupBarrier();
   }
 }
@@ -744,7 +906,8 @@ struct Control {
   k_spring: f32, c_spring: f32, max_force: f32, max_speed: f32,
 };
 `;
-// Start of a step: the body moves with the velocity of the last solve.
+// Start of a step: the body moves with the velocity of the last solve, then
+// gravity and the hand act on it. The pressure force follows from the solve.
 const bodyMoveWgsl = (g) => head(g) + CONTROL + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<uniform> ctl: array<Control, ${MAX_BODIES}>;
@@ -759,55 +922,6 @@ fn main() {
   let C = ctl[0];
   if (C.reset > 0.5) { B.pos = C.reset_pos; B.vel = vec3f(0.0); B.dv = vec3f(0.0); B.force = vec3f(0.0); }
   else { B.pos += B.vel * P.dt; }
-  bodies[0] = B;
-}
-`;
-// After the pressure solve: Newton's law for the body with the added mass the
-// solve returned. Sums run over the cells around the body, 256 threads.
-const bodySolveWgsl = (g, span) => head(g) + CONTROL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> p: array<vec4f>;
-@group(0) @binding(2) var<storage, read> rhs: array<vec4f>;
-@group(0) @binding(3) var<uniform> ctl: array<Control, ${MAX_BODIES}>;
-@group(0) @binding(4) var<storage, read_write> bodies: array<Body, ${MAX_BODIES}>;
-const SPAN = ${span};
-var<workgroup> pF: array<vec3f, 256>;
-var<workgroup> pK: array<mat3x3f, 256>;
-
-fn solve3(m: mat3x3f, b: vec3f) -> vec3f {
-  let c0 = cross(m[1], m[2]); let c1 = cross(m[2], m[0]); let c2 = cross(m[0], m[1]);
-  return vec3f(dot(c0, b), dot(c1, b), dot(c2, b)) / dot(m[0], c0);
-}
-
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_index) t: u32) {
-  let B = bodies[0];
-  let lo = vec3i(floor((B.pos - B.radius) * INV_DX)) - 1;
-  var F = vec3f(0.0); var K = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
-  for (var n = i32(t); n < SPAN * SPAN * SPAN; n += 256) {
-    let c = lo + vec3i(n % SPAN, (n / SPAN) % SPAN, n / (SPAN * SPAN));
-    if (!inside(c)) { continue; }
-    let i = idx(c);
-    // rhs.yzw is the closed face area of the cell per axis, the same numbers
-    // the pressure solve used, so the force is the exact transpose.
-    let gk = rhs[i].yzw; let q = p[i];
-    F += q.x * gk;
-    K += mat3x3f(gk * q.y, gk * q.z, gk * q.w);
-  }
-  pF[t] = F; pK[t] = K;
-  workgroupBarrier();
-  if (t != 0u || P.nBodies == 0u) { return; }
-  var F0 = vec3f(0.0); var K0 = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
-  for (var k = 0; k < 256; k++) { F0 += pF[k]; K0 += pK[k]; }
-  F0 /= P.pk;
-  let C = ctl[0];
-  var nb = B;
-  // F0 is now pressure times dt / dx summed over closed face areas in cells,
-  // which is an impulse after multiplying by dx^3.
-  let V3 = DX * DX * DX;
-  // The exact matrix is symmetric. An unfinished solve leaves a small
-  // antisymmetric part, which is dropped.
-  let Ma = 0.5 * V3 * (K0 + transpose(K0));
   var Fe = vec3f(0.0, -B.mass * P.g, 0.0);
   if (C.grab > 0.5) {
     // The hand: a damped spring to the pointer, with limited strength.
@@ -816,8 +930,41 @@ fn main(@builtin(local_invocation_index) t: u32) {
     if (m > C.max_force) { Fs *= C.max_force / m; }
     Fe += Fs;
   }
-  let M = mat3x3f(vec3f(B.mass, 0.0, 0.0), vec3f(0.0, B.mass, 0.0), vec3f(0.0, 0.0, B.mass)) + Ma;
-  var v = B.vel + solve3(M, P.dt * Fe + V3 * F0);
+  B.vel += P.dt * Fe / B.mass;
+  bodies[0] = B;
+}
+`;
+// After the pressure solve: the pressure force on the body, G^T p, summed
+// over the cells around it by 256 threads, and the body's new velocity.
+const bodySolveWgsl = (g, span) => head(g) + CONTROL + /* wgsl */ `
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> p: array<f32>;
+@group(0) @binding(2) var<uniform> ctl: array<Control, ${MAX_BODIES}>;
+@group(0) @binding(3) var<storage, read_write> bodies: array<Body, ${MAX_BODIES}>;
+const SPAN = ${span};
+var<workgroup> pF: array<vec3f, 256>;
+` + BODY_AT + GK + /* wgsl */ `
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+  let B = bodies[0];
+  let lo = vec3i(floor((B.pos - B.radius) * INV_DX)) - 1;
+  var F = vec3f(0.0);
+  for (var n = i32(t); n < SPAN * SPAN * SPAN; n += 256) {
+    let c = lo + vec3i(n % SPAN, (n / SPAN) % SPAN, n / (SPAN * SPAN));
+    if (!inside(c)) { continue; }
+    F += p[idx(c)] * gkAt(c);
+  }
+  pF[t] = F;
+  workgroupBarrier();
+  if (t != 0u || P.nBodies == 0u) { return; }
+  var F0 = vec3f(0.0);
+  for (var k = 0; k < 256; k++) { F0 += pF[k]; }
+  // F0 / pk is pressure times dt / dx summed over closed face areas in cells,
+  // which is an impulse after multiplying by dx^3.
+  let impulse = DX * DX * DX * F0 / P.pk;
+  let C = ctl[0];
+  var nb = B;
+  var v = B.vel + impulse / B.mass;
   let sp = length(v);
   if (sp > C.max_speed) { v *= C.max_speed / sp; }
   // Walls: arrive exactly at the wall, then stay.
@@ -828,9 +975,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   }
   nb.dv = v - B.vel;
   nb.vel = v;
-  // Pressure force of the final field, in newtons.
-  nb.force = (V3 * F0 - Ma * nb.dv) / P.dt;
-  nb.ma = Ma[1][1];
+  nb.force = impulse / P.dt;
   bodies[0] = nb;
 }
 `;
@@ -894,7 +1039,7 @@ export class Fluid {
     const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx };
     this.size = [g.nx * g.dx, g.ny * g.dx, g.nz * g.dx];
     this.n = g.nx * g.ny * g.nz;
-    // The coupled solve carries the response fields of one body.
+    // The coupled solve has one body.
     this.nBodies = Math.min(o.nBodies, 1);
     this.thincParity = 0;
     this.phiCur = 0;
@@ -908,8 +1053,13 @@ export class Fluid {
     const words = (g.nx / 32) * g.ny * g.nz;
     this.open = buf(words * 4); this.air = buf(words * 4);
     this.coef = buf(n * 16);
-    this.p = buf(n * 16);
-    this.rhs = buf(n * 16);
+    // Pressure, and the vectors of the conjugate gradient solve: residual r,
+    // preconditioned residual z, direction d, and S z, S d.
+    this.p = buf(n * 4);
+    this.r = buf(n * 4); this.z = buf(n * 4); this.t = buf(n * 4); this.d = buf(n * 4); this.s = buf(n * 4);
+    this.groups = [Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)];
+    this.part = buf(this.groups[0] * this.groups[1] * this.groups[2] * 16);
+    this.cgs = buf(64);
     this.bodyBuf = buf(MAX_BODIES * BODY_FLOATS * 4);
     this.paramBuf = buf(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.volBuf = buf(16); this.fastBuf = buf(16);
@@ -929,11 +1079,11 @@ export class Fluid {
     while (L.nx % 2 === 0 && L.ny % 2 === 0 && L.nz % 2 === 0 && (this.levels.length === 0 || L.nx * L.ny * L.nz > o.bottomCells)) {
       L = { nx: L.nx / 2, ny: L.ny / 2, nz: L.nz / 2 };
       const m = L.nx * L.ny * L.nz;
-      L.C = buf(m * 64); L.D = buf(m * 32); L.f = buf(m * 32); L.x = buf(m * 32);
+      L.C = buf(m * 64); L.D = buf(m * 32); L.f = buf(m * 8); L.x = buf(m * 8);
       this.levels.push(L);
     }
     const bottom = this.levels.at(-1);
-    bottom.S = buf(bottom.nx * bottom.ny * bottom.nz * 6 * 16);
+    bottom.S = buf(bottom.nx * bottom.ny * bottom.nz * 3 * 8);
 
     this.bodies = new Float32Array(MAX_BODIES * BODY_FLOATS);
     this.ctl = new Float32Array(MAX_BODIES * 12);
@@ -960,7 +1110,7 @@ export class Fluid {
     const g = this.grid, o = this.opts, lv = this.levels;
     const mom = this.momTex.createView(), rho = this.rhoTex.createView();
     const P = this.paramBuf;
-    const cells = [Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)];
+    const cells = this.groups;
     const job = (pipeline, entries, count) => ({ pipeline, group: this.#bind(pipeline, entries), count });
     const J = this.jobs = {};
 
@@ -991,21 +1141,23 @@ export class Fluid {
     J.flood = [0, 1].map((k) => [job(pPack, [this.phi[k], this.air, this.volBuf], [Math.ceil(WX / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)]), fInit, fX, fZ, fY, fX, fZ]);
 
     const pc = this.#pipe(coefWgsl(g), 'coef');
-    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.vel[1], this.bodyBuf, this.coef, this.vel[0]], cells));
-    J.rhs = job(this.#pipe(rhsWgsl(g), 'rhs'), [this.vel[0], this.coef, this.rhs, this.p, P, this.volBuf, this.bodyBuf], cells);
+    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.vel[1], this.bodyBuf, this.coef, this.vel[0], this.p], cells));
+    J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs], cells);
     const pp = this.#pipe(projectWgsl(g), 'project');
-    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.coef, this.phi[k], this.vel[0], mom, rho, this.fastBuf, this.bodyBuf], cells));
+    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], mom, rho, this.fastBuf, this.bodyBuf], cells));
 
-    J.smooth0 = [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col), 'smooth0-' + col), [this.coef, this.rhs, this.p], cells));
+    // The multigrid cycle works on z with right-hand side r.
+    J.smoothFirst = [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, true), 'smooth0-first-' + col), [this.coef, this.r, this.z], cells));
+    J.smooth0 = [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, false), 'smooth0-' + col), [this.coef, this.r, this.z], cells));
     const cc = (L) => [Math.ceil(L.nx / 4), Math.ceil(L.ny / 4), Math.ceil(L.nz / 4)];
     lv.forEach((L, k) => {
       const Lf = k === 0 ? null : lv[k - 1];
       L.build = k === 0 ? job(this.#pipe(build1Wgsl(g, L), 'build1'), [this.coef, L.C], cc(L))
         : job(this.#pipe(buildNWgsl(Lf, L), 'build' + (k + 1)), [Lf.C, L.C], cc(L));
       L.diag = job(this.#pipe(diagWgsl(L), 'diag' + (k + 1)), [L.C, L.D], cc(L));
-      L.restrict = k === 0 ? job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.rhs, this.p, L.f, L.x], cc(L))
+      L.restrict = k === 0 ? job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.r, this.z, L.f, L.x], cc(L))
         : job(this.#pipe(restrictCoarseWgsl(Lf, L), 'restrict' + k), [Lf.C, Lf.D, Lf.f, Lf.x, L.f, L.x], cc(L));
-      L.prolong = k === 0 ? job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, this.p], cells)
+      L.prolong = k === 0 ? job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, this.z], cells)
         : job(this.#pipe(prolongCoarseWgsl(Lf, L), 'prolong' + k), [L.x, Lf.x], cc(Lf));
       if (k < lv.length - 1) L.smooth = [0, 1].map((col) => job(this.#pipe(smoothCoarseWgsl(L, col), `smooth${k + 1}-${col}`), [L.C, L.D, L.f, L.x], cc(L)));
       else L.cg = job(this.#pipe(cgWgsl(L, o.cgIters, o.cgThreads), 'cg'), [L.C, L.D, L.f, L.x, L.S], [1, 1, 1]);
@@ -1013,7 +1165,14 @@ export class Fluid {
 
     const span = Math.ceil(2 * o.maxRadius / g.dx) + 3;
     J.bodyMove = job(this.#pipe(bodyMoveWgsl(g), 'body-move'), [P, this.ctlBuf, this.bodyBuf, this.volBuf, this.fastBuf], [1, 1, 1]);
-    J.bodySolve = job(this.#pipe(bodySolveWgsl(g, span), 'body-solve'), [P, this.p, this.rhs, this.ctlBuf, this.bodyBuf], [1, 1, 1]);
+    J.bodySolve = job(this.#pipe(bodySolveWgsl(g, span), 'body-solve'), [P, this.p, this.ctlBuf, this.bodyBuf], [1, 1, 1]);
+    const pd = this.#pipe(bodyDotWgsl(g, span), 'body-dot');
+    J.bodyDotX = job(pd, [P, this.p, this.bodyBuf, this.cgs], [1, 1, 1]);
+    J.bodyDotZ = job(pd, [P, this.z, this.bodyBuf, this.cgs], [1, 1, 1]);
+    J.matvec = job(this.#pipe(matvecWgsl(g, cells), 'matvec'), [this.coef, this.z, this.r, this.s, this.t, this.part, this.cgs, P, this.bodyBuf], cells);
+    J.reduce = [true, false].map((first) => job(this.#pipe(reduceWgsl(cells[0] * cells[1] * cells[2], first), 'reduce'), [this.part, this.cgs], [1, 1, 1]));
+    J.update = job(this.#pipe(updateWgsl(g, false), 'update'), [this.cgs, this.z, this.t, this.d, this.s, this.p, this.r], cells);
+    J.updateLast = job(this.#pipe(updateWgsl(g, true), 'update-last'), [this.cgs, this.z, this.d, this.p], cells);
     const pf = this.#pipe(fieldWgsl(g, o.fieldCentre), 'field');
     J.field = [0, 1].map((k) => job(pf, [P, this.phi[k], this.bodyBuf, this.fieldTex.createView()], cells));
   }
@@ -1033,7 +1192,7 @@ export class Fluid {
   // volume fraction for the cell centred there.
   reset(init) {
     const g = this.grid, o = this.opts, n = this.n;
-    const phi = new Float32Array(n), p = new Float32Array(n * 4);
+    const phi = new Float32Array(n), p = new Float32Array(n);
     let total = 0;
     for (let k = 0; k < g.nz; k++) for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
       const c = i + g.nx * (j + g.ny * k);
@@ -1041,22 +1200,25 @@ export class Fluid {
       let f = Math.min(1, Math.max(0, (o.depth - y0) / g.dx));
       if (init) f = init((i + 0.5) * g.dx, (j + 0.5) * g.dx, (k + 0.5) * g.dx, f);
       phi[c] = f; total += f;
-      p[4 * c] = o.rhoW * o.g * Math.max(0, o.depth - (j + 0.5) * g.dx) * DT_REF / g.dx;
+      p[c] = o.rhoW * o.g * Math.max(0, o.depth - (j + 0.5) * g.dx) * DT_REF / g.dx;
     }
     const q = this.device.queue;
     this.volTarget = total; this.writeParams();
     this.phiCur = 0;
     q.writeBuffer(this.phi[0], 0, phi);
-    q.writeBuffer(this.p, 0, p);
+    q.writeBuffer(this.p, 0, new Float32Array(n));
     q.writeBuffer(this.vel[0], 0, new Float32Array(n * 4));
     q.writeBuffer(this.vel[1], 0, new Float32Array(n * 4));
     q.writeBuffer(this.coef, 0, new Float32Array(n * 4));
     const enc = this.device.createCommandEncoder();
     const pass = enc.beginComputePass();
+    // With zero pressure this pass only fills the momentum and density
+    // textures. The hydrostatic first guess is written after it.
     this.runJob(pass, this.jobs.project[0]);
     this.runJob(pass, this.jobs.field[0]);
     pass.end();
     q.submit([enc.finish()]);
+    q.writeBuffer(this.p, 0, p);
   }
 
   setBody(i, { pos, radius, density, vel = [0, 0, 0] }) {
@@ -1079,19 +1241,38 @@ export class Fluid {
     pass.setBindGroup(0, j.group);
     pass.dispatchWorkgroups(j.count[0], j.count[1], j.count[2]);
   }
-  // One V cycle starting at level k (-1 is the fine grid).
+  // One V cycle on A starting at level k (-1 is the fine grid, where it
+  // computes z from r). Sweeps before the coarse grid run colour 0 then 1,
+  // sweeps after it 1 then 0, which makes the cycle a symmetric operator.
   vcycle(pass, k = -1) {
-    const o = this.opts, lv = this.levels;
-    const sm = k < 0 ? this.jobs.smooth0 : lv[k].smooth;
+    const o = this.opts, lv = this.levels, J = this.jobs;
+    const sm = k < 0 ? J.smooth0 : lv[k].smooth;
     const next = lv[k + 1];
     // The restriction relies on the last pass before it being colour 1.
-    for (let s = 0; s < o.pre; s++) { this.runJob(pass, sm[0]); this.runJob(pass, sm[1]); }
+    for (let s = 0; s < Math.max(1, o.pre); s++) {
+      const a = k < 0 && s === 0 ? J.smoothFirst : sm;
+      this.runJob(pass, a[0]); this.runJob(pass, a[1]);
+    }
     this.runJob(pass, next.restrict);
     if (next.cg) this.runJob(pass, next.cg); else this.vcycle(pass, k + 1);
     this.runJob(pass, next.prolong);
-    for (let s = 0; s < o.post; s++) { this.runJob(pass, sm[0]); this.runJob(pass, sm[1]); }
+    for (let s = 0; s < o.post; s++) { this.runJob(pass, sm[1]); this.runJob(pass, sm[0]); }
   }
-  // Everything of a step before the pressure cycles, and everything after.
+  // Residual of the last pressure, r = b - S x.
+  residual(pass) {
+    this.runJob(pass, this.jobs.bodyDotX);
+    this.runJob(pass, this.jobs.resid);
+  }
+  // One iteration of preconditioned conjugate gradients.
+  iterate(pass, first, last) {
+    const J = this.jobs;
+    this.vcycle(pass);
+    this.runJob(pass, J.bodyDotZ);
+    this.runJob(pass, J.matvec);
+    this.runJob(pass, J.reduce[first ? 0 : 1]);
+    this.runJob(pass, last ? J.updateLast : J.update);
+  }
+  // Everything of a step before the pressure solve, and everything after.
   prepare(pass) {
     const J = this.jobs, o = this.opts;
     this.runJob(pass, J.bodyMove);
@@ -1102,7 +1283,6 @@ export class Fluid {
     }
     for (const j of J.flood[this.phiCur]) this.runJob(pass, j);
     this.runJob(pass, J.coef[this.phiCur]);
-    this.runJob(pass, J.rhs);
     for (const L of this.levels) this.runJob(pass, L.build);
     for (const L of this.levels) this.runJob(pass, L.diag);
   }
@@ -1126,7 +1306,8 @@ export class Fluid {
     const pass = encoder.beginComputePass();
     for (let s = 0; s < n; s++) {
       this.prepare(pass);
-      for (let c = 0; c < o.cycles; c++) this.vcycle(pass);
+      this.residual(pass);
+      for (let c = 0; c < o.cycles; c++) this.iterate(pass, c === 0, c === o.cycles - 1);
       this.finish(pass);
     }
     this.runJob(pass, this.jobs.field[this.phiCur]);

@@ -6,11 +6,12 @@ sim.setBody(0, { pos: [0.6, 0.3, 0.3], radius: 0.065, density: 500 }); sim.setCo
 await run(sim, 16, 2);
 const J = sim.jobs, lv = sim.levels, o = sim.opts;
 const groups = {
-  advect: [J.advect], thinc3: J.thinc[sim.phiCur][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], rhs: [J.rhs],
-  build: [...lv.map((L) => L.build), ...lv.map((L) => L.diag)], smooth0x2: J.smooth0, restrict0: [lv[0].restrict], prolong0: [lv[0].prolong],
+  advect: [J.advect], thinc3: J.thinc[sim.phiCur][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], resid: [J.bodyDotX, J.resid],
+  build: [...lv.map((L) => L.build), ...lv.map((L) => L.diag)], smoothFirst: J.smoothFirst, smooth0x2: J.smooth0, restrict0: [lv[0].restrict], prolong0: [lv[0].prolong],
   ...(lv[0].smooth ? { smooth1x2: lv[0].smooth } : {}), ...(lv[1] ? { restrict1: [lv[1].restrict], prolong1: [lv[1].prolong] } : {}),
   ...(lv[1]?.smooth ? { smooth2x2: lv[1].smooth } : {}),
-  cg: [lv.at(-1).cg], bodyMove: [J.bodyMove], bodySolve: [J.bodySolve], project: [J.project[sim.phiCur]], field: [J.field[sim.phiCur]],
+  cg: [lv.at(-1).cg], matvec: [J.bodyDotZ, J.matvec], reduce: [J.reduce[1]], update: [J.update], updateLast: [J.updateLast],
+  bodyMove: [J.bodyMove], bodySolve: [J.bodySolve], project: [J.project[sim.phiCur]], field: [J.field[sim.phiCur]],
 };
 const time = async (jobs, reps) => {
   const t0 = performance.now();
