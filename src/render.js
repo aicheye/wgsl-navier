@@ -9,15 +9,52 @@ export const RENDER_PRESETS = {
   ultra: { photons: [640, 320], caustic: [1024, 512] },
 };
 
+const DEFAULTS = {
+  photons: [256, 128], caustic: [512, 256], margin: 0.35, maxFocus: 24,
+  absorption: [0.75, 0.14, 0.07], wall: 0.008, lampRadius: 0.018,
+  maxSteps: 72, maxEvents: 8,
+};
+// Pipeline descriptors by name: ['compute' or 'render', descriptor].
+const pipelineDescs = (device, format, sim, o) => {
+  const mod = (code, label) => {
+    const module = device.createShaderModule({ code, label });
+    module.getCompilationInfo().then((info) => {
+      for (const m of info.messages) if (m.type === 'error') console.error(`[${label}] ${m.lineNum}:${m.linePos} ${m.message}\n${code.split('\n')[m.lineNum - 1]}`);
+    });
+    return module;
+  };
+  const compute = (code, label) => ['compute', { layout: 'auto', compute: { module: mod(code, label), entryPoint: 'main' } }];
+  const render = (module, target, primitive) => ['render', { layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [target] }, ...(primitive ? { primitive } : {}) }];
+  const add = { srcFactor: 'one', dstFactor: 'one' };
+  return {
+    grad: compute(gradWgsl(sim, o), 'grad'),
+    coarse: compute(coarseWgsl(sim, o), 'coarse'),
+    photon: compute(photonWgsl(sim, o), 'photon'),
+    caustic: render(mod(causticWgsl(sim, o), 'caustic'), { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
+    blur: render(mod(BLUR_WGSL, 'blur'), { format: 'rgba16float' }),
+    scene: render(mod(sceneWgsl(sim, o), 'scene'), { format: 'rgba16float' }),
+    post: render(mod(POST_WGSL, 'post'), { format }),
+  };
+};
+
 export class Renderer {
-  constructor(device, format, sim, opts = {}) {
-    const o = this.opts = {
-      photons: [256, 128], caustic: [512, 256], margin: 0.35, maxFocus: 24,
-      absorption: [0.75, 0.14, 0.07], wall: 0.008, lampRadius: 0.018,
-      maxSteps: 72, maxEvents: 8, ...opts,
-    };
+  // The same Renderer with its pipelines compiled off the main thread.
+  static async create(device, format, sim, opts = {}) {
+    const d = pipelineDescs(device, format, sim, { ...DEFAULTS, ...opts });
+    const keys = Object.keys(d);
+    const made = await Promise.all(keys.map((k) => d[k][0] === 'compute' ? device.createComputePipelineAsync(d[k][1]) : device.createRenderPipelineAsync(d[k][1])));
+    return new Renderer(device, format, sim, opts, Object.fromEntries(keys.map((k, i) => [k, made[i]])));
+  }
+  destroy() { for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
+
+  constructor(device, format, sim, opts = {}, pipes = null) {
+    const o = this.opts = { ...DEFAULTS, ...opts };
     this.device = device; this.sim = sim; this.format = format;
     const g = sim.grid;
+    if (!pipes) {
+      pipes = {};
+      for (const [k, [type, desc]] of Object.entries(pipelineDescs(device, format, sim, o))) pipes[k] = type === 'compute' ? device.createComputePipeline(desc) : device.createRenderPipeline(desc);
+    }
     this.coarseTex = device.createTexture({
       size: [g.nx / 4, g.ny / 4, g.nz / 4], dimension: '3d', format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
@@ -37,58 +74,26 @@ export class Renderer {
     this.postBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.lin = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
-    const mod = (code, label) => {
-      const module = device.createShaderModule({ code, label });
-      module.getCompilationInfo().then((info) => {
-        for (const m of info.messages) if (m.type === 'error') console.error(`[${label}] ${m.lineNum}:${m.linePos} ${m.message}\n${code.split('\n')[m.lineNum - 1]}`);
-      });
-      return module;
-    };
     const bind = (pipeline, entries) => device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: entries.map((r, i) => ({ binding: i, resource: r instanceof GPUBuffer ? { buffer: r } : r })),
     });
     const field = sim.fieldTex.createView(), coarse = this.coarseTex.createView(), grad = this.gradTex.createView();
-    this.gradPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(gradWgsl(sim, o), 'grad'), entryPoint: 'main' } });
+    this.gradPipe = pipes.grad;
     this.gradGroup = bind(this.gradPipe, [field, grad]);
-
-    this.coarsePipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(coarseWgsl(sim, o), 'coarse'), entryPoint: 'main' } });
+    this.coarsePipe = pipes.coarse;
     this.coarseGroup = bind(this.coarsePipe, [field, coarse]);
-    this.photonPipe = device.createComputePipeline({ layout: 'auto', compute: { module: mod(photonWgsl(sim, o), 'photon'), entryPoint: 'main' } });
+    this.photonPipe = pipes.photon;
     this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, grad]);
-
-    const cm = mod(causticWgsl(sim, o), 'caustic');
-    this.causticPipe = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: cm, entryPoint: 'vs' },
-      fragment: { module: cm, entryPoint: 'fs', targets: [{ format: 'rgba16float', blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } }] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-    });
+    this.causticPipe = pipes.caustic;
     this.causticGroup = bind(this.causticPipe, [this.sceneBuf, this.photonBuf]);
     this.causticVerts = (o.photons[0] - 1) * (o.photons[1] - 1) * 6;
-
-    const bm = mod(BLUR_WGSL, 'blur');
-    this.blurPipe = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: bm, entryPoint: 'vs' },
-      fragment: { module: bm, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
-    });
+    this.blurPipe = pipes.blur;
     this.blurGroup = [bind(this.blurPipe, [this.causticRaw.createView(), this.lin, this.blurBuf[0]]), bind(this.blurPipe, [this.causticTmp.createView(), this.lin, this.blurBuf[1]])];
-
-    const sm = mod(sceneWgsl(sim, o), 'scene');
-    this.scenePipe = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: sm, entryPoint: 'vs' },
-      fragment: { module: sm, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
-    });
+    this.scenePipe = pipes.scene;
     this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), grad]);
-
-    const pm = mod(POST_WGSL, 'post');
-    this.postPipe = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: pm, entryPoint: 'vs' },
-      fragment: { module: pm, entryPoint: 'fs', targets: [{ format }] },
-    });
+    this.postPipe = pipes.post;
+    this.resources = [this.coarseTex, this.gradTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf];
     this.hdr = null;
   }
 

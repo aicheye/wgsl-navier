@@ -1078,6 +1078,99 @@ fn phiAt(c0: vec3i) -> f32 {
 }
 `;
 
+// ---- moving the state to another grid ----------------------------------------
+// A Fluid can take over the state of another one that covers the same tank
+// with a different cell size, so the page can change resolution while the
+// water moves. Three passes run on the target grid:
+//   phi:      exact overlap of every target cell with the source cells. Inside
+//             a source cell the water is placed by the same tanh profile that
+//             the transport uses, along the axis the interface faces most. The
+//             parts of a source cell sum to its content, so volume is
+//             conserved, and the interface stays as sharp as it was.
+//   velocity: momentum over density, both interpolated at the target's faces,
+//             which is the interpolation of the velocity transport.
+//   pressure: trilinear interpolation, as the first guess of the next solve.
+const adoptHead = (g, s) => head(g) + /* wgsl */ `
+const SN = vec3i(${s.nx}, ${s.ny}, ${s.nz});
+const NS = ${s.nx};   // cells along x of the source, and of this grid
+const NT = ${g.nx};
+`;
+const adoptPhiWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+const EPS = 1e-4;
+fn sphi(c: vec3i) -> f32 { let q = clamp(c, vec3i(0), SN - 1); return src[q.x + SN.x * (q.y + SN.y * q.z)]; }
+fn lncosh(z: f32) -> f32 { let a = abs(z); return a + log(1.0 + exp(-2.0 * a)) - 0.6931472; }
+// Mean water fraction of the part of source cell u between a and b (in cell
+// widths, per axis).
+fn partOf(u: vec3i, a: vec3f, b: vec3f) -> f32 {
+  let f = sphi(u);
+  if (f < EPS || f > 1.0 - EPS) { return f; }
+  let n = vec3f(sphi(u + vec3i(1, 0, 0)) - sphi(u - vec3i(1, 0, 0)), sphi(u + vec3i(0, 1, 0)) - sphi(u - vec3i(0, 1, 0)), sphi(u + vec3i(0, 0, 1)) - sphi(u - vec3i(0, 0, 1)));
+  let m = abs(n);
+  var d = 0;
+  if (m.y >= m.x && m.y >= m.z) { d = 1; } else if (m.z >= m.x) { d = 2; }
+  let w = b[d] - a[d];
+  let e = unit(d);
+  let fm = sphi(u - e); let fp = sphi(u + e);
+  if (w > 1.0 - 1e-6 || (fp - f) * (f - fm) <= 0.0) { return f; }
+  let bt = 2.3 * m[d] / max(length(n), 1e-12) + 0.01;
+  let gam = sign(fp - fm);
+  let K = bt * (2.0 * f - 1.0) / gam;
+  let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
+  let v = 0.5 * (w + gam / bt * (lncosh(bt * (b[d] - xt)) - lncosh(bt * (a[d] - xt))));
+  return clamp(v, max(0.0, f - (1.0 - w)), min(w, f)) / w;
+}
+` + CELL + /* wgsl */ `
+  // In units of 1 / NT of a source cell, this cell spans lo to hi and source
+  // cell u spans u NT to (u + 1) NT. Integers, so the overlaps are exact.
+  let lo = c * NS; let hi = lo + NS;
+  let u0 = lo / NT; let u1 = (hi - 1) / NT;
+  var acc = 0.0;
+  for (var z = u0.z; z <= u1.z; z++) { for (var y = u0.y; y <= u1.y; y++) { for (var x = u0.x; x <= u1.x; x++) {
+    let u = vec3i(x, y, z);
+    let a = max(lo, u * NT); let b = min(hi, (u + 1) * NT);
+    let w = vec3f(b - a);
+    acc += w.x * w.y * w.z * partOf(u, vec3f(a - u * NT) / f32(NT), vec3f(b - u * NT) / f32(NT));
+  } } }
+  dst[i] = acc / f32(NS * NS * NS);
+}
+`;
+const adoptVelWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
+@group(0) @binding(0) var momTex: texture_3d<f32>;
+@group(0) @binding(1) var rhoTex: texture_3d<f32>;
+@group(0) @binding(2) var lin: sampler;
+@group(0) @binding(3) var<storage, read_write> vel: array<vec4f>;
+` + CELL + /* wgsl */ `
+  var o = vec4f(0.0);
+  for (var d = 0; d < 3; d++) {
+    if (c[d] == 0) { continue; }
+    // The face centre, and half a source cell further along d, where the
+    // source's texel for that face sits.
+    var q = vec3f(c) + 0.5; q[d] -= 0.5;
+    var tc = q / DIMS; tc[d] += 0.5 / f32(SN[d]);
+    o[d] = textureSampleLevel(momTex, lin, tc, 0.0)[d] / max(textureSampleLevel(rhoTex, lin, tc, 0.0)[d], 1e-3);
+  }
+  vel[i] = o;
+}
+`;
+const adoptPWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> src: array<f32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<f32>;
+fn sp(c: vec3i) -> f32 {
+  let q = clamp(c, vec3i(0), SN - 1);
+  return src[((q.x + q.y + q.z) & 1) * ${(s.nx * s.ny * s.nz) / 2} + (q.x >> 1u) + ${s.nx / 2} * (q.y + SN.y * q.z)];
+}
+` + CELL + /* wgsl */ `
+  let x = (vec3f(c) + 0.5) * (f32(NS) / f32(NT)) - 0.5;
+  let b = vec3i(floor(x)); let t = x - floor(x);
+  let lo = mix(mix(sp(b), sp(b + vec3i(1, 0, 0)), t.x), mix(sp(b + vec3i(0, 1, 0)), sp(b + vec3i(1, 1, 0)), t.x), t.y);
+  let hi = mix(mix(sp(b + vec3i(0, 0, 1)), sp(b + vec3i(1, 0, 1)), t.x), mix(sp(b + vec3i(0, 1, 1)), sp(b + vec3i(1, 1, 1)), t.x), t.y);
+  // The unknown is pressure times DT_REF / dx.
+  dst[sidx(c)] = mix(lo, hi, t.z) * (f32(NT) / f32(NS));
+}
+`;
+
 // One tank for every preset: 1.2 m long, 0.6 m wide, 0.6 m tall. nx must be a
 // multiple of 32. Sizes that halve many times give the multigrid a small
 // coarsest level.
@@ -1106,7 +1199,8 @@ export class Fluid {
     this.phiCur = 0;
 
     const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-    const buf = (bytes, usage = S) => device.createBuffer({ size: Math.ceil(bytes / 4) * 4, usage });
+    const res = this.resources = [];
+    const buf = (bytes, usage = S) => { const b = device.createBuffer({ size: Math.ceil(bytes / 4) * 4, usage }); res.push(b); return b; };
     const n = this.n;
     this.vel = [buf(n * 16), buf(n * 16)];
     this.phi = [buf(n * 4), buf(n * 4)];
@@ -1130,10 +1224,13 @@ export class Fluid {
     this.maxSpeed = 0;
     this.volTarget = 0;
     this.ctlBuf = buf(MAX_BODIES * 48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    const tex = () => device.createTexture({
-      size: [g.nx, g.ny, g.nz], dimension: '3d', format: 'rgba16float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
+    const tex = () => {
+      const t = device.createTexture({
+        size: [g.nx, g.ny, g.nz], dimension: '3d', format: 'rgba16float',
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      res.push(t); return t;
+    };
     this.momTex = tex(); this.rhoTex = tex(); this.fieldTex = tex();
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
@@ -1151,19 +1248,47 @@ export class Fluid {
 
     this.bodies = new Float32Array(MAX_BODIES * BODY_FLOATS);
     this.ctl = new Float32Array(MAX_BODIES * 12);
+    this.adoptJobs = new Map();
+    if (o.defer) return;
     this.#build();
     this.writeParams();
     this.reset();
   }
 
-  #pipe(code, label) {
+  // The same Fluid with its pipelines compiled off the main thread, so that
+  // making one does not stall a page that is drawing. The build runs twice:
+  // once to ask for every pipeline, and again when they exist. still: false
+  // leaves the state unset, for a Fluid that will adopt() another one's.
+  static async create(device, opts = {}, still = true) {
+    const f = new Fluid(device, { ...opts, defer: true });
+    f.pipes = new Map(); f.collecting = true;
+    f.#build();
+    const keys = [...f.pipes.keys()];
+    const made = await Promise.all(f.pipes.values());
+    keys.forEach((k, i) => f.pipes.set(k, made[i]));
+    f.collecting = false;
+    f.#build();
+    f.writeParams();
+    if (still) f.reset();
+    return f;
+  }
+  destroy() { for (const r of this.resources) r.destroy(); }
+
+  #module(code, label) {
     const module = this.device.createShaderModule({ code, label });
     module.getCompilationInfo().then((info) => {
       for (const m of info.messages) if (m.type === 'error') console.error(`[${label}] ${m.lineNum}:${m.linePos} ${m.message}\n${code.split('\n')[m.lineNum - 1]}`);
     });
-    return this.device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' }, label });
+    return { layout: 'auto', compute: { module, entryPoint: 'main' }, label };
+  }
+  #pipe(code, label) {
+    if (!this.pipes) return this.device.createComputePipeline(this.#module(code, label));
+    const key = label + code;
+    if (this.collecting && !this.pipes.has(key)) this.pipes.set(key, this.device.createComputePipelineAsync(this.#module(code, label)));
+    return this.collecting ? null : this.pipes.get(key);
   }
   #bind(pipeline, entries) {
+    if (!pipeline) return null;
     return this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: entries.map((r, i) => ({ binding: i, resource: r instanceof GPUBuffer ? { buffer: r } : r })),
@@ -1287,6 +1412,47 @@ export class Fluid {
     q.writeBuffer(this.p, 0, p);
   }
 
+  // Compiles the passes that read the state of src. Needed once per source.
+  async prepareAdopt(src) {
+    if (this.adoptJobs.has(src)) return;
+    const g = this.grid, s = src.grid, d = this.device;
+    const [pPhi, pVel, pP] = await Promise.all([[adoptPhiWgsl, 'adopt-phi'], [adoptVelWgsl, 'adopt-vel'], [adoptPWgsl, 'adopt-p']]
+      .map(([code, label]) => d.createComputePipelineAsync(this.#module(code(g, s), label))));
+    const job = (pipeline, entries) => ({ pipeline, group: this.#bind(pipeline, entries), count: this.groups });
+    this.adoptJobs.set(src, {
+      phi: [0, 1].map((k) => job(pPhi, [src.phi[k], this.phi[0]])),
+      vel: job(pVel, [src.momTex.createView(), src.rhoTex.createView(), this.sampler, this.vel[0]]),
+      p: job(pP, [src.p, this.p]),
+    });
+  }
+  // Take over the state of src as it is when the encoder's commands run.
+  adopt(encoder, src) {
+    const A = this.adoptJobs.get(src), J = this.jobs, q = this.device.queue;
+    this.volTarget = src.volTarget * this.n / src.n;
+    this.maxSpeed = src.maxSpeed;
+    this.bodies.set(src.bodies); this.ctl.set(src.ctl);
+    q.writeBuffer(this.ctlBuf, 0, this.ctl);
+    this.writeParams();
+    this.phiCur = 0;
+    encoder.copyBufferToBuffer(src.bodyBuf, 0, this.bodyBuf, 0, this.bodyBuf.size);
+    let pass = encoder.beginComputePass();
+    this.runJob(pass, A.phi[src.phiCur]);
+    // Open air, coefficients and cell kinds of the new volume fraction. The
+    // coefficient pass also writes a velocity, which the next pass replaces.
+    for (const j of J.flood[0]) this.runJob(pass, j);
+    this.runJob(pass, J.coef[0]);
+    this.runJob(pass, A.vel);
+    pass.end();
+    // With zero pressure the projection only fills the momentum and density
+    // textures and the fluxes at the body.
+    encoder.clearBuffer(this.p);
+    pass = encoder.beginComputePass();
+    this.runJob(pass, J.project[0]);
+    this.runJob(pass, J.field[0]);
+    this.runJob(pass, A.p);
+    pass.end();
+  }
+
   // Index of cell (i, j, k) in the pressure field and the solver's vectors.
   sidx(i, j, k) {
     const g = this.grid;
@@ -1364,7 +1530,8 @@ export class Fluid {
   }
 
   // Advance n steps of length dt.
-  step(encoder, n = 1) {
+  // pass: an optional descriptor for the compute pass, to time it.
+  step(encoder, n = 1, passDesc) {
     const o = this.opts;
     if (o.autoThinc) {
       // One transport pass follows speeds up to 2.9 cells per sub-step. Use
@@ -1375,7 +1542,7 @@ export class Fluid {
       const thinc = Math.min(o.maxThinc, Math.max(1, Math.ceil(speed * o.dt / (2.9 * this.grid.dx))));
       if (thinc !== o.thinc) { o.thinc = thinc; this.writeParams(); }
     }
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass(passDesc);
     for (let s = 0; s < n; s++) {
       this.prepare(pass);
       this.residual(pass);
