@@ -15,6 +15,8 @@ const DEFAULTS = {
   maxSteps: 72, maxEvents: 8,
 };
 // Pipeline descriptors by name: ['compute' or 'render', descriptor].
+// Each descriptor is a function, so that its shader module is made when the
+// pipeline is asked for.
 const pipelineDescs = (device, format, sim, o) => {
   const mod = (code, label) => {
     const module = device.createShaderModule({ code, label });
@@ -23,26 +25,29 @@ const pipelineDescs = (device, format, sim, o) => {
     });
     return module;
   };
-  const compute = (code, label) => ['compute', { layout: 'auto', compute: { module: mod(code, label), entryPoint: 'main' } }];
-  const render = (module, target, primitive) => ['render', { layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [target] }, ...(primitive ? { primitive } : {}) }];
+  const compute = (code, label) => ['compute', () => ({ layout: 'auto', compute: { module: mod(code, label), entryPoint: 'main' } })];
+  const render = (code, label, target, primitive) => ['render', () => { const module = mod(code, label); return { layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [target] }, ...(primitive ? { primitive } : {}) }; }];
   const add = { srcFactor: 'one', dstFactor: 'one' };
   return {
     grad: compute(gradWgsl(sim, o), 'grad'),
     coarse: compute(coarseWgsl(sim, o), 'coarse'),
     photon: compute(photonWgsl(sim, o), 'photon'),
-    caustic: render(mod(causticWgsl(sim, o), 'caustic'), { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
-    blur: render(mod(BLUR_WGSL, 'blur'), { format: 'rgba16float' }),
-    scene: render(mod(sceneWgsl(sim, o), 'scene'), { format: 'rgba16float' }),
-    post: render(mod(POST_WGSL, 'post'), { format }),
+    caustic: render(causticWgsl(sim, o), 'caustic', { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
+    blur: render(BLUR_WGSL, 'blur', { format: 'rgba16float' }),
+    scene: render(sceneWgsl(sim, o), 'scene', { format: 'rgba16float' }),
+    post: render(POST_WGSL, 'post', { format }),
   };
 };
 
 export class Renderer {
   // The same Renderer with its pipelines compiled off the main thread.
-  static async create(device, format, sim, opts = {}) {
+  // gentle: one pipeline at a time (see Fluid.create).
+  static async create(device, format, sim, opts = {}, gentle = false) {
     const d = pipelineDescs(device, format, sim, { ...DEFAULTS, ...opts });
-    const keys = Object.keys(d);
-    const made = await Promise.all(keys.map((k) => d[k][0] === 'compute' ? device.createComputePipelineAsync(d[k][1]) : device.createRenderPipelineAsync(d[k][1])));
+    const keys = Object.keys(d), made = [];
+    const make = (k) => d[k][0] === 'compute' ? device.createComputePipelineAsync(d[k][1]()) : device.createRenderPipelineAsync(d[k][1]());
+    if (gentle) for (const k of keys) made.push(await make(k));
+    else made.push(...await Promise.all(keys.map(make)));
     return new Renderer(device, format, sim, opts, Object.fromEntries(keys.map((k, i) => [k, made[i]])));
   }
   destroy() { for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
@@ -53,7 +58,7 @@ export class Renderer {
     const g = sim.grid;
     if (!pipes) {
       pipes = {};
-      for (const [k, [type, desc]] of Object.entries(pipelineDescs(device, format, sim, o))) pipes[k] = type === 'compute' ? device.createComputePipeline(desc) : device.createRenderPipeline(desc);
+      for (const [k, [type, desc]] of Object.entries(pipelineDescs(device, format, sim, o))) pipes[k] = type === 'compute' ? device.createComputePipeline(desc()) : device.createRenderPipeline(desc());
     }
     this.coarseTex = device.createTexture({
       size: [g.nx / 4, g.ny / 4, g.nz / 4], dimension: '3d', format: 'rgba16float',
@@ -111,7 +116,9 @@ export class Renderer {
   }
 
   // view: from OrbitCamera.view(). lamp: { pos, intensity }. target: canvas view.
-  draw(encoder, view, lamp, target, outW, outH, time = 0, exposure = 1) {
+  // timing: { querySet, first, last } writes a GPU timestamp at the start of
+  // the first pass and at the end of the last one.
+  draw(encoder, view, lamp, target, outW, outH, time = 0, exposure = 1, timing = null) {
     const u = new Float32Array(24);
     const tanY = Math.tan(view.fovY / 2), tanX = tanY * view.aspect;
     u.set(view.camPos, 0); u[3] = time;
@@ -130,7 +137,7 @@ export class Renderer {
     this.device.queue.writeBuffer(this.postBuf, 0, new Float32Array([outW, outH, 0, 0]));
 
     const g = this.sim.grid;
-    const cp = encoder.beginComputePass();
+    const cp = encoder.beginComputePass(timing ? { timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: timing.first } } : undefined);
     cp.setPipeline(this.coarsePipe); cp.setBindGroup(0, this.coarseGroup);
     cp.dispatchWorkgroups(Math.ceil(g.nx / 16), Math.ceil(g.ny / 16), Math.ceil(g.nz / 16));
     cp.setPipeline(this.gradPipe); cp.setBindGroup(0, this.gradGroup);
@@ -152,7 +159,7 @@ export class Renderer {
     sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup); sp.draw(3);
     sp.end();
 
-    const pp = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    const pp = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }], ...(timing ? { timestampWrites: { querySet: timing.querySet, endOfPassWriteIndex: timing.last } } : {}) });
     pp.setPipeline(this.postPipe); pp.setBindGroup(0, this.postGroup); pp.draw(3);
     pp.end();
   }

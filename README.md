@@ -19,11 +19,11 @@ the lamp. Drag anywhere else to
 orbit, and scroll or pinch to zoom.
 
 URL options: `?q=low|medium|high|ultra` fixes the grid, `?hz=120` the refresh
-rate, `?scale=0.5` the render resolution and `?n=2` the steps per refresh of
-the display-paced loop. `?cap` and `?free` choose the loop, `?depth=2` sets how
-many frames the free loop keeps in flight, `?fresh` ignores the grid kept from
-the last visit, `?notime` switches GPU timestamps off, `?r=0.05` sets the ball
-radius in metres.
+rate, `?scale=0.5` the render resolution and `?n=2` the steps per frame.
+`?free` runs the loop free of the display, `?depth=2` sets how many frames
+that loop keeps in flight, `?fresh` ignores the grid kept from the last visit,
+`?notime` switches GPU timestamps off, `?r=0.05` sets the ball radius in
+metres.
 
 The project's goals and rules are in `CLAUDE.md`.
 
@@ -65,7 +65,14 @@ Simulation (`src/fluid.js`), all in compute shaders:
   even x + y + z, then the odd ones), so a red-black sweep writes a dense
   half of the array. A two-bit map marks each cell as open air, plain water,
   other, or inside the ball. A plain water cell has six equal coefficients,
-  so it loads none.
+  so it loads none. The coarse levels have the same map: a coarse cell made
+  only of plain cells has one unknown and the coefficient 2^level / rhoW.
+  The transport leaves rounding errors of 1e-7 in the volume fraction of full
+  cells, so a face counts as full of water from 1 - 1e-4 on.
+- Momentum and density go to the velocity transport through 16-bit float
+  textures, which the GPU can interpolate. Both are rounded to the nearest
+  16-bit value in the shader, and the momentum is made from the rounded
+  density.
 - The resolution changes while the water moves. A second grid of another
   cell size takes over the running state in three compute passes. Volume
   fraction: the exact overlap of every new cell with the old cells, with the
@@ -105,11 +112,17 @@ not come from the equations.
   residual (about 6% of the starting one in a fast drag).
 - A change of grid interpolates velocity, which does not conserve momentum
   exactly (the velocity transport has the same property).
-- The page's choice of grid uses numbers that are not physics: a step may
-  take 55% of a refresh, a grid is left at 1.1 times that, a grid's first
-  250 ms of readings are not used, a grid is judged after 5 s, and before
-  two grids have been compared the larger one is assumed to cost at least
-  (cells ratio)^0.64 as much. The rules are in `src/main.js`.
+- A face whose water fraction is within 1e-4 of 1 gets the density of water,
+  an error of at most 0.01% there. 1e-4 is also where the transport stops
+  looking for an interface in a cell.
+- The velocity transport reads momentum and density with 11 significant
+  bits (16-bit floats), rounded to nearest: a relative error of up to 2.4e-4
+  per step without a preferred sign.
+- The page's rules use numbers that are not physics: it starts on
+  128×64×64, a frame's steps may take 80% of the frame, 45 frames a second
+  is the least it accepts before it takes a smaller grid, a grid is judged
+  after 5 s, and a larger grid is taken when its predicted step fits in 55%
+  of a refresh. The rules are in `src/main.js`.
 - No surface tension and no viscosity beyond the numerical one.
 - Drawing: the surface is the 0.5 level of the volume fraction after a
   3-point smoothing, the brightness of focused light is capped at 24 times
@@ -122,60 +135,76 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 
 | grid | cells | cell size | one simulation step |
 | --- | --- | --- | --- |
-| low | 64×32×32 | 1.88 cm | 1.8 ms |
-| medium | 96×48×48 | 1.25 cm | 4.1 ms |
+| low | 64×32×32 | 1.88 cm | 1.9 ms |
+| medium | 96×48×48 | 1.25 cm | 4.4 ms |
 | high | 128×64×64 | 0.94 cm | 9.5 ms |
-| ultra | 160×80×80 | 0.75 cm | 18.3 ms |
+| ultra | 160×80×80 | 0.75 cm | 17.2 ms |
 
-Two commits earlier the same steps took 2.6, 7.0, 17.4 and 31.9 ms. In a fast
-drag the residual of the pressure system falls to 0.18, 0.056 and 0.011 of its
-start after one, two and three iterations on the medium grid (0.13, 0.064,
-0.019 on high), at 1.4 ms and 3.2 ms per iteration.
+Those are steps of 1/120 s in still water, where every water cell is plain.
+The commit before this one reached them only in still water: once the water
+moved, rounding in the volume fraction left no cell plain, and a step on the
+high grid took 9.7 to 9.9 ms while the ball was dragged. It now takes 7.8 to
+9.2 ms in the same drag (`tools/f-motion.js`). The time rises during a long
+violent drag, because the water fills with cells that hold some air: after
+20 s of it one water cell in five is still plain (`tools/f-kinds.js`). In a
+fast drag the residual of the pressure system falls to 0.15, 0.064 and 0.018
+of its start after one, two and three iterations on the high grid.
+
+Tried and measured without gain (`tools/f-guess.js`, `tools/f-conv.js`): one
+iteration instead of two from a better first guess (the last two pressures
+extrapolated, or the combination of the last two or three that is closest to
+the solution in the energy norm) leaves 2 to 18 times the residual that two
+iterations leave. Trilinear instead of constant interpolation between the
+multigrid levels leaves the residual per iteration unchanged.
 
 The page measures nothing before its first frame. It starts on the grid it
-settled on at the last visit (the smallest on a first visit), 0.39 s after
-navigation in Chromium on this GPU and 0.2 s in Firefox; 0.19 s and 0.04 s of
-that is the browser creating the GPU device. While it runs it reads the GPU
-time of its own steps from timestamp queries and keeps the finest grid whose
-step fits in 55% of a refresh. A larger grid is built beside the running one
-with pipelines compiled off the main thread, timed on the running state, and
-then takes the water over. Chromium on this GPU at 60 Hz, first visit: the
-low grid at 0.39 s, the medium grid 1.4 to 1.7 s after navigation (1 s of
-that is the wait for 60 frames to read the refresh rate, on a first visit
-only), the high grid timed at 9.7 to 10.7 ms against a budget of 9.2 ms and
-not taken.
+ran at the last visit, 128×64×64 on a first visit: 0.26 s after navigation in
+Chromium and 0.25 to 0.30 s in Firefox on this GPU. It reads the GPU time of
+its own steps and drawing from timestamp queries while it runs. The loop is
+paced by the display and draws a frame every m-th refresh, where m is the
+smallest number for which the steps fit in 80% of the frame.
 
-The loop runs free: one step and one drawing, again as soon as the GPU has
-finished. The step length is the measured loop time, so simulated time is
-real time, and the frame rate shown is real throughput. Drawn at 1280×720 on
-this GPU that is the medium grid at 166 to 177 fps, the high grid at 75 fps
-(`?q=high`) and the low grid at 380 fps. The display shows the newest frame
-at each refresh, so extra loops shorten the time step and the input delay but
-are not extra pictures.
+- Chromium, 60 Hz, 1280×720: 128×64×64 at 60 frames a second and full
+  resolution. A step of 1/60 s takes 8.4 to 8.7 ms, the drawing 1.8 ms.
+- Chromium with `?free` (loop not paced by the display): 112 to 116 loops a
+  second on 128×64×64, a step 6.5 ms. The commit before reached 75.
+- Firefox 161 in a visible 2880×1750 window on a 120 Hz compositor without a
+  screen: 128×64×64 at 57 to 60 frames a second (m = 2) and 90% resolution.
+  A step takes 8.4 to 10.8 ms, the drawing 4.2 to 4.7 ms at full resolution.
+  The commit before ended on 64×32×32 there.
 
-Firefox reports finished GPU work on a 100 ms timer, so there the loop is
-paced by the display's frames instead. Firefox 161 in a visible 2880×1750
-window on a 120 Hz compositor without a screen: first frame 0.2 s after
-navigation, medium grid from 0.75 s. Its step then takes 4.4 to 6.3 ms
-against a budget of 4.6 ms, and after 19 to 24 s the page returns to the low
-grid, which holds 120 fps at full resolution. That result is kept for a day.
+The grid changes only if the device cannot hold 45 frames a second on it at
+the lowest drawing resolution, or if the next grid's predicted step fits in
+55% of a refresh. The new grid is built beside the running one with its
+pipelines compiled one at a time, and takes over the moving water. A change
+made by hand between the high grid and the medium or low one (`tools/switch.mjs`,
+Chromium, 60 Hz) costs no missed refresh: the longest frame stays 17 ms.
+
+The refresh rate is read from the frames the browser offers while the
+pipelines compile, before anything is drawn, and moved to a standard rate
+within 4%. Firefox read 120 Hz in three of three runs. Later readings can
+only raise it.
 
 This GPU runs a step 1.5 times slower for the first 2.2 to 2.9 s of load:
-its memory clock stays at 1600 MHz and then rises to 2800 MHz. The grid
-rules wait 5 s before they judge a grid for that reason.
+its memory clock stays at 1600 MHz and then rises to 2800 MHz.
 
 Checks (`npm test`, more in `tools/`):
 
 - Still water stays still: speeds below 0.04 mm/s, volume constant to
-  0.0002%.
-- First sloshing mode: period 1.4487 s against 1.4448 s analytic, amplitude
-  1.004 of initial after six periods. With a step of 1/60 s: 1.4485 s and
-  0.989.
+  0.0007%.
+- First sloshing mode: period 1.4487 s against 1.4448 s analytic. The wave
+  loses 2.0% of its amplitude in three periods (2.3% with a step of 1/60 s,
+  2.4% on the medium grid). Earlier versions of this file reported 0.4% gain
+  instead. That number was two rounding errors cancelling: this GPU rounds
+  towards zero when it stores into a 16-bit float texture, which shrank the
+  momentum by 2.4e-4 per step on average and the density of water (998
+  stored as 997.5) by 5e-4, and velocity is their ratio. Both are now
+  rounded to nearest in the shader.
 - Added mass of a submerged sphere, from Newton's law: the ball is pushed
   with a known force in still water without gravity, and its acceleration
   gives the mass that moves with it. With the solve converged: 1.009, 0.994
   and 1.002 times the potential-flow value (2/3) pi rho R^3 on the low,
-  medium and high grids. With the two iterations the page runs: 1.016, 1.019
+  medium and high grids. With the two iterations the page runs: 1.017, 1.020
   and 1.027. No added-mass constant exists in the code.
 - A ball dropped onto the water: the heights of its first three bobs agree
   to 3 mm between steps of 1/120 s and 1/60 s and between the low and medium
@@ -185,7 +214,8 @@ Checks (`npm test`, more in `tools/`):
   combinations of grid and time step after 3 s. With a step of 1/60 s on the
   medium grid the water volume is 0.16% low at that point.
 - Changing the grid (`tools/f-adopt.js`): the water volume is the same to
-  seven digits before and after a change (259.1991 l). Still water carried
+  seven digits before and after a change (259.2013 l), and grows by 0.005%
+  over six changes and the 720 steps between them. Still water carried
   through six changes gains speeds of at most 0.6 mm/s per change. A
   sloshing wave carried low, medium, high, medium, low keeps periods of
   1.442 to 1.452 s (1.4485 s without changes). A dragged ball carried
@@ -200,17 +230,14 @@ Checks (`npm test`, more in `tools/`):
 - A sphere of exactly the water's density drifts upward at 0.13 m/s² on the
   low grid (0.03 on high): the sphere's volume on the grid differs from the
   exact one by 2%.
+- 128×64×64 at more than 100 frames a second is reached only in Chromium's
+  free loop at 1280×720 on this GPU. Paced by a 120 Hz display it would need
+  a step and a drawing in 8.3 ms together; the step alone takes 6.5 to 9 ms.
 - Firefox was tested on a compositor without a screen, not on a physical
   display. A page opened in a background tab starts when it is shown.
-- Firefox offers frames only as fast as the GPU finishes them, so the
-  display's refresh rate cannot be read there under load. On a first visit
-  the page draws at half resolution for its first 60 frames to read it.
-- Without GPU timestamps the step time is taken from the loop time with one
-  and with two steps per frame, and a larger grid is tried without being
-  timed first. This path was tested only with `?notime` in Chromium. The
-  display-paced loop without timestamps keeps its starting grid.
-- A grid at the edge of the budget can be taken and left again once (the
-  medium grid in Firefox on this GPU, for about 20 s).
+- Without GPU timestamps the display-paced loop cannot time its steps. It
+  then only lowers the frame rate (m) or the grid when refreshes are missed.
+  This path was tested only with `?notime` in Chromium.
 - The phone was not tested on this version.
 - `src/waves` and `tools/waves` hold an earlier spectral wave solver that the
   page no longer uses.
