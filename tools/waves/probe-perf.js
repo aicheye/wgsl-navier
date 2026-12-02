@@ -1,0 +1,20 @@
+// GPU time per frame, split into simulation and rendering.
+const { sim, renderer, device, camera, scene } = app;
+const time = async (fn, n) => { await device.queue.onSubmittedWorkDone(); const t0 = performance.now(); for (let i = 0; i < n; i++) fn(); await device.queue.onSubmittedWorkDone(); return (performance.now() - t0) / n; };
+sim.setControl(0, { target: [3.5, 0, 1.2], grab: 1 });
+await run(60);
+const out = {};
+out.res = renderer.width + 'x' + renderer.height;
+out.full = await time(() => app.frame(1 / 60), 120);
+out.simOnly4 = await time(() => { const e = device.createCommandEncoder(); sim.step(e, 4); device.queue.submit([e.finish()]); }, 120);
+const view = camera.view(renderer.width / renderer.height);
+out.renderOnly = await time(() => { const e = device.createCommandEncoder(); renderer.draw(e, view, scene, 0, 0); device.queue.submit([e.finish()]); }, 120);
+const o = renderer.opts; const s0 = o.slices;
+o.slices = 1; renderer._causticTargets();
+out.render1slice = await time(() => { const e = device.createCommandEncoder(); renderer.draw(e, view, scene, 0, 0); device.queue.submit([e.finish()]); }, 120);
+o.slices = s0; renderer._causticTargets();
+const r0 = o.raySteps; o.raySteps = 0;
+out.renderNoRays = await time(() => { const e = device.createCommandEncoder(); renderer.draw(e, view, scene, 0, 0); device.queue.submit([e.finish()]); }, 120);
+o.raySteps = r0;
+for (const k in out) if (typeof out[k] === 'number') out[k] = +out[k].toFixed(2);
+return out;

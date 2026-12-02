@@ -1,0 +1,526 @@
+// Page wiring: device, quality choice, input, frame loop.
+import { Fluid, QUALITY_GRIDS } from './fluid.js';
+import { Renderer, RENDER_PRESETS } from './render.js';
+import { OrbitCamera, v3 } from './camera.js';
+
+const canvas = document.getElementById('c');
+const hud = document.getElementById('hud');
+const msg = document.getElementById('msg');
+const query = new URLSearchParams(location.search);
+const fail = (text) => { msg.style.display = 'flex'; msg.textContent = text; throw new Error(text); };
+
+if (!navigator.gpu) {
+  // Firefox ships WebGPU switched off on Linux and Android.
+  fail(/Firefox/.test(navigator.userAgent)
+    ? 'WebGPU is switched off in this Firefox. Open about:config, set dom.webgpu.enabled to true, then reload.'
+    : 'This page needs WebGPU. Try a current Chrome, Edge or Safari.');
+}
+const marks = [['script', Math.round(performance.now())]];
+const mark = (name) => marks.push([name, Math.round(performance.now())]);
+const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+if (!adapter) fail('WebGPU is available but no graphics adapter was found.');
+// GPU timestamps give the time of a step directly. Without them it is taken
+// from the times at which the browser reports submitted work as done.
+const canTime = adapter.features.has('timestamp-query') && !query.has('notime');
+const device = await adapter.requestDevice({ requiredFeatures: canTime ? ['timestamp-query'] : [] });
+device.addEventListener('uncapturederror', (e) => console.error('GPU error:', e.error.message));
+const context = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+context.configure({ device, format, alphaMode: 'opaque' });
+mark('device');
+
+
+// Frame times the browser offers before the first frame is drawn. With no GPU
+// work in the way they are one refresh apart.
+const early = [];
+let started = false;
+const collectEarly = (now) => { if (!started) { early.push(now); requestAnimationFrame(collectEarly); } };
+requestAnimationFrame(collectEarly);
+
+const BALL = { radius: Number(query.get('r')) || 0.065, density: 500 };
+const ORDER = ['low', 'medium', 'high', 'ultra'];
+const cellsOf = (k) => { const g = QUALITY_GRIDS[ORDER[k]]; return g.nx * g.ny * g.nz; };
+// A grid and its renderer, with pipelines compiled off the main thread. still:
+// it starts as still water with the ball above it. Otherwise its state is
+// unset, and it takes over the running grid's state before its first step.
+// gentle: the pipelines are compiled one at a time, for a build beside a
+// running grid.
+const build = async (k, still, gentle = false) => {
+  const sim = await Fluid.create(device, { ...QUALITY_GRIDS[ORDER[k]], autoThinc: true, nBodies: 1, maxRadius: BALL.radius, ...(query.has('fc') ? { fieldCentre: Number(query.get('fc')) } : {}) }, still, gentle);
+  if (still) {
+    const [lx, , lz] = sim.size;
+    sim.setBody(0, { pos: [lx * 0.5, 0.5, lz * 0.5], radius: BALL.radius, density: BALL.density });
+    sim.setControl(0, {});
+  }
+  return { k, sim, renderer: await Renderer.create(device, format, sim, RENDER_PRESETS[ORDER[k]], gentle) };
+};
+
+// Nothing is measured before the first frame. The page starts on the grid it
+// ran last time. On a first visit that is 128 x 64 x 64, the smallest grid
+// on which splashes and bubbles are resolved. The grid changes only if the
+// device cannot hold 45 frames a second on it, or has time to spare for the
+// next one. ?q=low|medium|high|ultra fixes the grid, ?hz= the refresh rate,
+// and ?n= the steps per frame of the display-paced loop.
+const STORE = 'navier2';
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch { /* storage is off */ }
+const fixed = ORDER.includes(query.get('q'));
+let hz = Number(query.get('hz')) || (saved.hz >= 24 && saved.hz <= 360 ? saved.hz : 60);
+let cur = await build(fixed ? ORDER.indexOf(query.get('q')) : (Number.isInteger(saved.k) && saved.k >= 0 && saved.k < ORDER.length && !query.has('fresh') ? saved.k : 2), true);
+mark('built ' + ORDER[cur.k]);
+let { sim, renderer } = cur;
+let stepMs = 0, nSteps = Number(query.get('n')) || 1;
+const [LX, LY, LZ] = sim.size;
+
+// The display's refresh rate, from the frame times the browser offers. A
+// frame the page was late for spans two refreshes or more, and frames can
+// arrive unevenly, so the rate is the mean of the frame times within 30% of
+// their median. The mean is needed because Firefox rounds frame times to
+// 1 ms. The result is moved to a standard rate if one is within 4%.
+// The first reading uses the frames offered while the pipelines were being
+// compiled, before anything was drawn, and replaces the rate kept from the
+// last visit. It is used only if six in ten of those frames were that evenly
+// spaced (headless Chromium offers them in bursts). Later readings use 60 frames each and can
+// only raise the rate: Firefox offers frames only as fast as the GPU finishes
+// them, so under load a reading can be too low but not too high.
+const RATES = [24, 30, 48, 50, 60, 72, 75, 85, 90, 100, 120, 144, 165, 180, 200, 240, 300, 360];
+const snapHz = (v) => { const r = RATES.reduce((a, b) => (Math.abs(b - v) < Math.abs(a - v) ? b : a)); return Math.abs(r - v) <= 0.04 * r ? r : Math.round(v); };
+let hzKnown = query.has('hz');
+if (!query.has('hz')) {
+  let t = early, first = true;
+  const seen = (now) => {
+    t.push(now);
+    if (t.length >= 61 || (first && started && t.length >= 7)) {
+      const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b);
+      const mid = d[d.length >> 1], near = d.filter((v) => v > 0.7 * mid && v < 1.3 * mid);
+      const v = snapHz(Math.min(360, Math.max(24, 1000 * near.length / near.reduce((a, b) => a + b, 0))));
+      const quiet = first && t.length < 61, even = near.length >= 0.6 * d.length;
+      if (quiet ? even : v > hz || !(saved.hz > 0 || hzKnown)) hz = v;
+      if (!quiet || even) hzKnown = true;
+      first = false;
+      t = [];
+    }
+    requestAnimationFrame(seen);
+  };
+  requestAnimationFrame(seen);
+}
+
+const camera = new OrbitCamera();
+camera.target = [LX / 2, 0.24, LZ / 2];
+camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 2.15;
+const lamp = { pos: [LX * 0.62, 1.15, LZ * 0.35], intensity: 2.4 };
+
+let scale = Number(query.get('scale')) || 1;
+const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.42 };
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(2, Math.round(canvas.clientWidth * dpr)), h = Math.max(2, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  renderer.resize(w * scale, h * scale);
+}
+
+// On a narrow screen the camera backs away so the tank still fits.
+const viewFor = (aspect) => {
+  const d = camera.dist;
+  camera.dist = d * Math.max(1, 1.1 / aspect);
+  const v = camera.view(aspect);
+  camera.dist = d;
+  return v;
+};
+
+// ---- input ------------------------------------------------------------------
+const pointers = new Map();
+let pinch = 0;
+const rayAt = (e) => {
+  const r = canvas.getBoundingClientRect();
+  const view = viewFor(r.width / r.height);
+  return { view, ray: camera.ray(view, ((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2) };
+};
+const hitSphere = (ray, c, rad) => {
+  const oc = v3.sub(ray.origin, c), b = v3.dot(oc, ray.dir), h = b * b - v3.dot(oc, oc) + rad * rad;
+  return h < 0 ? -1 : -b - Math.sqrt(h);
+};
+const onPlane = (ray, point, normal) => {
+  const t = v3.dot(v3.sub(point, ray.origin), normal) / v3.dot(ray.dir, normal);
+  return v3.add(ray.origin, v3.scale(ray.dir, t));
+};
+const ballPos = () => Array.from(sim.bodies.subarray(0, 3));
+const clampBall = (p) => {
+  const m = BALL.radius + sim.grid.dx;
+  return [Math.min(LX - m, Math.max(m, p[0])), Math.min(LY - m, Math.max(m, p[1])), Math.min(LZ - m, Math.max(m, p[2]))];
+};
+const clampLamp = (p) => [Math.min(LX + 0.7, Math.max(-0.7, p[0])), Math.min(1.6, Math.max(LY + 0.1, p[1])), Math.min(LZ + 0.8, Math.max(-0.8, p[2]))];
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size > 1) { state.grab = null; sim.setControl(0, {}); pinch = 0; return; }
+  const { view, ray } = rayAt(e);
+  const tb = hitSphere(ray, ballPos(), BALL.radius * 1.5);
+  const tl = hitSphere(ray, lamp.pos, 0.09);
+  if (tl > 0 && (tb < 0 || tl < tb)) state.grab = { kind: 'lamp', point: lamp.pos.slice(), normal: view.fwd };
+  else if (tb > 0) {
+    state.grab = { kind: 'ball', point: ballPos(), normal: view.fwd };
+    state.target = ballPos();
+    sim.setControl(0, { target: state.target, grab: 1 });
+  } else state.grab = { kind: 'orbit' };
+});
+canvas.addEventListener('pointermove', (e) => {
+  const prev = pointers.get(e.pointerId);
+  if (!prev) return;
+  const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinch) camera.dist = Math.min(4, Math.max(0.9, camera.dist * pinch / d));
+    pinch = d;
+    return;
+  }
+  const gr = state.grab;
+  if (!gr) return;
+  if (gr.kind === 'orbit') {
+    camera.yaw -= dx * 0.006;
+    camera.pitch = Math.min(1.45, Math.max(0.04, camera.pitch + dy * 0.006));
+  } else {
+    const { ray } = rayAt(e);
+    const p = onPlane(ray, gr.point, gr.normal);
+    if (gr.kind === 'lamp') lamp.pos = clampLamp(p);
+    else { state.target = clampBall(p); sim.setControl(0, { target: state.target, grab: 1 }); }
+  }
+});
+const release = (e) => {
+  pointers.delete(e.pointerId); pinch = 0;
+  if (state.grab?.kind === 'ball') sim.setControl(0, {});
+  state.grab = null;
+};
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  camera.dist = Math.min(4, Math.max(0.9, camera.dist * Math.exp(e.deltaY * 0.001)));
+}, { passive: false });
+
+// ---- frame ------------------------------------------------------------------
+// GPU time of the simulation pass and of the drawing, read back from four
+// timestamps. One reading is in flight at a time.
+const makeTimer = () => canTime && {
+  set: device.createQuerySet({ type: 'timestamp', count: 4 }),
+  resolved: device.createBuffer({ size: 32, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+  out: device.createBuffer({ size: 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
+  busy: false,
+};
+const timer = makeTimer(), trialTimer = makeTimer();
+// Resolve the timestamps of t in the encoder. then(times in ms) runs when
+// they are back: [simulation pass, drawing].
+const readTimer = (encoder, t, then) => {
+  encoder.resolveQuerySet(t.set, 0, 4, t.resolved, 0);
+  encoder.copyBufferToBuffer(t.resolved, 0, t.out, 0, 32);
+  t.busy = true;
+  // The buffer is mapped after the encoder has been submitted.
+  queueMicrotask(() => t.out.mapAsync(GPUMapMode.READ).then(() => {
+    const v = new BigInt64Array(t.out.getMappedRange().slice(0));
+    t.out.unmap(); t.busy = false;
+    then([Number(v[1] - v[0]) / 1e6, Number(v[3] - v[2]) / 1e6]);
+  }));
+};
+const stepTiming = (t) => ({ timestampWrites: { querySet: t.set, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } });
+// steps: simulation steps to take before drawing.
+function frame(steps = nSteps) {
+  resize();
+  const encoder = device.createCommandEncoder();
+  const at = cur, timed = timer && !timer.busy;
+  if (steps > 0) {
+    state.time += steps * sim.opts.dt;
+    sim.step(encoder, steps, timed ? stepTiming(timer) : undefined);
+    const trial = ctl.trial;
+    if (trial && !trialTimer.busy) {
+      // The candidate grid takes the running state once and then steps beside
+      // the running grid, timed.
+      if (!trial.started) { trial.next.sim.adopt(encoder, sim); trial.started = true; }
+      trial.next.sim.setDt(sim.opts.dt);
+      trial.next.sim.step(encoder, 1, stepTiming(trialTimer));
+      readTimer(encoder, trialTimer, ([ms]) => { if (ctl.trial === trial) tried(ms); });
+    }
+  }
+  const view = viewFor(canvas.width / canvas.height);
+  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: timer.set, first: 2, last: 3 } : null);
+  if (timed) {
+    const drawn = scale;
+    readTimer(encoder, timer, ([step, draw]) => {
+      if (at !== cur) return;
+      // The drawing time at full resolution, taking it as one per pixel.
+      if (draw > 0 && draw < 1000) { ctl.draws.push(draw / (drawn * drawn)); if (ctl.draws.length > 5) ctl.draws.shift(); ctl.drawFull = median(ctl.draws); }
+      if (steps > 0) reading(step / steps);
+    });
+  }
+  device.queue.submit([encoder.finish()]);
+  sim.readBodies();
+}
+
+// ---- grid choice ------------------------------------------------------------
+// The page keeps its grid unless it has to leave it. All decisions use the GPU
+// time of the page's own steps and drawing, read from timestamps while it
+// runs. Readings from the first SETTLE_MS on a grid are not used: pipelines
+// are being used for the first time.
+//
+// A GPU that is not kept busy lowers its clocks, and a step then takes longer
+// (a Radeon 760M: memory clock 1600 instead of 2800 MHz, steps 1.5 times
+// longer, and 2.2 to 2.9 s of load to get back). DOWN_MS allows 5 s for that.
+//
+//   frame rate, display-paced loop: a frame is drawn every m-th refresh, with
+//       m the smallest number for which the steps of a frame fit in 80% of
+//       it, up to the m that still gives 45 frames a second. So a 120 Hz
+//       display shows a grid that needs 9 ms per step at 60 frames a second.
+//       m goes down again when steps and drawing at full resolution fit in
+//       75% of the shorter frame.
+//   down: the loop is slower than 45 frames a second with the drawing
+//       resolution at its lowest, for 2 s, after DOWN_MS on the grid. At once
+//       if a step alone takes 1.5 times the longest frame allowed. That grid
+//       is then not taken again for a day.
+//   up, free loop: the predicted step of the next grid fits in 55% of a
+//       refresh: the median of the last five readings times the ratio between
+//       the two grids (the last one measured with 10% added, or before any
+//       measurement the growth in cells to the power 0.64). The next grid is
+//       built beside the running one, takes the running state and steps it,
+//       timed. If its step fits, the water moves to it.
+//   up, display-paced loop: after DOWN_MS at full resolution on every refresh
+//       without missing any, if the step time times the growth in cells fits
+//       in 55% of a refresh.
+//
+// Without GPU timestamps the step time comes from the free loop itself (see
+// probe below) and the display-paced loop only raises m and goes down. The
+// grid, the refresh rate and the measured ratios are kept for the next visit.
+const SETTLE_MS = 250, DOWN_MS = 5000, DAY_MS = 86400e3, FLOOR_FPS = 45;
+const ctl = {
+  samples: [], draws: [], drawFull: 0, since: performance.now(), busy: false, next: null, trial: null, from: null, changes: 0, capped: true, late: false,
+  m: 1, wantM: 0, slow: false,
+  ratio: Array.isArray(saved.ratio) ? saved.ratio.slice(0, ORDER.length - 1) : [],
+  best: saved.best && typeof saved.best === 'object' ? saved.best : {},   // grid -> [step ms, when]
+};
+const NEED = timer ? 5 : 3;
+const GROW = (a, b) => (cellsOf(b) / cellsOf(a)) ** 0.64;
+const mMax = () => Math.max(1, Math.floor(hz / FLOOR_FPS));
+const nMinAt = (m) => Math.max(1, Math.ceil(50 * m / hz));   // keeps the step at 1/50 s or shorter
+const nMin = () => nMinAt(ctl.m);
+const budget = () => 0.55 * 1000 / hz;
+const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
+const bestOf = (k) => { const b = ctl.best[k]; return b && Date.now() - b[1] < DAY_MS ? b : null; };
+const remember = () => {
+  saved = { k: cur.k, hz, ratio: ctl.ratio, best: ctl.best };
+  try { localStorage.setItem(STORE, JSON.stringify(saved)); } catch { /* storage is off */ }
+};
+function reading(ms) {
+  const now = performance.now();
+  if (!(ms > 0) || now - ctl.since < SETTLE_MS) return;
+  ctl.samples.push([now, ms]);
+  while (now - ctl.samples[0][0] > DOWN_MS && ctl.samples.length > NEED) ctl.samples.shift();
+  if (ctl.samples.length < NEED) return;
+  stepMs = median(ctl.samples.slice(-NEED).map((v) => v[1]));
+  if (fixed || ctl.busy || !hzKnown) return;
+  const k = cur.k, interval = 1000 / hz, fits = (ms) => ms <= budget();
+  if (ctl.from) {
+    ctl.ratio[Math.min(k, ctl.from.k)] = k > ctl.from.k ? stepMs / ctl.from.ms : ctl.from.ms / stepMs;
+    ctl.from = null;
+  }
+  const dwelt = now - ctl.since > DOWN_MS;
+  // A step alone takes 1.5 times the longest frame allowed: this grid cannot
+  // hold the lowest frame rate even with the GPU's clocks up.
+  const longest = mMax() * interval;
+  if (k > 0 && nMinAt(mMax()) * stepMs > 1.5 * longest) {
+    let j = k - 1;
+    while (j > 0 && stepMs / GROW(j, k) > 0.8 * longest) j--;
+    ctl.best[k] = [1e6, Date.now()];
+    change(j); return;
+  }
+  if (ctl.capped) {
+    let m = 1;
+    while (m < mMax() && nMinAt(m) * stepMs > 0.8 * m * interval) m++;
+    if (m < ctl.m && !(ctl.drawFull > 0 && nMinAt(ctl.m - 1) * stepMs + ctl.drawFull <= 0.75 * (ctl.m - 1) * interval)) m = ctl.m;
+    else if (m < ctl.m) m = ctl.m - 1;
+    if (m !== ctl.m) { ctl.wantM = m; return; }
+  }
+  if (k < ORDER.length - 1 && !bestOf(k + 1)) {
+    let go;
+    if (ctl.capped) go = dwelt && ctl.m === 1 && !ctl.late && fits(stepMs * cellsOf(k + 1) / cellsOf(k));
+    else go = fits(stepMs * (ctl.ratio[k] ? 1.1 * ctl.ratio[k] : GROW(k, k + 1)));
+    if (go) { change(k + 1); return; }
+  }
+  if (saved.k !== k || saved.hz !== hz) remember();
+}
+// Build grid j beside the running one. A larger grid is timed first where
+// the GPU has timestamps. The loop moves the state over at the start of a
+// frame.
+async function change(j) {
+  ctl.busy = true;
+  mark('wanted ' + ORDER[j]);
+  const from = cur;
+  const next = await build(j, false, true);
+  await next.sim.prepareAdopt(from.sim);
+  mark('built ' + ORDER[j]);
+  if (timer && !ctl.capped && j > from.k) ctl.trial = { next, samples: [], started: false }; else ctl.next = next;
+}
+function tried(ms) {
+  const trial = ctl.trial;
+  // The first reading includes the first use of the pipelines.
+  if (trial.samples.push(ms) < 6) return;
+  const t = median(trial.samples.slice(1));
+  ctl.trial = null;
+  ctl.ratio[cur.k] = t / stepMs;
+  mark(`tried ${ORDER[trial.next.k]} ${t.toFixed(2)}`);
+  if (t <= budget()) { ctl.next = trial.next; return; }
+  ctl.best[trial.next.k] = [t, Date.now()];
+  trial.next.sim.destroy(); trial.next.renderer.destroy();
+  ctl.busy = false; ctl.changes++;
+  remember();
+}
+function swap() {
+  const next = ctl.next, old = cur;
+  ctl.next = null;
+  const encoder = device.createCommandEncoder();
+  next.sim.adopt(encoder, old.sim);
+  device.queue.submit([encoder.finish()]);
+  ctl.from = ctl.capped || (timer && next.k > old.k) ? null : { k: old.k, ms: stepMs };
+  ctl.samples = []; ctl.since = performance.now(); ctl.changes++;
+  if (next.k < old.k) { ctl.fullScale = true; ctl.wantM = 1; }
+  ctl.draws = []; ctl.drawFull = 0;
+  cur = next; sim = next.sim; renderer = next.renderer;
+  // Frames already submitted still use the old grid.
+  setTimeout(() => { old.sim.destroy(); old.renderer.destroy(); ctl.busy = false; }, 1000);
+}
+
+const app = {
+  device, camera, lamp, state, frame, viewFor, ctl, marks, change, setScale: (v) => { scale = v; },
+  get sim() { return sim; }, get renderer() { return renderer; }, get quality() { return ORDER[cur.k]; },
+  get hz() { return hz; }, get nSteps() { return nSteps; }, get stepMs() { return stepMs; },
+};
+window.app = app;
+
+// The loop is paced by the display: one frame every m-th refresh, with as
+// many steps as fit, up to a step of 1/120 s. The step length is the measured
+// time between frames, so simulated time is real time.
+// ?free runs the loop free of the display instead: one step and one drawing,
+// again as soon as the browser reports the GPU has finished them. That shows
+// the throughput of a grid as a frame rate above the refresh rate. It needs a
+// browser that reports finished work promptly (Chromium does, Firefox reports
+// on a 100 ms timer).
+if (!query.has('manual')) {
+  let last = performance.now(), ema = 1000 / hz, shown = 0, ceiling = 1, ceilingUntil = 0, lastProbe = 0, lastDrop = 0, frames = 0, changes = 0, hold = 0, slowFor = 0;
+  const fixedScale = query.has('scale'), fixedSteps = query.has('n');
+  const isCapped = () => !query.has('free');
+  // Step time without GPU timestamps, in the free loop: the loop takes two
+  // steps of half the length per frame for 12 frames, and the step time is
+  // how much longer a loop then takes than in the 16 frames before. The first
+  // 4 frames of each stretch are left out, because two frames are in flight.
+  // Three such readings follow a change of grid. After that it is repeated
+  // every 10 s, and at once when the loop falls behind the display.
+  const probe = { phase: 0, n: 0, a: 0, b: 0, left: 3, at: 0 };
+  const probeSteps = (now, ms) => {
+    if (timer || fixed) return 1;
+    if (probe.phase === 0) {
+      if (ema > 1.1 * 1000 / hz && now > probe.at - 8000) probe.at = now;   // m is 1 in the free loop
+      if (now < probe.at || now - ctl.since < SETTLE_MS) return 1;
+      probe.phase = 1; probe.n = probe.a = probe.b = 0;
+      return 1;
+    }
+    probe.n++;
+    if (probe.phase === 1) {
+      if (probe.n > 4) probe.a += ms / 12;
+      if (probe.n < 16) return 1;
+      probe.phase = 2; probe.n = 0;
+      return 2;
+    }
+    if (probe.n > 4) probe.b += ms / 8;
+    if (probe.n < 12) return 2;
+    reading(probe.b - probe.a);
+    probe.phase = 0;
+    if (--probe.left <= 0 && hzKnown) { probe.left = 3; probe.at = now + 10000; }
+    return 1;
+  };
+  const tick = (now, capped) => {
+    started = true;
+    if (ctl.next) swap();
+    if (!capped) ctl.m = 1;
+    // In the display-paced loop without timestamps m goes up when the
+    // resolution has fallen to half and refreshes are still missed.
+    if (capped && !timer && !ctl.wantM && ctl.m < mMax() && scale <= 0.5 && ema > 1.1 * ctl.m * 1000 / hz && now > hold) ctl.wantM = ctl.m + 1;
+    if (ctl.wantM) {
+      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; }
+      ctl.wantM = 0;
+    }
+    // interval: the time a frame is meant to take.
+    const interval = ctl.m * 1000 / hz;
+    const ms = now - last; last = now;
+    ema += (Math.min(ms, 100) - ema) * 0.05;
+    ctl.worst = Math.max(ctl.worst || 0, ms);
+    ctl.capped = capped; ctl.late = ema > 1.055 * interval || scale < 1;
+    // Slower than the lowest frame rate with nothing left to give up.
+    ctl.slow = scale <= 0.35 && (capped ? ctl.m >= mMax() && ema > 1.1 * interval : ema > 1000 / FLOOR_FPS);
+    slowFor = ctl.slow && now - ctl.since > DOWN_MS ? slowFor + ms : 0;
+    if (slowFor > 2000 && !fixed && !ctl.busy && cur.k > 0) { slowFor = 0; ctl.best[cur.k] = [1e6, Date.now()]; change(cur.k - 1); }
+    if (ctl.fullScale) { ctl.fullScale = false; if (!fixedScale) { scale = 1; ceiling = 1; ceilingUntil = 0; } }
+    if (capped && !fixedSteps) {
+      nSteps = Math.max(nMin(), Math.round(120 * ctl.m / hz));
+      while (nSteps > nMin() && nSteps * stepMs > 0.55 * interval) nSteps--;
+    }
+    const steps = capped ? nSteps : probeSteps(now, ms);
+    // Below 30 loops a second the simulation runs slower than real time.
+    sim.setDt(Math.min(1 / 30, Math.max(1 / 2000, ema / 1000 / steps)));
+    frame(steps);
+    // Resolution follows the loop time: it drops when the loop cannot keep up
+    // with the display. A scale that failed is not tried again for 20
+    // seconds. The resolution is left alone for DOWN_MS after the start and
+    // after a change of grid, while the GPU may still be raising its clocks,
+    // and while a second grid is being timed or the step time is being
+    // probed, and for a second after either. The loop time of the first 30
+    // frames includes pipeline compilation and is not used.
+    if (changes !== ctl.changes) { changes = ctl.changes; probe.left = 3; probe.at = 0; }
+    if (ctl.trial || probe.phase) hold = Math.max(hold, now + 1000);
+    hold = Math.max(hold, ctl.since + DOWN_MS);
+    if (++frames < 30) ema = Math.min(ema, interval);
+    else if (!fixedScale && now > hold) {
+      // In the display-paced loop a longer loop means missed refreshes: the
+      // resolution drops when more than one in ten is missed. It drops at
+      // most once a second, so that a stall of a few frames costs one step
+      // of resolution and not all of them.
+      if (ema > (capped ? 1.1 : 1.17) * interval && scale > 0.35 && now - lastDrop > 1000) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(0.35, scale * 0.9); ema = interval; lastProbe = lastDrop = now; }
+      else if (ema < (capped ? 1.055 : 0.9) * interval && now - lastProbe > 2500 && scale < 1) {
+        const cap = now < ceilingUntil ? ceiling : 1;
+        scale = Math.min(cap, scale * 1.06); lastProbe = now;
+      }
+    }
+    if (now - shown > 400) {
+      shown = now;
+      const g = sim.grid;
+      hud.textContent = `${(1000 / ema).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
+    }
+  };
+  // A message is delivered as its own task, so input is handled between loops.
+  const channel = new MessageChannel();
+  const yieldTask = () => new Promise((resolve) => { channel.port1.onmessage = resolve; channel.port2.postMessage(0); });
+  const shownAgain = () => new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }));
+  const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+  // In the free loop two frames are in flight: the next one is submitted
+  // while the last is still running, so the GPU does not idle while the
+  // browser reports the last one as done. ?depth=1 waits for each frame.
+  const depth = Number(query.get('depth')) || 2, queued = [];
+  (async () => {
+    for (;;) {
+      while (document.hidden) { await shownAgain(); last = performance.now(); }
+      app.capped = isCapped();
+      if (app.capped) {
+        // A frame every m-th refresh: the first one offered at least m - 0.5
+        // refreshes after the last.
+        queued.length = 0;
+        let t = await nextFrame();
+        while (t - last < (ctl.m - 0.5) * 1000 / hz) t = await nextFrame();
+        tick(t, true); continue;
+      }
+      tick(performance.now(), false);
+      queued.push(device.queue.onSubmittedWorkDone());
+      if (queued.length >= depth) await queued.shift();
+      await yieldTask();
+    }
+  })();
+}

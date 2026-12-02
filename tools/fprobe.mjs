@@ -1,0 +1,62 @@
+// Runs a script inside a page that has the 3D solver loaded.
+// usage: node tools/fprobe.mjs script.js [--KEY=value ...]
+import fs from 'node:fs';
+import { open } from './browser.mjs';
+const [file, ...rest] = process.argv.slice(2);
+const flags = Object.fromEntries(rest.map((a) => a.replace(/^--/, '').split('=')));
+const { page, close } = await open();
+const out = await page.evaluate(async ({ src, flags }) => {
+  const { Fluid, QUALITY_GRIDS } = await import('/src/fluid.js');
+  const adapter = await navigator.gpu.requestAdapter();
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener('uncapturederror', (e) => { if (errors.length < 6) errors.push(e.error.message.slice(0, 600)); });
+  const log = [];
+  const print = (...a) => log.push(a.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' '));
+  const run = async (sim, n, per = 8) => {
+    for (let k = 0; k < n; k += per) { const enc = device.createCommandEncoder(); sim.step(enc, Math.min(per, n - k)); device.queue.submit([enc.finish()]); }
+    await device.queue.onSubmittedWorkDone();
+  };
+  // Volume of water, largest speed, largest divergence, and the surface height range.
+  const stats = async (sim) => {
+    const g = sim.grid, n = sim.n;
+    const [phi, vel, coef, p] = await Promise.all([sim.read(sim.phiBuf), sim.read(sim.vel[0]), sim.read(sim.coef), sim.read(sim.p)]);
+    let vol = 0, vmaxW = 0, vmaxA = 0, dmax = 0, nan = 0, over = 0;
+    const sxy = g.nx * g.ny;
+    for (let k = 0; k < g.nz; k++) for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+      const c = i + g.nx * (j + g.ny * k);
+      const f = phi[c]; vol += f; if (f !== f) nan++; if (f > 1.0001 || f < -0.0001) over++;
+      const v = Math.hypot(vel[4 * c], vel[4 * c + 1], vel[4 * c + 2]);
+      if (f > 0.5) vmaxW = Math.max(vmaxW, v); else if (coef[4 * c + 3] < 2.5) vmaxA = Math.max(vmaxA, v);
+      if (coef[4 * c + 3] < 2.5) {
+        let d = -(vel[4 * c] + vel[4 * c + 1] + vel[4 * c + 2]);
+        if (i < g.nx - 1) d += vel[4 * (c + 1)]; if (j < g.ny - 1) d += vel[4 * (c + g.nx) + 1]; if (k < g.nz - 1) d += vel[4 * (c + sxy) + 2];
+        dmax = Math.max(dmax, Math.abs(d));
+      }
+    }
+    // column heights
+    let hmin = 1e9, hmax = -1e9;
+    for (let k = 0; k < g.nz; k++) for (let i = 0; i < g.nx; i++) { let h = 0; for (let j = 0; j < g.ny; j++) h += phi[i + g.nx * (j + g.ny * k)]; hmin = Math.min(hmin, h); hmax = Math.max(hmax, h); }
+    const r = (v, d = 4) => +v.toPrecision(d);
+    return { vol: r(vol * g.dx ** 3 * 1000, 7), vmaxW: r(vmaxW), vmaxA: r(vmaxA), div: r(dmax), colMin: r(hmin * g.dx), colMax: r(hmax * g.dx), nan, over, phi, vel, coef, p };
+  };
+  // Text picture of the volume fraction in the plane z = zc (cell index), y up.
+  const slice = async (sim, zc, x0 = 0, x1 = 1e9, bodies = null) => {
+    const g = sim.grid, phi = await sim.read(sim.phiBuf); const rows = [];
+    for (let j = g.ny - 1; j >= 0; j--) { let r = ''; for (let i = Math.max(0, x0); i < Math.min(g.nx, x1); i++) {
+      const f = phi[i + g.nx * (j + g.ny * zc)];
+      let ch = f < 0.02 ? ' ' : f < 0.5 ? '.' : f < 0.98 ? 'o' : '#';
+      if (bodies) { const d = Math.hypot((i + 0.5) * g.dx - bodies[0], (j + 0.5) * g.dx - bodies[1], (zc + 0.5) * g.dx - bodies[2]); if (d < bodies[3]) ch = f < 0.5 ? '-' : '='; }
+      r += ch; } rows.push(r); }
+    while (rows.length && !rows[0].trim()) rows.shift();
+    return rows.join('\n');
+  };
+  const brief = (s) => { const { phi, vel, coef, p, ...o } = s; return o; };
+  const fn = new (Object.getPrototypeOf(async function () {}).constructor)('ctx', src);
+  try { await fn({ Fluid, QUALITY_GRIDS, device, run, stats, brief, slice, print, flags }); } catch (e) { print('EXCEPTION', e.stack || e.message); }
+  await new Promise((r) => setTimeout(r, 200));
+  return { log, errors };
+}, { src: fs.readFileSync(file, 'utf8'), flags });
+for (const l of out.log) console.log(l);
+for (const e of out.errors) console.log('[gpu error]', e);
+await close();
