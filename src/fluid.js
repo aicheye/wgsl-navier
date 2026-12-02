@@ -95,9 +95,32 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 //   2 any other cell of the pressure system: its coefficients are in coef
 // The passes of the pressure solve are limited by memory traffic, and with
 // this map a cell of kind 0, 1 or 3 costs no coefficient loads.
-const KIND = (g) => /* wgsl */ `
-fn kindOf(c: vec3i) -> u32 { return (kind[(c.x >> 4u) + ${g.nx / 16} * (c.y + ${g.ny} * c.z)] >> (2u * u32(c.x & 15))) & 3u; }
+//
+// Four bits per cell. The low two are the kind for the system that is solved.
+// The high two are the kind for its preconditioner (kindPre). After violent
+// motion most water cells hold a trace of air, a fraction of 1e-5 to 1e-2
+// left by bubbles smaller than a cell, and are not of kind 1. The
+// preconditioner takes a face whose coefficient is within the factor NEAR of
+// water's as a water face (nearW), in its smoother and in its coarse levels
+// alike, so it is the multigrid cycle of one symmetric matrix that differs
+// from the system's by under 10% in those faces. Conjugate gradients still
+// solve the system with the coefficients as they are: NEAR changes how fast
+// the residual falls, like the number of smoothing sweeps, and not what it
+// falls towards. Measured on one system after 4 s of thrashing on 128x64x64
+// (tools/f-conv.js --NEAR=1 --VS=...): the residual after two iterations is
+// 0.015 of its start with NEAR 1 and 1.01, 0.016 with 1.1, 0.020 with 1.3
+// and 0.033 with 2, and an iteration takes 2.90, 2.42, 2.29, 2.19 and
+// 2.24 ms. 1.1 gives the most digits per millisecond.
+const NEARW = (g) => /* wgsl */ `
+const NEAR = ${fl(g.near)};
+fn isNear(x: f32, cw: f32) -> bool { return x >= 0.999999 * cw && x <= NEAR * cw; }
+fn nearW(x: vec3f, cw: f32) -> vec3f { return select(x, vec3f(cw), (x >= vec3f(0.999999 * cw)) & (x <= vec3f(NEAR * cw))); }
 `;
+const KIND = (g) => /* wgsl */ `
+fn kindBits(c: vec3i) -> u32 { return kind[(c.x >> 3u) + ${g.nx / 8} * (c.y + ${g.ny} * c.z)] >> (4u * u32(c.x & 7)); }
+fn kindOf(c: vec3i) -> u32 { return kindBits(c) & 3u; }
+fn kindPre(c: vec3i) -> u32 { return (kindBits(c) >> 2u) & 3u; }
+` + NEARW(g);
 // The fields of the pressure solve are stored by colour: all cells with even
 // x + y + z, then all odd ones, each in x, y, z order with x halved. A
 // red-black sweep then reads one half and writes the other half densely.
@@ -117,7 +140,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // vp the values across them, dg the diagonal, nbs the off-diagonal sum, cls
 // the cell class. No branches around the six loads of V, so they go out
 // together. Only a cell of kind 2 loads coefficients.
-const STENCIL = (V) => /* wgsl */ `
+// pre: for the preconditioner, with faces near water's coefficient taken as
+// water faces.
+const STENCIL = (V, pre = false) => /* wgsl */ `
     let o = i + HALF * (1 - 2 * ((c.x + c.y + c.z) & 1));
     let q = c.x & 1;
     let lo = vec3f(c > vec3i(0)); let hi = vec3f(c < IDIMS - 1);
@@ -126,8 +151,8 @@ const STENCIL = (V) => /* wgsl */ `
     var km = lo * P.cw; var kp = hi * P.cw; var cls = 1.0;
     if (kd != 1u) {
       let ni = idx(c); let cf = coef[ni]; cls = cf.w;
-      km = lo * cf.xyz;
-      kp = hi * vec3f(coef[min(ni + STR.x, NCELL - 1)].x, coef[min(ni + STR.y, NCELL - 1)].y, coef[min(ni + STR.z, NCELL - 1)].z);
+      km = lo * ${pre ? 'nearW(cf.xyz, P.cw)' : 'cf.xyz'};
+      kp = hi * ${pre ? 'nearW(' : '('}vec3f(coef[min(ni + STR.x, NCELL - 1)].x, coef[min(ni + STR.y, NCELL - 1)].y, coef[min(ni + STR.z, NCELL - 1)].z)${pre ? ', P.cw)' : ')'};
     }
     let dg = km.x + km.y + km.z + kp.x + kp.y + kp.z;
     let nbs = dot(km, vm) + dot(kp, vp);
@@ -454,7 +479,7 @@ const coefWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(14) var rhoHat: texture_3d<f32>;
 ${CARRIED}
 fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + ${g.ny} * c.z)] >> u32(c.x & 31)) & 1u) == 1u; }
-` + BODY_AT + CELL + /* wgsl */ `
+` + NEARW(g) + BODY_AT + CELL + /* wgsl */ `
   let f0 = phi[i];
   let open0 = isOpen(c);
   let pin0 = open0 && f0 < PIN_EPS;
@@ -462,12 +487,14 @@ fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + 
   var o = vec4f(0.0);
   var sumOpen = 0.0;
   // plain: every face of the cell is fully open and full of water.
-  var plain = true;
+  // near: every face has water's coefficient to within NEAR.
+  var plain = true; var near = true;
   for (var d = 0; d < 3; d++) {
     var xf = (vec3f(c) + 0.5) * DX;
     if (c[d] < IDIMS[d] - 1) {
       var xp = xf; xp[d] += 0.5 * DX; let sp = solid(xp).x; sumOpen += sp;
-      if (sp < 1.0 || faceWater(f0, phi[i + STR[d]]) < 1.0) { plain = false; }
+      let fu = faceWater(f0, phi[i + STR[d]]);
+      if (sp < 1.0 || fu < 1.0) { plain = false; near = near && isNear(sp / mix(P.rhoA, P.rhoW, fu), P.cw); }
     }
     if (c[d] == 0) { w[d] = 0.0; continue; }
     xf[d] -= 0.5 * DX;
@@ -476,7 +503,7 @@ fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + 
     let s = solid(xf);
     let fw = faceWater(f0, fn_);
     o[d] = s.x / mix(P.rhoA, P.rhoW, fw);
-    if (s.x < 1.0 || fw < 1.0) { plain = false; }
+    if (s.x < 1.0 || fw < 1.0) { plain = false; near = near && isNear(o[d], P.cw); }
     sumOpen += s.x;
     var u = w[d];
     if (d == 1 && !(pin0 && isOpen(c - unit(d)) && fn_ < PIN_EPS)) { u -= P.g * P.dt; }
@@ -492,8 +519,10 @@ fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + 
   coef[i] = o;
   var kd = 2u;
   if (cls > 3.5) { kd = 3u; } else if (cls > 2.5) { kd = 0u; } else if (cls == 1.0 && plain) { kd = 1u; }
-  let sh = 2u * u32(c.x & 15); let wi = (c.x >> 4u) + ${g.nx / 16} * (c.y + ${g.ny} * c.z);
-  atomicAnd(&kind[wi], ~(3u << sh)); atomicOr(&kind[wi], kd << sh);
+  var kp = kd;
+  if (kd == 2u && cls == 1.0 && near) { kp = 1u; }
+  let sh = 4u * u32(c.x & 7); let wi = (c.x >> 3u) + ${g.nx / 8} * (c.y + ${g.ny} * c.z);
+  atomicAnd(&kind[wi], ~(15u << sh)); atomicOr(&kind[wi], (kd | (kp << 2u)) << sh);
   velX[i] = w.x; velY[i] = w.y; velZ[i] = w.z;
 }
 `;
@@ -765,9 +794,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (sg.x >= HX || sg.y >= IDIMS.y || sg.z >= IDIMS.z) { return; }
   let c = vec3i(2 * sg.x + ((sg.y + sg.z + ${color}) & 1), sg.y, sg.z);
   let i = ${color} * HALF + sg.x + HX * (sg.y + IDIMS.y * sg.z);
-  let kd = kindOf(c);
+  let kd = kindPre(c);
   if (kd == 0u || kd == 3u) { ${first ? 'u[i] = 0.0; ' : ''}return; }
-` + STENCIL('u') + /* wgsl */ `
+` + STENCIL('u', true) + /* wgsl */ `
   // The first sweep of a cycle on colour 0 has zeros for neighbours.
   if (dg > 0.0) { u[i] = (f[i]${first && color === 0 ? '' : ' + nbs'}) / dg; }${first ? ' else { u[i] = 0.0; }' : ''}
 }
@@ -837,10 +866,11 @@ const build1Wgsl = (g, L) => head(g) + /* wgsl */ `
 @group(0) @binding(3) var<storage, read_write> K: array<u32>;
 const CN = vec3i(${L.nx}, ${L.ny}, ${L.nz});
 const WL = ${fl(L.w)};
+const CW = 0.5 * WL;   // 1 / rhoW
 fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
 ` + KIND(g) + COARSE_CELL + /* wgsl */ `
   var plain = true;
-  for (var o = 0; o < 8; o++) { if (kindOf(2 * c + vec3i(o & 1, (o >> 1) & 1, o >> 2)) != 1u) { plain = false; } }
+  for (var o = 0; o < 8; o++) { if (kindPre(2 * c + vec3i(o & 1, (o >> 1) & 1, o >> 2)) != 1u) { plain = false; } }
   if (plain) {
     K[ci] = 1u;
     C[4 * ci] = vec4f(0.0);
@@ -853,7 +883,7 @@ fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
   for (var o = 0; o < 8; o++) {
     let off = vec3i(o & 1, (o >> 1) & 1, o >> 2);
     let f = 2 * c + off; let i = idx(f);
-    let me = coef[i]; let cl = i32(me.w + 0.5);
+    let me = vec4f(nearW(coef[i].xyz, CW), coef[i].w); let cl = i32(me.w + 0.5);
     if (cl > 1) { continue; }
     for (var d = 0; d < 3; d++) {
       if (f[d] > 0) {
@@ -865,7 +895,7 @@ fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
         }
       }
       if (f[d] < IDIMS[d] - 1) {
-        let nq = coef[i + STR[d]]; let w = nq[d]; let cq = i32(nq.w + 0.5);
+        let nq = coef[i + STR[d]]; let w = nearW(nq.xyz, CW)[d]; let cq = i32(nq.w + 0.5);
         if (w > 0.0) {
           if (cq > 1) { gr[cl] += w; }
           else if (off[d] == 0 && cq != cl) { g += 0.5 * w; }
@@ -993,9 +1023,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // The last smoothing pass solved the odd cells, so their residual is zero.
     if (((c.x + c.y + c.z) & 1) == 1) { continue; }
     let i = sidx(c);
-    let kd = kindOf(c);
+    let kd = kindPre(c);
     if (kd == 0u || kd == 3u) { continue; }
-` + STENCIL('u') + /* wgsl */ `
+` + STENCIL('u', true) + /* wgsl */ `
     let cl = i32(cls + 0.5);
     if (cl > 1) { continue; }
     acc[cl] += f[i] - (dg * u[i] - nbs);
@@ -1044,7 +1074,7 @@ const prolongFineWgsl = (g, L) => head(g) + /* wgsl */ `
 @group(0) @binding(2) var<storage, read_write> u: array<f32>;
 @group(0) @binding(3) var<storage, read> kind: array<u32>;
 ` + KIND(g) + SCELL + /* wgsl */ `
-  let kd = kindOf(c);
+  let kd = kindPre(c);
   if (kd == 0u || kd == 3u) { return; }
   var cl = 1;
   if (kd == 2u) { cl = i32(coef[idx(c)].w + 0.5); }
@@ -1373,11 +1403,11 @@ export class Fluid {
     const o = this.opts = {
       nx: 64, ny: 32, nz: 32, lx: 1.2, depth: 0.36,
       dt: 1 / 120, g: 9.81, rhoW: 998, rhoA: 1.2,
-      thinc: 2, cycles: 2, pre: 2, post: 2, cgIters: 4, cgThreads: 64, bottomCells: 260, volGain: 1, fieldCentre: 6,
+      thinc: 2, cycles: 2, pre: 2, post: 2, cgIters: 4, cgThreads: 64, bottomCells: 260, near: 1.1, volGain: 1, fieldCentre: 6,
       autoThinc: false, maxThinc: 6, cfl: 2.9, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
     };
     this.device = device;
-    const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx, cfl: o.cfl };
+    const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx, cfl: o.cfl, near: o.near };
     this.size = [g.nx * g.dx, g.ny * g.dx, g.nz * g.dx];
     this.n = g.nx * g.ny * g.nz;
     // The coupled solve has one body.
@@ -1401,7 +1431,7 @@ export class Fluid {
     const words = (g.nx / 32) * g.ny * g.nz;
     this.open = buf(words * 4); this.air = buf(words * 4);
     this.coef = buf(n * 16);
-    this.kind = buf(n / 4);
+    this.kind = buf(n / 2);
     // Pressure, and the vectors of the conjugate gradient solve: residual r,
     // preconditioned residual z, direction d, and S z, S d.
     this.p = buf(n * 4);
@@ -1603,7 +1633,7 @@ export class Fluid {
     q.writeBuffer(this.p, 0, new Float32Array(n));
     for (const v of this.vel) q.writeBuffer(v, 0, new Float32Array(n));
     q.writeBuffer(this.coef, 0, new Float32Array(n * 4));
-    q.writeBuffer(this.kind, 0, new Uint32Array(n / 16).fill(0xaaaaaaaa));
+    q.writeBuffer(this.kind, 0, new Uint32Array(n / 8).fill(0xaaaaaaaa));
     const enc = this.device.createCommandEncoder();
     const pass = enc.beginComputePass();
     // With zero pressure this pass only fills the momentum and density

@@ -473,19 +473,15 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
 `;
 
 // ---- the room ------------------------------------------------------------------
-// What stands around the table: a bright room with pale walls and ceiling, two
-// windows and one light overhead. This is a description of the scene, like the colour of the ball.
-// Every ray that leaves the tank sees it, mirrored or not, and the light it
-// sheds on the table and on the ball is the integral of the same function.
+// What stands around the table: a bright room with pale walls and ceiling and
+// no visible lights. This is a description of the scene, like the colour of
+// the ball. Every ray that leaves the tank sees it, mirrored or not, and the
+// light it sheds on the table and on the ball is the integral of the same
+// function. panels: standing lights, each { L: radiance, az: centre azimuth,
+// hw: half width, e0, e1: elevation range (radians), panes: [across, up] }.
 const ROOM = {
-  horizon: [1.10, 1.16, 1.24], zenith: [1.30, 1.36, 1.44],
-  // radiance, centre azimuth, half width, elevation range (radians), panes
-  panels: [
-    { L: [8.0, 8.5, 9.3], az: 2.3, hw: 0.22, e0: 0.10, e1: 0.62, panes: [2, 3] },
-    { L: [6.6, 6.3, 5.7], az: -1.0, hw: 0.12, e0: 0.16, e1: 0.80, panes: [1, 3] },
-  ],
-  // overhead: radiance, centre and half size on the plane one unit up, soft edge
-  box: { L: [4.5, 4.8, 5.2], c: [-0.3, 0.2], h: [0.25, 0.12], edge: 0.06 },
+  horizon: [1.45, 1.50, 1.56], zenith: [1.70, 1.75, 1.82],
+  panels: [],
 };
 // A cone around each light that holds all of it: its axis and the cosine of its
 // half angle.
@@ -494,11 +490,6 @@ const coneOf = (dir, corners) => Math.min(...corners.map((c) => { const l = Math
 for (const P of ROOM.panels) {
   P.dir = dirOf(P.az, (P.e0 + P.e1) / 2);
   P.cos = coneOf(P.dir, [[-1, P.e0], [1, P.e0], [-1, P.e1], [1, P.e1], [0, P.e0], [0, P.e1]].map(([a, e]) => dirOf(P.az + a * P.hw, e)));
-}
-{
-  const B = ROOM.box, x = B.h[0] + B.edge, z = B.h[1] + B.edge, l = Math.hypot(B.c[0], 1, B.c[1]);
-  B.dir = [B.c[0] / l, 1 / l, B.c[1] / l];
-  B.cos = coneOf(B.dir, [[-x, -z], [x, -z], [-x, z], [x, z]].map(([a, b]) => [B.c[0] + a, 1, B.c[1] + b]));
 }
 // The table: tiles of 6 cm with 2.2 mm of grout between them.
 const TILE = { size: 0.06, grout: 0.0011, colour: [0.30, 0.37, 0.44], groutColour: 0.10 };
@@ -519,12 +510,6 @@ const roomRadiance = (d) => {
     const bars = 1 - smooth(0.46, 0.5, Math.max(fr(u * P.panes[0]), fr(v * P.panes[1])));
     const edge = smooth(0, 0.02, Math.min(u, 1 - u, v, 1 - v));
     P.L.forEach((l, i) => { c[i] += l * bars * edge; });
-  }
-  if (d[0] * ROOM.box.dir[0] + d[1] * ROOM.box.dir[1] + d[2] * ROOM.box.dir[2] > ROOM.box.cos) {
-    const B = ROOM.box, e = B.edge;
-    const dx = Math.abs(d[0] / d[1] - B.c[0]) - B.h[0], dz = Math.abs(d[2] / d[1] - B.c[1]) - B.h[1];
-    const k2 = (1 - smooth(-e, e, dx)) * (1 - smooth(-e, e, dz));
-    B.L.forEach((l, i) => { c[i] += l * k2; });
   }
   return c;
 };
@@ -620,10 +605,6 @@ fn env(d: vec3f) -> vec3f {
   if (d.y < 0.0) { return TABLE_FAR; }
   var c = mix(${v3(ROOM.horizon)}, ${v3(ROOM.zenith)}, sqrt(min(d.y, 1.0)));
 ${ROOM.panels.map((P) => `  if (dot(d, ${v3(P.dir)}) > ${fl(P.cos)}) { c += ${v3(P.L)} * panel(atan2(d.z, d.x), asin(min(d.y, 1.0)), ${fl(P.az)}, ${fl(P.hw)}, ${fl(P.e0)}, ${fl(P.e1)}, vec2f(${fl(P.panes[0])}, ${fl(P.panes[1])})); }`).join('\n')}
-  if (dot(d, ${v3(ROOM.box.dir)}) > ${fl(ROOM.box.cos)}) {
-    let s = abs(d.xz / d.y - vec2f(${fl(ROOM.box.c[0])}, ${fl(ROOM.box.c[1])})) - vec2f(${fl(ROOM.box.h[0])}, ${fl(ROOM.box.h[1])});
-    c += ${v3(ROOM.box.L)} * (1.0 - smoothstep(${fl(-ROOM.box.edge)}, ${fl(ROOM.box.edge)}, s.x)) * (1.0 - smoothstep(${fl(-ROOM.box.edge)}, ${fl(ROOM.box.edge)}, s.y));
-  }
   return c;
 }
 // The lamp is a sphere of the radius LAMP_R that shines equally in all

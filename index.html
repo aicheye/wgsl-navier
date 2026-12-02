@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>wgsl-navier</title>
+<!-- All modules are fetched at once instead of one level of imports after
+     another, and the GPU adapter is requested while they load. -->
+<link rel="modulepreload" href="./src/main.js">
+<link rel="modulepreload" href="./src/fluid.js">
+<link rel="modulepreload" href="./src/render.js">
+<link rel="modulepreload" href="./src/shaders.js">
+<link rel="modulepreload" href="./src/camera.js">
+<script>window.gpuAdapter = navigator.gpu && navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });</script>
 <style>
   html, body { margin: 0; height: 100%; background: #05070b; overflow: hidden; }
   body { font: 13px/1.4 system-ui, sans-serif; color: #dfe6ee; -webkit-user-select: none; user-select: none; }
