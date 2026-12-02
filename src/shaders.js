@@ -385,11 +385,18 @@ fn panel(az: f32, el: f32, c: f32, hw: f32, e0: f32, e1: f32, panes: vec2f) -> f
   let edge = smoothstep(0.0, 0.02, min(min(u, 1.0 - u), min(v, 1.0 - v)));
   return bars * edge;
 }
-// The room: dark, with two standing light panels and one overhead.
-fn env(d: vec3f) -> vec3f {
+// The room as the camera sees it: dark walls and nothing else.
+fn room(d: vec3f) -> vec3f {
   let horizon = vec3f(0.030, 0.036, 0.050);
   var c = mix(horizon, vec3f(0.004, 0.006, 0.012), pow(clamp(d.y, 0.0, 1.0), 0.5));
   if (d.y < 0.0) { c = mix(horizon, vec3f(0.006, 0.007, 0.009), clamp(-d.y * 4.0, 0.0, 1.0)); }
+  return c;
+}
+// The room as mirrors see it: the same walls plus two standing light panels
+// and one overhead. The panels are left out of the direct view, where they
+// read as stray rectangles.
+fn env(d: vec3f) -> vec3f {
+  var c = room(d);
   let az = atan2(d.z, d.x); let el = asin(clamp(d.y, -1.0, 1.0));
   c += vec3f(2.6, 3.0, 3.6) * panel(az, el, 2.3, 0.50, 0.10, 0.62, vec2f(3.0, 2.0));
   c += vec3f(2.2, 1.9, 1.5) * panel(az, el, -1.0, 0.30, 0.16, 0.80, vec2f(1.0, 2.0));
@@ -418,10 +425,10 @@ fn outside(p: vec3f, d: vec3f, dist: f32) -> vec3f {
       let ao = 0.5 + 0.5 * smoothstep(0.0, 0.14, length(off));
       let far = length(q.xz - 0.5 * SIZE.xz);
       let c = floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB) * ao;
-      return mix(c, env(normalize(vec3f(d.x, -0.02, d.z))), smoothstep(2.0, 9.0, far)) + lampGlow(p, d);
+      return mix(c, room(normalize(vec3f(d.x, -0.02, d.z))), smoothstep(2.0, 9.0, far)) + lampGlow(p, d);
     }
   }
-  return env(d) + lampGlow(p, d);
+  return room(d) + lampGlow(p, d);
 }
 fn shadeBall(q: vec3f, d: vec3f, bi: i32) -> vec3f {
   let B = bodies[bi];

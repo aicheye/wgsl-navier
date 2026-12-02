@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { serve } from './serve.mjs';
 
-const flags = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith('--')).map((a) => a.slice(2).split('=')));
+const flags = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith('--')).map((a) => { const i = a.indexOf('='); return i < 0 ? [a.slice(2), '1'] : [a.slice(2, i), a.slice(i + 1)]; }));
 const port = 8124, dbg = 9333;
 const server = await serve(port);
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'ff-webgpu-'));
@@ -38,10 +38,15 @@ const tree = await send('browsingContext.getTree');
 const context = tree.result.contexts[0].context;
 await send('browsingContext.navigate', { context, url: `http://localhost:${port}/index.html${flags.q ? '?q=' + flags.q : ''}`, wait: 'complete' });
 await sleep(Number(flags.wait || 6000));
-const ev = await send('script.evaluate', { expression: `JSON.stringify({ gpu: !!navigator.gpu, app: !!window.app, quality: window.app && window.app.quality, lite: window.app && window.app.lite, stepMs: window.app && window.app.stepMs, hud: document.getElementById('hud').textContent, msg: document.getElementById('msg').textContent })`, target: { context }, awaitPromise: false });
+const ev = await send('script.evaluate', { expression: `JSON.stringify({ gpu: !!navigator.gpu, app: !!window.app, quality: window.app && window.app.quality, nSteps: window.app && window.app.nSteps, stepMs: window.app && window.app.stepMs, hud: document.getElementById('hud').textContent, msg: document.getElementById('msg').textContent })`, target: { context }, awaitPromise: false });
 console.log('page:', ev.result?.result?.value ?? JSON.stringify(ev));
 const info = await send('script.evaluate', { expression: `navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then((a) => JSON.stringify({ vendor: a.info.vendor, architecture: a.info.architecture, device: a.info.device, description: a.info.description, fallback: a.info.isFallbackAdapter }))`, target: { context }, awaitPromise: true });
 console.log('adapter:', info.result?.result?.value ?? JSON.stringify(info).slice(0, 300));
+if (flags.eval) {
+  // --eval=file.js: run the file's expression in the page and print its result.
+  const r = await send('script.evaluate', { expression: fs.readFileSync(flags.eval, 'utf8'), target: { context }, awaitPromise: true });
+  console.log('eval:', r.result?.result?.value ?? JSON.stringify(r).slice(0, 1500));
+}
 const shot = await send('browsingContext.captureScreenshot', { context });
 if (shot.result?.data) fs.writeFileSync(`tools/out/${flags.name || 'firefox'}.png`, Buffer.from(shot.result.data, 'base64'));
 ws.close(); ff.kill(); server.close();

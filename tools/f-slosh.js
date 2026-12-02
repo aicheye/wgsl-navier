@@ -1,7 +1,7 @@
 // First sloshing mode: period against the linear dispersion relation.
 const { Fluid, device, run, stats, brief, print, flags } = ctx;
 const amp = +(flags.AMP || 0.01);
-const sim = new Fluid(device, { nBodies: 0, cycles: +(flags.CYCLES || 2), ...(flags.Q ? ctx.QUALITY_GRIDS[flags.Q] : {}) });
+const sim = new Fluid(device, { nBodies: 0, cycles: +(flags.CYCLES || 2), ...(flags.Q ? ctx.QUALITY_GRIDS[flags.Q] : {}), ...(flags.DT ? { dt: 1 / +flags.DT, autoThinc: true } : {}) });
 const g = sim.grid, L = sim.size[0], h = sim.opts.depth;
 sim.reset((x, y, z, f) => Math.min(1, Math.max(0, (h + amp * Math.cos(Math.PI * x / L) - (y - 0.5 * g.dx)) / g.dx)));
 const k = Math.PI / L, T = 2 * Math.PI / Math.sqrt(9.81 * k * Math.tanh(k * h));

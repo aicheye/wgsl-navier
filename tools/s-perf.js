@@ -8,7 +8,7 @@ const timeIt = async (label, fn, n = 40) => {
   await d.queue.onSubmittedWorkDone();
   console.log(label, ((performance.now() - t0) / n).toFixed(2), 'ms');
 };
-await timeIt('sim 2 steps + render', () => app.frame(1 / 60));
+await timeIt('sim + render', () => app.frame());
 await timeIt('render only', () => app.frame(0));
 app.camera.pitch = 0.08; app.camera.yaw = 0.2;
 await timeIt('render only, side view', () => app.frame(0));

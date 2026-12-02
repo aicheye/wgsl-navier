@@ -24,51 +24,98 @@ const format = navigator.gpu.getPreferredCanvasFormat();
 context.configure({ device, format, alphaMode: 'opaque' });
 
 const BALL = { radius: Number(query.get('r')) || 0.065, density: 500 };
-// lite: one step of 1/60 s per frame instead of two of 1/120 s, for slow GPUs.
-const makeSim = (q, lite = false) => {
-  const sim = new Fluid(device, { ...QUALITY_GRIDS[q], ...(lite ? { dt: 1 / 60, thinc: 4 } : {}), nBodies: 1, maxRadius: BALL.radius, depth: 0.33, ...(query.has('fc') ? { fieldCentre: Number(query.get('fc')) } : {}) });
+const makeSim = (q, dt) => {
+  const sim = new Fluid(device, { ...QUALITY_GRIDS[q], dt, autoThinc: true, nBodies: 1, maxRadius: BALL.radius, ...(query.has('fc') ? { fieldCentre: Number(query.get('fc')) } : {}) });
   const [lx, , lz] = sim.size;
-  sim.setBody(0, { pos: [lx * 0.5, 0.42, lz * 0.5], radius: BALL.radius, density: BALL.density });
+  sim.setBody(0, { pos: [lx * 0.5, 0.5, lz * 0.5], radius: BALL.radius, density: BALL.density });
   sim.setControl(0, {});
   return sim;
 };
 
-// Quality: the largest grid whose step fits the frame, measured on this GPU.
-// ?q=low|medium|high|lite overrides the choice.
-let quality = query.get('q');
-let lite = quality === 'lite';
-let sim, stepMs = 0;
-if (!quality) {
-  sim = makeSim('low');
+// The page runs at the display's refresh rate, whatever it is: the median of
+// 20 frame intervals. A hidden tab gets no frames, so after 1.5 s without them
+// 60 Hz is assumed. ?hz= overrides it.
+const measureHz = () => new Promise((resolve) => {
+  const t = [];
+  setTimeout(() => resolve(60), 1500);
+  const tick = (now) => {
+    t.push(now);
+    if (t.length < 21) { requestAnimationFrame(tick); return; }
+    const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b);
+    resolve(Math.min(360, Math.max(24, Math.round(1000 / d[10]))));
+  };
+  requestAnimationFrame(tick);
+});
+// A hidden tab is throttled by the browser, so nothing measured in it means
+// anything. Measuring waits until the page is visible.
+if (document.hidden && !(query.has('q') && query.has('hz'))) {
+  await new Promise((resolve) => document.addEventListener('visibilitychange', function seen() {
+    if (!document.hidden) { document.removeEventListener('visibilitychange', seen); resolve(); }
+  }));
+}
+const hz = Number(query.get('hz')) || await measureHz();
+
+// Quality: the finest grid this GPU can step within the frame, then as many
+// steps per frame as still fit (up to a step of 1/120 s). The step time is
+// measured on the smallest grid and scaled by the number of cells.
+// ?q=low|medium|high|ultra and ?n=steps override the choice.
+const ORDER = ['low', 'medium', 'high', 'ultra'];
+const cellsOf = (q) => QUALITY_GRIDS[q].nx * QUALITY_GRIDS[q].ny * QUALITY_GRIDS[q].nz;
+const stepTime = async (sim) => {
   const time = async (n) => {
     const t0 = performance.now();
     const enc = device.createCommandEncoder(); sim.step(enc, n); device.queue.submit([enc.finish()]);
-    await device.queue.onSubmittedWorkDone();
+    // Reading a buffer back cannot finish before the steps have run. (A hidden
+    // Firefox tab reports submitted work as done at once.)
+    await sim.read(sim.fastBuf, Uint32Array);
     return performance.now() - t0;
   };
   await time(4);
   // Difference of two batch sizes, which removes the fixed delay a browser
   // adds before it reports the work as done.
   const slope = async () => { const a = await time(6); const b = await time(22); return (b - a) / 16; };
-  const ms = Math.max(0.05, Math.min(await slope(), await slope()));
-  stepMs = ms;
-  quality = ms < 0.45 ? 'high' : ms < 1.1 ? 'medium' : 'low';
-  lite = ms > 4.5;
-  sim = makeSim(quality, lite);
-} else {
-  if (lite) quality = 'low';
-  sim = makeSim(quality, lite);
+  return Math.max(0.05, Math.min(await slope(), await slope()));
+};
+let quality = query.get('q');
+let sim, stepMs = 0, lowMs = 0, nSteps = Number(query.get('n')) || 0;
+// Frames per second to draw. A display faster than this GPU can step even the
+// smallest grid is followed at half its rate.
+let rate = hz;
+if (!ORDER.includes(quality)) {
+  quality = null;
+  sim = makeSim('low', 1 / 120);
+  lowMs = await stepTime(sim);
+  while (rate > 48 && Math.ceil(50 / rate) * lowMs > 0.8 * (1000 / rate)) rate /= 2;
 }
+const interval = 1000 / rate;
+const budget = 0.55 * interval;                      // the rest of the frame is for drawing
+const nMin = Math.max(1, Math.ceil(50 / rate));      // keeps the step at 1/50 s or shorter
+const nPref = Math.max(nMin, Math.round(120 / rate));
+if (!quality) {
+  const estimate = (q) => lowMs * (cellsOf(q) / cellsOf('low')) ** 0.9;
+  quality = ORDER.findLast((q) => nMin * estimate(q) <= budget) || 'low';
+  stepMs = estimate(quality);
+  if (quality !== 'low') {
+    // Check the estimate on the grid itself, and step down once if it missed.
+    sim = makeSim(quality, 1 / (rate * nPref));
+    stepMs = await stepTime(sim);
+    if (nMin * stepMs > 1.25 * budget) { quality = ORDER[ORDER.indexOf(quality) - 1]; stepMs = estimate(quality); sim = null; }
+  }
+}
+if (!nSteps) { nSteps = nPref; while (nSteps > nMin && stepMs && nSteps * stepMs > budget) nSteps--; }
+const simDt = 1 / (rate * nSteps);
+if (!sim || sim.grid.nx !== QUALITY_GRIDS[quality].nx) sim = makeSim(quality, simDt);
+sim.setDt(simDt);
 const renderer = new Renderer(device, format, sim, RENDER_PRESETS[quality]);
 const [LX, LY, LZ] = sim.size;
 
 const camera = new OrbitCamera();
-camera.target = [LX / 2, 0.2, LZ / 2];
-camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 1.75;
-const lamp = { pos: [LX * 0.62, 1.05, LZ * 0.35], intensity: 2.4 };
+camera.target = [LX / 2, 0.24, LZ / 2];
+camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 2.15;
+const lamp = { pos: [LX * 0.62, 1.15, LZ * 0.35], intensity: 2.4 };
 
 let scale = Number(query.get('scale')) || 1;
-const state = { grab: null, target: [0, 0, 0], time: 0, acc: 0, exposure: 0.42 };
+const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.42 };
 
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -160,35 +207,39 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 // ---- frame ------------------------------------------------------------------
-function frame(dt) {
+// steps: simulation steps to take before drawing.
+function frame(steps = nSteps) {
   resize();
   const encoder = device.createCommandEncoder();
-  state.acc = Math.min(state.acc + dt, 3.01 * sim.opts.dt);
-  const steps = Math.floor(state.acc / sim.opts.dt + 1e-6);
-  if (steps > 0) { sim.step(encoder, steps); state.acc -= steps * sim.opts.dt; state.time += steps * sim.opts.dt; }
+  if (steps > 0) { sim.step(encoder, steps); state.time += steps * sim.opts.dt; }
   const view = viewFor(canvas.width / canvas.height);
   renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure);
   device.queue.submit([encoder.finish()]);
   sim.readBodies();
 }
 
-const app = { device, sim, renderer, camera, lamp, state, frame, viewFor, quality, lite, stepMs, setScale: (s) => { scale = s; } };
+const app = { device, sim, renderer, camera, lamp, state, frame, viewFor, quality, hz, rate, nSteps, stepMs, setScale: (s) => { scale = s; } };
 window.app = app;
 
 if (!query.has('manual')) {
-  let last = performance.now(), ema = 16.7, shown = 0, ceiling = 1, ceilingUntil = 0, lastProbe = 0, frames = 0;
+  let last = performance.now(), ema = interval, shown = 0, ceiling = 1, ceilingUntil = 0, lastProbe = 0, frames = 0;
   const fixedScale = query.has('scale');
   const loop = (now) => {
-    const ms = now - last; last = now;
+    const ms = now - last;
+    // On a display paced at half its rate, every other refresh is skipped.
+    if (ms < 0.75 * interval) { requestAnimationFrame(loop); return; }
+    last = now;
     ema += (Math.min(ms, 100) - ema) * 0.08;
-    frame(Math.min(ms, 50) / 1000);
+    // One batch of steps per display refresh that went by, so simulated time
+    // follows the clock. Past three refreshes the simulation slows down.
+    frame(nSteps * Math.min(3, Math.max(1, Math.round(ms / interval))));
     // Resolution follows the frame time. A scale that dropped frames is not
-    // tried again for 20 seconds.
-    // The first frames include pipeline compilation.
-    if (++frames < 90) ema = 16.7;
+    // tried again for 20 seconds. The first frames include pipeline
+    // compilation and are ignored.
+    if (++frames < 90) ema = interval;
     else if (!fixedScale) {
-      if (ema > 19.5 && scale > 0.35) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(0.35, scale * 0.9); ema = 16.7; lastProbe = now; }
-      else if (ema < 17.6 && now - lastProbe > 2500 && scale < 1) {
+      if (ema > 1.17 * interval && scale > 0.35) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(0.35, scale * 0.9); ema = interval; lastProbe = now; }
+      else if (ema < 1.055 * interval && now - lastProbe > 2500 && scale < 1) {
         const cap = now < ceilingUntil ? ceiling : 1;
         scale = Math.min(cap, scale * 1.06); lastProbe = now;
       }
@@ -196,7 +247,7 @@ if (!query.has('manual')) {
     if (now - shown > 400) {
       shown = now;
       const g = sim.grid;
-      hud.textContent = `${(1000 / ema).toFixed(0)} fps   ${g.nx}×${g.ny}×${g.nz} cells${lite ? ' (lite)' : ''}   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
+      hud.textContent = `${(1000 / ema).toFixed(0)} fps (display ${hz} Hz)   ${g.nx}×${g.ny}×${g.nz} cells   ${nSteps} step${nSteps > 1 ? 's' : ''} per frame   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
     }
     requestAnimationFrame(loop);
   };

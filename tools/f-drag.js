@@ -1,9 +1,9 @@
 // Drag the ball with the mouse spring along a fast path through the water.
 const { Fluid, QUALITY_GRIDS, device, run, stats, brief, print, flags } = ctx;
 const R = 0.065;
-const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'low'], nBodies: 1, maxRadius: R, depth: 0.33, cycles: +(flags.CYCLES || 2), ...(flags.DT ? { dt: 1 / +flags.DT, thinc: +(flags.THINC || 4) } : {}) });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'low'], nBodies: 1, maxRadius: R, cycles: +(flags.CYCLES || 2), ...(flags.SM ? { smooth: +flags.SM } : {}), ...(flags.AUTO ? { autoThinc: true } : {}), ...(flags.DT ? { dt: 1 / +flags.DT, thinc: +(flags.THINC || 4) } : {}) });
 const [LX, LY, LZ] = sim.size;
-sim.setBody(0, { pos: [LX / 2, 0.42, LZ / 2], radius: R, density: 500 });
+sim.setBody(0, { pos: [LX / 2, 0.46, LZ / 2], radius: R, density: 500 });
 sim.setControl(0, {});
 await run(sim, 60);
 const speed = +(flags.SPEED || 1.5);
@@ -11,7 +11,7 @@ let t = 0;
 for (let f = 0; f < +(flags.FRAMES || 360); f++) {
   t += 1 / 60;
   // figure of eight through the water, dipping and lifting
-  const target = [LX / 2 + 0.3 * Math.sin(speed * 2.2 * t), 0.27 + 0.2 * Math.sin(speed * 3.1 * t), LZ / 2 + 0.13 * Math.sin(speed * 4.4 * t)];
+  const target = [LX / 2 + 0.4 * Math.sin(speed * 2.2 * t), 0.30 + 0.2 * Math.sin(speed * 3.1 * t), LZ / 2 + 0.13 * Math.sin(speed * 4.4 * t)];
   sim.setControl(0, { target, grab: f < 300 ? 1 : 0 });
   await run(sim, flags.DT ? Math.round(+flags.DT / 60) : 2, 2);
   if (f % 30 === 29) {

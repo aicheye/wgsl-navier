@@ -6,6 +6,7 @@ export const RENDER_PRESETS = {
   low: { photons: [256, 128], caustic: [512, 256] },
   medium: { photons: [384, 192], caustic: [768, 384] },
   high: { photons: [512, 256], caustic: [1024, 512] },
+  ultra: { photons: [640, 320], caustic: [1024, 512] },
 };
 
 export class Renderer {

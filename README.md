@@ -18,8 +18,11 @@ Needs a browser with WebGPU. Firefox on Linux has it switched off: open
 the lamp. Drag anywhere else to
 orbit, and scroll or pinch to zoom.
 
-URL options: `?q=low|medium|high|lite` fixes the grid, `?scale=0.5` fixes the
-render resolution, `?r=0.05` sets the ball radius in metres.
+URL options: `?q=low|medium|high|ultra` fixes the grid, `?n=2` fixes the steps
+per frame, `?hz=60` fixes the frame rate, `?scale=0.5` fixes the render
+resolution, `?r=0.05` sets the ball radius in metres.
+
+The project's goals and rules are in `CLAUDE.md`.
 
 ## How it works
 
@@ -39,9 +42,17 @@ Simulation (`src/fluid.js`), all in compute shaders:
 - Air connected to the top of the tank is found by a bit-packed flood fill and
   held at atmospheric pressure. Enclosed air is solved, so a bubble keeps its
   volume.
-- The ball is a rigid body. Its faces are cut out of the grid by area
-  fraction, the force on it is the integral of the solved pressure, and its
-  mass, gravity and the mouse spring do the rest.
+- The ball and the water are one linear system. The pressure equation carries
+  the ball's unknown velocity on the closed part of every cell face, and the
+  ball obeys Newton's law with the integral of that same pressure. Because the
+  system is linear in the change of ball velocity dV, the multigrid solves four
+  right-hand sides at once in vec4 arithmetic: the pressure p0 for an
+  unchanged ball velocity, and the responses q_x, q_y, q_z to a unit change
+  along each axis. Then `(M + Ma) dV = dt F_ext + force(p0)` with
+  `Ma = surface integral of q`, a 3×3 added-mass matrix that the solve
+  returns for the ball's current position, and `p = p0 - dV . q`. Buoyancy,
+  added mass, wave damping of a bobbing ball and the suction of a cavity are
+  not modelled separately. They are this solve.
 
 Rendering (`src/render.js`, `src/shaders.js`):
 
@@ -56,42 +67,66 @@ Rendering (`src/render.js`, `src/shaders.js`):
 - Water absorbs red light fastest (0.75, 0.14, 0.07 per metre), which is
   stronger than clean water so the tint shows in a 1 m tank.
 
-One numerical correction is applied: the water gets a uniform expansion rate
-of at most 1% per second that cancels volume lost to the unfinished pressure
-solve during violent motion.
+## What is not first principles
+
+Listed so that none of it is hidden. Each item is a number or rule that does
+not come from the equations.
+
+- Volume: the water gets a uniform expansion rate of at most 1% per second
+  that cancels volume lost to the unfinished pressure solve in violent motion.
+- Speed limit: velocities are capped at what the volume transport can follow
+  (2.9 cells per sub-step, sub-steps chosen from the fastest velocity).
+- The hand is a damped spring to the pointer (500 N/m, 30 N s/m, at most
+  120 N and 5 m/s). The ball stops dead at a wall instead of bouncing.
+- A cell face less than 5% open counts as closed. Open air is held at
+  atmospheric pressure instead of being solved.
+- No surface tension and no viscosity beyond the numerical one.
+- Drawing: the surface is the 0.5 level of the volume fraction after a
+  3-point smoothing, the brightness of focused light is capped at 24 times
+  the unfocused value, and the water absorbs more than clean water does.
 
 ## Measured
 
-On an AMD Radeon 760M integrated GPU, headless Chromium:
+On an AMD Radeon 760M integrated GPU, headless Chromium. The tank is 1.2 m
+long, 0.6 m wide and 0.6 m tall on every grid.
 
-| grid | cells | simulation per frame (2 steps of 1/120 s) |
-| --- | --- | --- |
-| low | 64×40×32 | 5.5 ms |
-| medium | 96×56×48 | 12.4 ms |
-| high | 128×80×64 | 33 ms |
+| grid | cells | cell size | one simulation step |
+| --- | --- | --- | --- |
+| low | 64×32×32 | 1.88 cm | 2.6 ms |
+| medium | 96×48×48 | 1.25 cm | 6.9 ms |
+| high | 128×64×64 | 0.94 cm | 17.4 ms |
+| ultra | 160×80×80 | 0.75 cm | 31.9 ms |
 
-Rendering takes 0.9 to 2.2 ms at 1080p. The page times one step at start-up and
-picks the largest grid that fits. `lite` takes one step of 1/60 s per frame on
-the low grid for slower GPUs.
+At start-up the page measures the display's refresh rate and the time of one
+step, picks the finest grid that fits in 55% of a frame, and then takes as
+many steps per frame as still fit, up to a step of 1/120 s. On this GPU at
+60 Hz that is the medium grid with one step of 1/60 s per frame.
 
 Checks (`npm test`, more in `tools/`):
 
-- Still water stays still: speeds below 2 mm/s, volume constant to 0.001%.
-- First sloshing mode: period 1.337 s against 1.3335 s analytic, amplitude
-  0.995 of initial after three periods.
-- A rising bubble keeps its volume to 0.3% over 0.2 s.
-- A floating ball of density 450 kg/m³ settles with pressure force equal to
-  its weight.
+- Still water stays still: speeds below 0.2 mm/s, volume constant to 0.0003%.
+- First sloshing mode: period 1.449 s against 1.4448 s analytic, amplitude
+  1.002 of initial after six periods. With a step of 1/60 s: 1.4505 s and
+  0.981.
+- Added mass of a submerged sphere, read from the coupled solve: 0.998, 1.003
+  and 1.001 times the potential-flow value (2/3) pi rho R^3 on the low, medium
+  and high grids. No added-mass constant exists in the code.
+- A ball dropped onto the water: the heights of its successive bobs agree to
+  2 mm between steps of 1/120 s and 1/60 s and between the low and medium
+  grids. The bobbing loses most of its height in three cycles by making
+  waves, and afterwards the ball rides the waves that the tank reflects back.
+- A ball dragged at 2 m/s follows the same path to 5 mm on four combinations
+  of grid and time step after 1.5 s.
 
 ## Limits
 
-- Features smaller than two cells (3 cm on the low grid) are not drawn, so
+- Features smaller than two cells (3.8 cm on the low grid) are not drawn, so
   small bubbles and spray are missing on low and appear on high.
-- No surface tension and no viscosity model beyond the numerical one.
-- The trailing air cavity needs entry speeds above about 3 m/s. Below that the
-  water closes around the ball, which matches the potential-flow estimate for
-  this depth.
-- Not tested on a phone. The low and lite modes are sized for one from
-  desktop measurements.
+- Waves in the tank last a long time, because nothing but the numerical
+  scheme damps them.
+- A sphere of exactly the water's density drifts upward at 0.13 m/s² on the
+  low grid (0.03 on high): the sphere's volume on the grid differs from the
+  exact one by 2%.
+- Start-up measurement in Firefox was not tested in a visible window.
 - `src/waves` and `tools/waves` hold an earlier spectral wave solver that the
   page no longer uses.

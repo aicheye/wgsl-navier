@@ -13,7 +13,7 @@ await page.waitForFunction(() => window.app, null, { timeout: 20000 });
 await page.evaluate(async ([script, flags]) => {
   Object.assign(globalThis, flags);
   const app = window.app;
-  const run = async (frames, dt = 1 / 60) => { for (let i = 0; i < frames; i++) app.frame(dt); await app.device.queue.onSubmittedWorkDone(); };
+  const run = async (frames) => { for (let i = 0; i < frames; i++) app.frame(); await app.device.queue.onSubmittedWorkDone(); };
   const snap = async (name) => { app.frame(0); await app.device.queue.onSubmittedWorkDone(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); await window.__shot(name); };
   const AsyncFunction = (async () => {}).constructor;
   await new AsyncFunction('app', 'run', 'snap', script)(app, run, snap);
