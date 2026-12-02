@@ -45,3 +45,5 @@ possible and how it is running on their phone.
 - `npm test` runs the solver checks in headless Chromium.
 - The site is deployed on Vercel as project `wgsl-navier`, at
   navier.seanyang.ca.
+- Production deploys from `main`. `sean/devel` reaches `main` by pull
+  request, and every push to `sean/devel` gets a preview deployment.

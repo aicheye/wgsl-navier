@@ -35,8 +35,19 @@ Simulation (`src/fluid.js`), all in compute shaders:
   with real densities (998 and 1.2 kg/m³) and one pressure field.
 - The water volume fraction moves with THINC/SW volume-of-fluid transport in
   flux form with the Weymouth-Yue correction, so volume is conserved and the
-  interface stays about one cell wide.
-- Velocity moves with second-order semi-Lagrangian transport of momentum.
+  interface stays about one cell wide. One pass follows the water over 2.9
+  cells. The pass that moves the ball counts the sub-steps this step needs
+  from the fastest velocity the last projection left, on the GPU, so calm
+  water takes one sub-step and a splash takes as many as it needs.
+- Velocity moves along the flow as momentum over density, both interpolated
+  at the point the fluid came from. One such look-up smooths the field: a
+  wave 16 cells long lost 4.5% of its height every half period. The error is
+  measured by carrying the result back along the same flow and comparing it
+  with the field it started from; half of the difference is added back
+  (MacCormack; Selle et al. 2008), with the same density-weighted
+  interpolation both ways. The corrected value is kept within the eight
+  values the first look-up was interpolated from. The same wave now loses
+  0.3% per half period.
 - Pressure solves `div((1/rho) grad p) = div(u*) / dt` by conjugate gradients.
   The preconditioner is one symmetric multigrid V-cycle on the same matrix:
   red-black Gauss-Seidel, two sweeps down and two up in mirrored order. Coarse
@@ -68,7 +79,11 @@ Simulation (`src/fluid.js`), all in compute shaders:
   so it loads none. The coarse levels have the same map: a coarse cell made
   only of plain cells has one unknown and the coefficient 2^level / rhoW.
   The transport leaves rounding errors of 1e-7 in the volume fraction of full
-  cells, so a face counts as full of water from 1 - 1e-4 on.
+  cells, so a face counts as full of water from 1 - 1e-4 on. Velocity is
+  stored as one array per component, so a transport pass along x reads 4
+  bytes of velocity per cell instead of 16. The corrected velocity is
+  computed inside the pass that builds the pressure system, its only reader,
+  and is never stored on its own.
 - Momentum and density go to the velocity transport through 16-bit float
   textures, which the GPU can interpolate. Both are rounded to the nearest
   16-bit value in the shader, and the momentum is made from the rounded
@@ -87,23 +102,50 @@ Rendering (`src/render.js`, `src/shaders.js`):
 - Each camera ray is marched through the volume fraction field and bent by
   Snell's law at every water/air interface it crosses, with Fresnel reflection
   and total internal reflection. The surface, bubbles and cavities are all
-  drawn by this one rule. Glass walls refract and reflect the same way.
-- Floor light: a grid of rays from the lamp is traced through the same field.
-  Each triangle of neighbouring rays is drawn where it lands with brightness
-  (aimed area / landed area). Light reflected by the walls is included. The
-  ball's shadow is the set of rays the ball stops.
-- Water absorbs red light fastest (0.75, 0.14, 0.07 per metre), which is
-  stronger than clean water so the tint shows in a 1 m tank.
+  drawn by this one rule.
+- The tank is four panes of 10 mm float glass (index 1.52) on a tiled table.
+  Every camera ray and every lamp ray obeys Snell's and Fresnel's laws at each
+  face of the glass, with water or air against the inner face as the
+  simulation has it. Light that enters a pane beyond the critical angle runs
+  along it by total internal reflection, which is what lights the edges.
+- Light is absorbed along its path at three wavelengths (611, 549 and 464 nm,
+  the display's red, green and blue). Water: 0.265, 0.0554 and 0.0101 per
+  metre, from Pope and Fry's 1997 table for pure water. Glass: 10.7, 5.0 and
+  4.6 per metre, which gives the green edges.
+- The lamp is a sphere of 18 mm radius. Its radiance follows from the same
+  intensity that lights the floor, so its image in the water, the glass and
+  the ball has the brightness that belongs to it.
+- Floor light: lamp rays are traced through the same field from four points
+  on the lamp. Each triangle of neighbouring rays is drawn where it lands
+  with the energy it carries. Light the walls reflect is folded back into the
+  tank, including light reflected by two walls. The ball's shadow is the set
+  of rays the ball stops, and its soft edge comes from the lamp's size.
+- The room is one description (pale walls, two windows, a light overhead),
+  used for what is seen and reflected and, integrated over directions, for
+  the ambient light on the table and the ball.
 
 ## What is not first principles
 
 Listed so that none of it is hidden. Each item is a number or rule that does
 not come from the equations.
 
-- Volume: the water gets a uniform expansion rate of at most 1% per second
-  that cancels volume lost to the unfinished pressure solve in violent motion.
+- Volume: violent motion loses about 1.5e-4 of the water per step, half
+  where the transport clips the volume fraction to [0, 1] and half through
+  the divergence the two pressure iterations leave. The water is counted
+  every step (in two integers, to 1e-10 of the total) and what is missing is
+  returned in the next step as a uniform expansion rate of the water. The
+  return is exact in total and not local: water lost at a splash comes back
+  spread over the whole body. The earlier rule (a rate proportional to the
+  loss, at most 1% per second) left the water 0.65% low after a 6 s drag;
+  this one leaves it 0.003% low.
 - Speed limit: velocities are capped at what the volume transport can follow
-  (2.9 cells per sub-step, sub-steps chosen from the fastest velocity).
+  with six sub-steps (17.4 cells per step). The page dispatches the sub-steps
+  from a velocity reading one or two frames old, doubled, and for a hand
+  speed of 5 m/s while the ball is held; the solver uses as many of them as
+  the step needs.
+- The corrected velocity transport is limited to the range of the values
+  around the point the fluid came from. Where the limit acts, the transport
+  is first order as before.
 - The hand is a damped spring to the pointer (500 N/m, 30 N s/m, at most
   120 N and 5 m/s). The ball stops dead at a wall instead of bouncing.
 - A cell face less than 5% open counts as closed. Open air is held at
@@ -124,9 +166,26 @@ not come from the equations.
   after 5 s, and a larger grid is taken when its predicted step fits in 55%
   of a refresh. The rules are in `src/main.js`.
 - No surface tension and no viscosity beyond the numerical one.
-- Drawing: the surface is the 0.5 level of the volume fraction after a
-  3-point smoothing, the brightness of focused light is capped at 24 times
-  the unfocused value, and the water absorbs more than clean water does.
+- Drawing follows one ray per pixel. At an interface the reflected ray is
+  followed when it carries more than 10% (50% at the tank side of the
+  glass); the other branch is added only where it leaves for the room.
+- A ray is followed over 8 surface events, 12 glass faces and 32 reflection
+  pairs inside a pane (2% of the light is left after those). Past that,
+  glass rays are black and tank rays get the mean radiance of the lit floor,
+  so pane edges seen end-on are darker than real ones.
+- The lamp is four points plus a Gaussian that assumes a flat surface. A
+  triangle of lamp rays is taken to land on no less than one texel of the
+  floor map (2.3 mm on the high grid), which bounds the brightness of a
+  focus. This replaces the earlier cap at 24 times the unfocused value.
+- The table outside the tank is lit by the lamp without the tank's shadow or
+  caustics. The ball is lit along the straight line to the lamp, without
+  caustics or the water's shadow. Ambient light on the tank floor is not
+  attenuated by the water.
+- The four corners of the tank are solid glass. The room, the tiles, the
+  ball's paint, the lamp's strength and the exposure are a description of
+  the scene. The tone curve is the ACES fit, a display transform. The
+  surface is the 0.5 level of the volume fraction. The glass absorption
+  values were not checked against their source (Rubin 1985) in this work.
 
 ## Measured
 
@@ -135,20 +194,32 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 
 | grid | cells | cell size | one simulation step |
 | --- | --- | --- | --- |
-| low | 64×32×32 | 1.88 cm | 1.9 ms |
-| medium | 96×48×48 | 1.25 cm | 4.4 ms |
-| high | 128×64×64 | 0.94 cm | 9.5 ms |
-| ultra | 160×80×80 | 0.75 cm | 17.2 ms |
+| low | 64×32×32 | 1.88 cm | 1.5 ms |
+| medium | 96×48×48 | 1.25 cm | 3.0 ms |
+| high | 128×64×64 | 0.94 cm | 6.5 ms |
+| ultra | 160×80×80 | 0.75 cm | 12.4 ms |
 
-Those are steps of 1/120 s in still water, where every water cell is plain.
-The commit before this one reached them only in still water: once the water
-moved, rounding in the volume fraction left no cell plain, and a step on the
-high grid took 9.7 to 9.9 ms while the ball was dragged. It now takes 7.8 to
-9.2 ms in the same drag (`tools/f-motion.js`). The time rises during a long
-violent drag, because the water fills with cells that hold some air: after
-20 s of it one water cell in five is still plain (`tools/f-kinds.js`). In a
-fast drag the residual of the pressure system falls to 0.15, 0.064 and 0.018
-of its start after one, two and three iterations on the high grid.
+Those are steps of 1/120 s with two transport sub-steps in still water,
+where every water cell is plain, in the first seconds of load
+(`tools/f-perf.js`). The commit before took 1.9, 4.4, 9.5 and 17.2 ms. With
+the sub-steps the solver chooses, a step on the high grid takes 6.2 ms in
+still water (one sub-step, at 1/60 s or 1/120 s) and 7.1 to 9.7 ms while the
+ball is dragged at 1/60 s (two to four sub-steps, `tools/f-motion.js`). The
+time rises during a drag because the water fills with cells that hold some
+air: after 4 s of it 37% of the water cells are still plain
+(`tools/f-kinds.js`). Below 0.25 m the mean air fraction is then 0.4%, most
+of it in bubbles the grid resolves, which leave in about 2 s. What stays is
+air spread thinner than one part in 100 over half of the cells; it leaves
+slowly, because the grid moves it with the water. In a fast drag the
+residual of the pressure system falls to 0.15, 0.064 and 0.018 of its start
+after one, two and three iterations on the high grid (measured before the
+corrected velocity transport).
+
+Where the step went on the high grid (ms, one pass group repeated,
+`tools/f-prof.js`): first velocity look-up 0.53, volume transport 0.47 per
+sub-step, coefficients with the velocity correction 1.07, projection 0.43.
+The correction costs 0.5 ms a step. One velocity buffer per component took
+0.26 ms off each transport sub-step.
 
 Tried and measured without gain (`tools/f-guess.js`, `tools/f-conv.js`): one
 iteration instead of two from a better first guess (the last two pressures
@@ -158,20 +229,22 @@ iterations leave. Trilinear instead of constant interpolation between the
 multigrid levels leaves the residual per iteration unchanged.
 
 The page measures nothing before its first frame. It starts on the grid it
-ran at the last visit, 128×64×64 on a first visit: 0.26 s after navigation in
-Chromium and 0.25 to 0.30 s in Firefox on this GPU. It reads the GPU time of
+ran at the last visit, 128×64×64 on a first visit: the solver and renderer
+are built 0.25 to 0.29 s after navigation in Chromium on this GPU, and the
+first frame is on screen at 0.6 s. It reads the GPU time of
 its own steps and drawing from timestamp queries while it runs. The loop is
 paced by the display and draws a frame every m-th refresh, where m is the
 smallest number for which the steps fit in 80% of the frame.
 
 - Chromium, 60 Hz, 1280×720: 128×64×64 at 60 frames a second and full
-  resolution. A step of 1/60 s takes 8.4 to 8.7 ms, the drawing 1.8 ms.
-- Chromium with `?free` (loop not paced by the display): 112 to 116 loops a
-  second on 128×64×64, a step 6.5 ms. The commit before reached 75.
+  resolution. A step of 1/60 s takes 7.9 to 8.6 ms, the drawing 2.2 ms (1.8
+  before the glass panes).
+- Chromium with `?free` (loop not paced by the display): 112 loops a second
+  on 128×64×64, a step 6.4 ms.
 - Firefox 161 in a visible 2880×1750 window on a 120 Hz compositor without a
-  screen: 128×64×64 at 57 to 60 frames a second (m = 2) and 90% resolution.
-  A step takes 8.4 to 10.8 ms, the drawing 4.2 to 4.7 ms at full resolution.
-  The commit before ended on 64×32×32 there.
+  screen: 128×64×64 at 60 frames a second (m = 2) and 90 to 100% resolution.
+  A step takes 6.6 to 7.0 ms (8.4 to 10.8 before), the drawing 4.2 to 4.6 ms
+  at full resolution.
 
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in
@@ -190,32 +263,36 @@ its memory clock stays at 1600 MHz and then rises to 2800 MHz.
 
 Checks (`npm test`, more in `tools/`):
 
-- Still water stays still: speeds below 0.04 mm/s, volume constant to
-  0.0007%.
-- First sloshing mode: period 1.4487 s against 1.4448 s analytic. The wave
-  loses 2.0% of its amplitude in three periods (2.3% with a step of 1/60 s,
-  2.4% on the medium grid). Earlier versions of this file reported 0.4% gain
-  instead. That number was two rounding errors cancelling: this GPU rounds
-  towards zero when it stores into a 16-bit float texture, which shrank the
-  momentum by 2.4e-4 per step on average and the density of water (998
-  stored as 997.5) by 5e-4, and velocity is their ratio. Both are now
-  rounded to nearest in the shader.
+- Still water stays still: speeds below 0.04 mm/s, volume constant to seven
+  digits.
+- Sloshing (`tools/f-slosh.js`): the first mode has a period of 1.448 s
+  against 1.4448 s analytic, and its six peaks over three periods are 1.009,
+  1.007, 1.007, 1.008, 1.007 and 1.008 times the starting amplitude. With
+  the single look-up they fell to 0.980. The eighth mode on the low grid (a
+  wave 16 cells long, 0.2 cells high) keeps 1.07 down to 1.03 over ten half
+  periods; with the single look-up it fell from 1.005 to 0.73. Its period is
+  0.452 s against 0.438 s analytic. The first peak is above 1 with both
+  transports (1.07, and 1.02 on the high grid) and below 1 for a wave three
+  times as high; the cause was not found.
 - Added mass of a submerged sphere, from Newton's law: the ball is pushed
   with a known force in still water without gravity, and its acceleration
-  gives the mass that moves with it. With the solve converged: 1.009, 0.994
+  gives the mass that moves with it. With the solve converged: 1.008, 0.994
   and 1.002 times the potential-flow value (2/3) pi rho R^3 on the low,
-  medium and high grids. With the two iterations the page runs: 1.017, 1.020
-  and 1.027. No added-mass constant exists in the code.
+  medium and high grids. With the two iterations the page runs: 1.003, 1.008
+  and 1.016 (1.017, 1.020 and 1.027 with the single look-up). No added-mass
+  constant exists in the code.
 - A ball dropped onto the water: the heights of its first three bobs agree
-  to 3 mm between steps of 1/120 s and 1/60 s and between the low and medium
-  grids. The bobbing loses most of its height in three cycles by making
+  to 5 mm between steps of 1/120 s and 1/60 s and to 1.5 mm between the low
+  and medium grids. The bobbing loses most of its height in three cycles by making
   waves, and afterwards the ball rides the waves that the tank reflects back.
-- A ball dragged by the hand spring follows the same path to 6 mm on four
-  combinations of grid and time step after 3 s. With a step of 1/60 s on the
-  medium grid the water volume is 0.16% low at that point.
+- A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
+  to 1 mm after 3 s on the low and medium grids at 1/120 s, and on the low,
+  medium and high grids at 1/60 s. The two time steps differ by 5 mm there.
+  The water volume stays within 0.009% of its start during the drag (0.4%
+  low after 5 s before this commit).
 - Changing the grid (`tools/f-adopt.js`): the water volume is the same to
-  seven digits before and after a change (259.2013 l), and grows by 0.005%
-  over six changes and the 720 steps between them. Still water carried
+  seven digits before and after a change, and is 259.2000 to 259.2001 l over
+  six changes and the 720 steps between them. Still water carried
   through six changes gains speeds of at most 0.6 mm/s per change. A
   sloshing wave carried low, medium, high, medium, low keeps periods of
   1.442 to 1.452 s (1.4485 s without changes). A dragged ball carried
@@ -232,7 +309,12 @@ Checks (`npm test`, more in `tools/`):
   exact one by 2%.
 - 128×64×64 at more than 100 frames a second is reached only in Chromium's
   free loop at 1280×720 on this GPU. Paced by a 120 Hz display it would need
-  a step and a drawing in 8.3 ms together; the step alone takes 6.5 to 9 ms.
+  a step and a drawing in 8.3 ms together; the step alone takes 6.2 ms in
+  still water and 7 to 10 ms in a drag.
+- Air mixed into the water below the cell size has no velocity of its own.
+  Real bubbles of that size rise at about 0.2 m/s and are gone in two
+  seconds; here the thin remainder stays for much longer, and each cell that
+  holds some of it costs the solver more than a cell of plain water.
 - Firefox was tested on a compositor without a screen, not on a physical
   display. A page opened in a background tab starts when it is shown.
 - Without GPU timestamps the display-paced loop cannot time its steps. It

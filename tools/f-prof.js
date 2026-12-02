@@ -6,7 +6,7 @@ sim.setBody(0, { pos: [0.6, 0.3, 0.3], radius: 0.065, density: 500 }); sim.setCo
 await run(sim, 16, 2);
 const J = sim.jobs, lv = sim.levels, o = sim.opts;
 const groups = {
-  advect: [J.advect], thinc3: J.thinc[sim.phiCur][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], resid: [J.bodyDotX, J.resid],
+  advect: [J.advect], thinc3: J.thinc[0][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], resid: [J.bodyDotX, J.resid],
   build: [...lv.map((L) => L.build), ...lv.map((L) => L.diag)], smoothFirst: J.smoothFirst, smooth0x2: J.smooth0, restrict0: [lv[0].restrict], prolong0: [lv[0].prolong],
   ...(lv[0].smooth ? { smooth1x2: lv[0].smooth } : {}), ...(lv[1] ? { restrict1: [lv[1].restrict], prolong1: [lv[1].prolong] } : {}),
   ...(lv[1]?.smooth ? { smooth2x2: lv[1].smooth } : {}),

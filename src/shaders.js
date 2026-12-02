@@ -20,8 +20,17 @@ const BLOCK = ${fl(4 * g.dx)};
 const INV_BLOCK = ${fl(1 / (4 * g.dx))};
 const CDIMS = vec3i(${g.nx / 4}, ${g.ny / 4}, ${g.nz / 4});
 const N_W = 1.333;                               // refractive index of water
-const SIGMA = vec3f(${o.absorption.map(fl).join(', ')});   // absorption per metre
+const SIGMA = vec3f(${o.absorption.map(fl).join(', ')});   // absorption of water per metre, for red, green, blue
+const N_G = ${fl(o.glassIndex)};                 // refractive index of the glass
+const SIGMA_G = vec3f(${o.glassAbsorption.map(fl).join(', ')});   // absorption of the glass per metre
 const WALL = ${fl(o.wall)};                      // glass thickness
+// The glass: everything between the tank and this box. It stands on the table
+// (y = 0) and its top is level with the top of the grid.
+const G_LO = vec3f(${fl(-o.wall)}, 0.0, ${fl(-o.wall)});
+const G_HI = vec3f(${fl(lx + o.wall)}, ${fl(ly)}, ${fl(lz + o.wall)});
+const GLASS_EVENTS = ${o.glassEvents};
+const GUIDE_HITS = ${o.guideHits};
+const FOLLOW = ${fl(o.follow)};
 const LAMP_R = ${fl(o.lampRadius)};
 const MAX_STEPS = ${o.maxSteps};
 const STEP = ${fl(0.75 * g.dx)};
@@ -123,6 +132,86 @@ fn sphere(o: vec3f, d: vec3f, c: vec3f, r: f32) -> f32 {
   return select(-1.0, t, t > 1e-4);
 }
 fn axisVec(a: i32) -> vec3f { var e = vec3f(0.0); e[a] = 1.0; return e; }
+
+// A ray across a pane, in closed form. n is the normal of the face the ray
+// came in through, pointing against it.
+//   end: 1 into the tank, 2 out into the room, -1 when the ray meets an edge
+//        of the pane or is mostly mirrored back by a face of the tank: then
+//        it has to be followed face by face.
+//   p, d: where it leaves and its direction after that face. water: the medium
+//        it enters (end 1). len: path in the glass. w: what the faces let pass.
+//   R: reflectance of the face it left through. hits: reflections on the way.
+//   lw, lp, ld, llen: when the outer face reflected part of the light and that
+//        part was followed, the rest: its share, where it left, its direction
+//        and its path in the glass.
+struct Walk {
+  p: vec3f, len: f32,
+  d: vec3f, w: f32,
+  lp: vec3f, lw: f32,
+  ld: vec3f, llen: f32,
+  R: f32, end: i32, hits: i32, water: bool,
+};
+//
+// From the room straight across a pane into the tank. q: where it entered,
+// dg: its direction in the glass.
+fn crossIn(q: vec3f, dg: vec3f, n: vec3f) -> Walk {
+  var W: Walk;
+  W.end = -1; W.lw = 0.0; W.hits = 0;
+  let cg = -dot(dg, n);
+  let lg = WALL / cg;
+  let qi = q + dg * lg;
+  let t = abs(n);                                   // 1 on the axis across the pane
+  if (!all(((qi > vec3f(0.0)) & (qi < SIZE)) | (t > vec3f(0.5)))) { return W; }
+  let p = clamp(qi, vec3f(1e-4), SIZE - 1e-4);
+  let wet = fieldAt(p - n * (0.5 * DX)) > 0.5;
+  let eta = N_G / select(1.0, N_W, wet);
+  let R = fresnel(cg, eta);
+  if (R > 0.5) { return W; }
+  W.p = p; W.d = refract(dg, n, eta); W.len = lg; W.w = 1.0 - R; W.R = R; W.end = 1; W.water = wet;
+  return W;
+}
+// From the tank across a pane: out into the room, or mirrored by the outer
+// face and back into the tank.
+fn crossOut(q: vec3f, dg: vec3f, n: vec3f) -> Walk {
+  var W: Walk;
+  W.end = -1; W.lw = 0.0; W.hits = 0;
+  let cg = -dot(dg, n);
+  let lg = WALL / cg;
+  let qo = q + dg * lg;
+  let t = abs(n);
+  if (!all(((qo > G_LO) & (qo < G_HI)) | (t > vec3f(0.5)))) { return W; }
+  let R = fresnel(cg, N_G);
+  if (R <= FOLLOW) {
+    W.p = qo; W.d = refract(dg, n, N_G); W.len = lg; W.w = 1.0 - R; W.R = R; W.end = 2;
+    return W;
+  }
+  let dr = reflect(dg, n);
+  let qr = qo + dr * lg;
+  if (!all(((qr > vec3f(0.0)) & (qr < SIZE)) | (t > vec3f(0.5)))) { return W; }
+  let p = clamp(qr, vec3f(1e-4), SIZE - 1e-4);
+  let wet = fieldAt(p + n * (0.5 * DX)) > 0.5;
+  let eta = N_G / select(1.0, N_W, wet);
+  let R3 = fresnel(cg, eta);
+  if (R3 > 0.5) { return W; }
+  if (R < 1.0) { W.lw = 1.0 - R; W.lp = qo; W.ld = refract(dg, n, N_G); W.llen = lg; }
+  W.p = p; W.d = refract(dr, -n, eta); W.len = 2.0 * lg; W.w = R * (1.0 - R3); W.R = R3; W.end = 1; W.hits = 1; W.water = wet;
+  return W;
+}
+// A pane met from inside the tank, as a mirror: both faces, with the
+// reflections between them summed. x: share of the light sent back in. y: how
+// far along the pane the light from the outer face comes back, times its share
+// of x. z: its path in the glass, times its share.
+fn paneMirror(d: vec3f, n: vec3f, wet: bool) -> vec3f {
+  let eta = select(1.0, N_W, wet) / N_G;
+  let cosi = -dot(d, n);
+  let R1 = fresnel(cosi, eta);
+  let sin2 = eta * eta * (1.0 - cosi * cosi);
+  let cosg = sqrt(1.0 - sin2);
+  let R2 = fresnel(cosg, N_G);
+  let far = (1.0 - R1) * (1.0 - R1) * R2 / (1.0 - R1 * R2);
+  let share = far / max(R1 + far, 1e-9);
+  return vec3f(R1 + far, share * 2.0 * WALL * sqrt(sin2) / cosg, share * 2.0 * WALL / cosg);
+}
 `;
 
 // ---- smallest and largest field value in each 4x4x4 block -------------------
@@ -168,13 +257,25 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 // ---- light rays from the lamp -----------------------------------------------
-// One ray per node of a grid of aim points on the floor plane. Each ray is
-// followed through the tank and its landing point on the floor is stored as
-// (x, z, path length in water, weight). Weight < 0 marks a ray that did not
-// reach the floor. A ray that meets a body carries on with weight 0, which
-// gives the shadow an edge one ray spacing wide. A ray mirrored by a wall
-// stores its landing point mirrored back through that wall, so that the
-// landing points of neighbouring rays stay next to each other.
+// The lamp is a sphere, so it lights every point from a disc of directions.
+// The disc is stood for by four points, at (+-a, +-a) across the ray with
+// a = LAMP_R / sqrt(8), and a Gaussian of the same width a around each, which
+// is applied to the floor afterwards (see the blur). The four points and the
+// Gaussian together have the second moments of the disc, and a is the widest
+// spacing at which neighbouring copies of a feature still merge into one.
+//
+// One ray per node of a grid of aim points on the floor plane. The node
+// (i, j) belongs to the lamp point (i mod 2, j mod 2), so the rays of one lamp
+// point form a grid of twice the spacing. Each ray is followed through the
+// glass and the water, and its landing point on the floor is stored as
+// (x, z, path length in water, light). Light < 0 marks a ray that did not
+// reach the floor. Otherwise its whole part is the share of the light that
+// arrives, in 1/1023, and its fraction is half the path length in glass.
+// A ray that meets a body, the rim or an edge of the glass carries on with
+// no light, which gives the shadow an edge one ray spacing wide. A ray
+// mirrored by a pane stores its landing point mirrored back through that pane,
+// so that the landing points of neighbouring rays stay next to each other.
+export const LAMP_POINT = Math.SQRT1_2 / 2;    // a / LAMP_R
 export const photonWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
 @group(0) @binding(1) var fieldTex: texture_3d<f32>;
@@ -184,30 +285,46 @@ export const photonWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(5) var<storage, read_write> photons: array<vec4f>;
 @group(0) @binding(6) var gradTex: texture_3d<f32>;
 ` + MARCH + /* wgsl */ `
-fn trace(aim: vec3f) -> vec4f {
+fn trace(o: vec3f, aim: vec3f) -> vec4f {
   let dead = vec4f(0.0, 0.0, 0.0, -1.0);
-  let o = U.lamp;
   var d = normalize(aim - o);
   let inv = 1.0 / safe(d);
-  let ta = (vec3f(0.0) - o) * inv; let tb = (SIZE - o) * inv;
+  // The glass box, and the tank inside it.
+  let ta = (G_LO - o) * inv; let tb = (G_HI - o) * inv;
   let tmn = min(ta, tb); let tmx = max(ta, tb);
   let tN = max(tmn.x, max(tmn.y, tmn.z)); let tF = min(tmx.x, min(tmx.y, tmx.z));
   if (tN > tF || tN < 0.0) { return dead; }
+  let ta2 = -o * inv; let tb2 = (SIZE - o) * inv;
+  let tmn2 = min(ta2, tb2); let tmx2 = max(ta2, tb2);
+  let tN2 = max(tmn2.x, max(tmn2.y, tmn2.z)); let tF2 = min(tmx2.x, min(tmx2.y, tmx2.z));
   var axis = 0;
   if (tmn.y >= tmn.x && tmn.y >= tmn.z) { axis = 1; } else if (tmn.z >= tmn.x) { axis = 2; }
-  if (axis == 1 && d.y > 0.0) { return dead; }
-  var p = clamp(o + d * tN, vec3f(1e-4), SIZE - 1e-4);
-  var water = fieldAt(p + d * STEP) > 0.5;
-  var w = 1.0; var len = 0.0;
-  var sgn = vec2f(1.0); var off = vec2f(0.0);
-  if (axis != 1) {
-    // Through a glass side wall.
+  let q0 = o + d * tN;
+  var p: vec3f; var water = false;
+  var w = 1.0; var len = 0.0; var glen = 0.0;
+  var blocked = true;
+  if (axis == 1) {
+    // From above: through the open top, or onto the rim.
+    blocked = any(q0.xz <= vec2f(0.0)) || any(q0.xz >= SIZE.xz);
+    p = clamp(q0, vec3f(1e-4), SIZE - 1e-4);
+  } else {
+    // Through a pane, straight across it.
     let n = -sign(d[axis]) * axisVec(axis);
-    let cosi = -dot(d, n);
-    w *= 1.0 - fresnel(cosi, select(1.0, 1.0 / N_W, water));
-    w *= 0.92;
-    if (water) { d = refract(d, n, 1.0 / N_W); }
+    let R1 = fresnel(-dot(d, n), 1.0 / N_G);
+    let W = crossIn(q0, refract(d, n, 1.0 / N_G), n);
+    if (W.end == 1) {
+      blocked = false;
+      p = W.p; d = W.d; water = W.water;
+      w = (1.0 - R1) * W.w / (1.0 - R1 * W.R); glen = W.len;
+    }
   }
+  if (blocked) {
+    if (tN2 > tF2) { return dead; }
+    p = clamp(o + d * tN2, vec3f(1e-4), SIZE - 1e-4);
+    w = 0.0;
+  }
+  if (blocked || axis == 1) { water = fieldAt(p + d * STEP) > 0.5; }
+  var sgn = vec2f(1.0); var off = vec2f(0.0);
   for (var ev = 0; ev < 6; ev++) {
     let ex = boxExit(p, d);
     var tMax = ex.x;
@@ -233,22 +350,30 @@ fn trace(aim: vec3f) -> vec4f {
     let q = p + d * tMax;
     let a = i32(ex.y);
     if (a == 1) {
-      if (d.y < 0.0) { return vec4f(sgn * q.xz + off, len, w); }
+      if (d.y < 0.0) { return vec4f(sgn * q.xz + off, len, floor(w * 1023.0 + 0.5) + min(0.5 * glen, 0.99)); }
       return dead;
     }
-    // Side wall. From water most of the light is reflected back in. From air
-    // it leaves the tank.
-    if (!water) { return dead; }
+    // A pane: the light it sends back in, when that is more than FOLLOW of
+    // what the ray carries.
     let n = -sign(d[a]) * axisVec(a);
-    let Rw = fresnel(-dot(d, n), N_W);
-    if (Rw < 0.02) { return dead; }
-    w *= Rw;
+    let M = paneMirror(d, n, water);
+    if (M.x <= FOLLOW) { return dead; }
+    w *= M.x; glen += M.z;
     let h = a / 2;
     off[h] += sgn[h] * 2.0 * q[a]; sgn[h] = -sgn[h];
+    let along = d - n * dot(d, n);
+    p = clamp(q + along * (M.y / max(length(along), 1e-6)), vec3f(1e-4), SIZE - 1e-4);
     d = reflect(d, n);
-    p = q + n * 1e-4;
   }
   return dead;
+}
+// The lamp point of the node c.
+fn lampPoint(c: vec2i, aim: vec3f) -> vec3f {
+  let f = normalize(aim - U.lamp);
+  let u = normalize(cross(f, vec3f(0.0, 0.0, 1.0)));
+  let v = cross(f, u);
+  let s = vec2f(c & vec2i(1)) * 2.0 - 1.0;
+  return U.lamp + (${fl(LAMP_POINT)} * LAMP_R) * (s.x * u + s.y * v);
 }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
@@ -257,20 +382,26 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let g = vec2f(c) / vec2f(PN - 1);
   let ext = SIZE.xz * (1.0 + 2.0 * MARGIN);
   let aim = vec3f(-MARGIN * SIZE.x + g.x * ext.x, 0.0, -MARGIN * SIZE.z + g.y * ext.y);
-  photons[c.x + PN.x * c.y] = trace(aim);
+  photons[c.x + PN.x * c.y] = trace(lampPoint(c, aim), aim);
 }
 `;
 
 // ---- floor irradiance from the light rays -----------------------------------
-// Each triangle of neighbouring rays is drawn where it lands. The light it
-// carries is what the same triangle would receive on a bare floor, so its
-// irradiance is that value times (aimed area / landed area). The mesh is drawn
-// five times: as it is, and mirrored in each of the four walls, which puts
-// light that a wall reflected where it lands.
+// Each triangle of neighbouring rays of one lamp point is drawn where it
+// lands. The light it carries is what the same triangle would receive on a
+// bare floor from a quarter of the lamp, so its irradiance is that value times
+// (aimed area / landed area). A triangle is taken to land on no less than one
+// texel of the map, which is what the map can hold. A ray that the walls
+// reflect is recorded where it would land if it went on straight, in a mirror
+// image of the tank beside the tank. A triangle is drawn once for each image
+// its three corners lie in, folded back by that image's reflections and cut
+// off at the edge of the map, so each of the four meshes is drawn three times.
 export const causticWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
 @group(0) @binding(1) var<storage, read> photons: array<vec4f>;
 struct VOut { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) e: vec3f, @location(1) w: f32 };
+const HN = vec2u(${Math.floor(o.photons[0] / 2)}u, ${Math.floor(o.photons[1] / 2)}u);   // nodes of one lamp point
+const TEXEL = ${fl((sim.size[0] / o.caustic[0]) * (sim.size[2] / o.caustic[1]))};       // area of a texel of the map
 fn node(c: vec2u) -> vec4f { return photons[c.x + u32(PN.x) * c.y]; }
 fn aimOf(c: vec2u) -> vec2f {
   let g = vec2f(c) / vec2f(PN - 1);
@@ -279,31 +410,36 @@ fn aimOf(c: vec2u) -> vec2f {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOut {
   let quad = vi / 6u; let k = vi % 6u;
-  let w = u32(PN.x - 1);
-  let base = vec2u(quad % w, quad / w);
-  var ca = base; var cb = base + vec2u(1u, 0u); var cc = base + vec2u(0u, 1u);
-  if (k >= 3u) { ca = base + vec2u(1u, 0u); cb = base + vec2u(1u, 1u); }
+  let w = HN.x - 1u;
+  let sub = inst / 3u; let which = inst % 3u;
+  let base = 2u * vec2u(quad % w, quad / w) + vec2u(sub & 1u, sub >> 1u);
+  var ca = base; var cb = base + vec2u(2u, 0u); var cc = base + vec2u(0u, 2u);
+  if (k >= 3u) { ca = base + vec2u(2u, 0u); cb = base + vec2u(2u, 2u); }
   let pa = node(ca); let pb = node(cb); let pc = node(cc);
   var out: VOut;
-  if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { out.pos = vec4f(2.0, 2.0, 2.0, 1.0); out.e = vec3f(0.0); out.w = 0.0; return out; }
+  out.pos = vec4f(2.0, 2.0, 2.0, 1.0); out.e = vec3f(0.0); out.w = 0.0;
+  if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { return out; }
+  // The image of the tank each node landed in, and the one this instance draws.
+  let ia = floor(pa.xy * INV_SIZE.xz); let ib = floor(pb.xy * INV_SIZE.xz); let ic = floor(pc.xy * INV_SIZE.xz);
+  var image = ia;
+  if (which == 1u) { if (all(ib == ia)) { return out; } image = ib; }
+  if (which == 2u) { if (all(ic == ia) || all(ic == ib)) { return out; } image = ic; }
   let area = 0.5 * abs((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x));
-  let cell = SIZE.xz * (1.0 + 2.0 * MARGIN) / vec2f(PN - 1);
+  let cell = 2.0 * SIZE.xz * (1.0 + 2.0 * MARGIN) / vec2f(PN - 1);
   let area0 = 0.5 * cell.x * cell.y;
   let aim = (aimOf(ca) + aimOf(cb) + aimOf(cc)) / 3.0;
   let L = U.lamp - vec3f(aim.x, 0.0, aim.y);
   let r2 = dot(L, L);
-  let e0 = U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
-  let ratio = min(area0 / max(area, 1e-10), ${fl(o.maxFocus)});
+  let e0 = 0.25 * U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
+  let ratio = area0 / max(area, TEXEL);
   let len = (pa.z + pb.z + pc.z) / 3.0;
-  out.e = e0 * ratio * exp(-SIGMA * len);
+  let glen = 2.0 * (fract(pa.w) + fract(pb.w) + fract(pc.w)) / 3.0;
+  out.e = e0 * ratio * exp(-SIGMA * len - SIGMA_G * glen);
   let me = select(select(pc, pb, k % 3u == 1u), pa, k % 3u == 0u);
-  out.w = me.w;
-  var xz = me.xy;
-  if (inst == 1u) { xz.x = -xz.x; }
-  if (inst == 2u) { xz.x = 2.0 * SIZE.x - xz.x; }
-  if (inst == 3u) { xz.y = -xz.y; }
-  if (inst == 4u) { xz.y = 2.0 * SIZE.z - xz.y; }
-  let uv = xz / SIZE.xz;
+  out.w = floor(me.w) / 1023.0;
+  // Folded back into the tank: an odd image is a mirror image.
+  let r = me.xy * INV_SIZE.xz - image;
+  let uv = select(r, 1.0 - r, fract(0.5 * image) != vec2f(0.0));
   out.pos = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
   return out;
 }
@@ -312,8 +448,9 @@ fn fs(v: VOut) -> @location(0) vec4f { return vec4f(v.e * v.w, 1.0); }
 `;
 
 // ---- blur of the floor irradiance ---------------------------------------------
-// The lamp is a sphere, not a point, so every feature of the light on the floor
-// is spread over a disc. D.xy is the step between taps in texture coordinates.
+// The Gaussian around each lamp point (see the light rays), as it falls on the
+// floor. D.xy is the step between taps in texture coordinates: half the
+// Gaussian's width.
 export const BLUR_WGSL = /* wgsl */ `
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var lin: sampler;
@@ -335,8 +472,99 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
 }
 `;
 
+// ---- the room ------------------------------------------------------------------
+// What stands around the table: a bright room with pale walls and ceiling, two
+// windows and one light overhead. This is a description of the scene, like the colour of the ball.
+// Every ray that leaves the tank sees it, mirrored or not, and the light it
+// sheds on the table and on the ball is the integral of the same function.
+const ROOM = {
+  horizon: [1.10, 1.16, 1.24], zenith: [1.30, 1.36, 1.44],
+  // radiance, centre azimuth, half width, elevation range (radians), panes
+  panels: [
+    { L: [8.0, 8.5, 9.3], az: 2.3, hw: 0.22, e0: 0.10, e1: 0.62, panes: [2, 3] },
+    { L: [6.6, 6.3, 5.7], az: -1.0, hw: 0.12, e0: 0.16, e1: 0.80, panes: [1, 3] },
+  ],
+  // overhead: radiance, centre and half size on the plane one unit up, soft edge
+  box: { L: [4.5, 4.8, 5.2], c: [-0.3, 0.2], h: [0.25, 0.12], edge: 0.06 },
+};
+// A cone around each light that holds all of it: its axis and the cosine of its
+// half angle.
+const dirOf = (az, el) => [Math.cos(el) * Math.cos(az), Math.sin(el), Math.cos(el) * Math.sin(az)];
+const coneOf = (dir, corners) => Math.min(...corners.map((c) => { const l = Math.hypot(...c); return (c[0] * dir[0] + c[1] * dir[1] + c[2] * dir[2]) / l; })) - 1e-3;
+for (const P of ROOM.panels) {
+  P.dir = dirOf(P.az, (P.e0 + P.e1) / 2);
+  P.cos = coneOf(P.dir, [[-1, P.e0], [1, P.e0], [-1, P.e1], [1, P.e1], [0, P.e0], [0, P.e1]].map(([a, e]) => dirOf(P.az + a * P.hw, e)));
+}
+{
+  const B = ROOM.box, x = B.h[0] + B.edge, z = B.h[1] + B.edge, l = Math.hypot(B.c[0], 1, B.c[1]);
+  B.dir = [B.c[0] / l, 1 / l, B.c[1] / l];
+  B.cos = coneOf(B.dir, [[-x, -z], [x, -z], [-x, z], [x, z]].map(([a, b]) => [B.c[0] + a, 1, B.c[1] + b]));
+}
+// The table: tiles of 6 cm with 2.2 mm of grout between them.
+const TILE = { size: 0.06, grout: 0.0011, colour: [0.30, 0.37, 0.44], groutColour: 0.10 };
+
+const smooth = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };
+// Radiance of the room in the direction d (d[1] >= 0). The same as env() in
+// the scene shader.
+const roomRadiance = (d) => {
+  const k = Math.sqrt(Math.min(Math.max(d[1], 0), 1));
+  const c = ROOM.horizon.map((h, i) => h + (ROOM.zenith[i] - h) * k);
+  const az = Math.atan2(d[2], d[0]), el = Math.asin(Math.min(Math.max(d[1], -1), 1));
+  for (const P of ROOM.panels) {
+    if (d[0] * P.dir[0] + d[1] * P.dir[1] + d[2] * P.dir[2] < P.cos) continue;
+    let a = az - P.az; a -= 2 * Math.PI * Math.round(a / (2 * Math.PI));
+    const u = (a + P.hw) / (2 * P.hw), v = (el - P.e0) / (P.e1 - P.e0);
+    if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+    const fr = (x) => Math.abs(x - Math.floor(x) - 0.5);
+    const bars = 1 - smooth(0.46, 0.5, Math.max(fr(u * P.panes[0]), fr(v * P.panes[1])));
+    const edge = smooth(0, 0.02, Math.min(u, 1 - u, v, 1 - v));
+    P.L.forEach((l, i) => { c[i] += l * bars * edge; });
+  }
+  if (d[0] * ROOM.box.dir[0] + d[1] * ROOM.box.dir[1] + d[2] * ROOM.box.dir[2] > ROOM.box.cos) {
+    const B = ROOM.box, e = B.edge;
+    const dx = Math.abs(d[0] / d[1] - B.c[0]) - B.h[0], dz = Math.abs(d[2] / d[1] - B.c[1]) - B.h[1];
+    const k2 = (1 - smooth(-e, e, dx)) * (1 - smooth(-e, e, dz));
+    B.L.forEach((l, i) => { c[i] += l * k2; });
+  }
+  return c;
+};
+// The room's light on matte surfaces, by integrating roomRadiance:
+//   amb: irradiance / pi on the table.
+//   far: radiance of the table far from the lamp, which is also what the room
+//        looks like below the horizon.
+//   A, B: irradiance / pi on a surface with the normal n is A + B n, the first
+//        two orders of the expansion in spherical harmonics, with the table as
+//        the lower half of the surroundings.
+let roomLightCache = null;
+const roomLight = () => {
+  if (roomLightCache) return roomLightCache;
+  const N = 96, M = 192, dO = (1 / N) * (2 * Math.PI / M);
+  const E = [0, 0, 0], S0 = [0, 0, 0], S1 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (let i = 0; i < N; i++) {
+    const mu = (i + 0.5) / N, st = Math.sqrt(1 - mu * mu);
+    for (let j = 0; j < M; j++) {
+      const ph = (j + 0.5) / M * 2 * Math.PI, d = [st * Math.cos(ph), mu, st * Math.sin(ph)];
+      const L = roomRadiance(d);
+      for (let c = 0; c < 3; c++) {
+        E[c] += L[c] * mu * dO; S0[c] += L[c] * dO;
+        for (let k = 0; k < 3; k++) S1[k][c] += L[c] * d[k] * dO;
+      }
+    }
+  }
+  const fill = 1 - (1 - 2 * TILE.grout / TILE.size) ** 2;   // share of the table that is grout
+  const tone = 0.925;                                       // mean of the tiles' tone, see floorAlbedo
+  const mean = TILE.colour.map((t) => fill * TILE.groutColour + (1 - fill) * t * tone);
+  const amb = E.map((e) => e / Math.PI);
+  const far = mean.map((m, c) => m * amb[c]);
+  for (let c = 0; c < 3; c++) { S0[c] += far[c] * 2 * Math.PI; S1[1][c] -= far[c] * Math.PI; }
+  roomLightCache = { amb, far, mean, fill, A: S0.map((s) => s / (4 * Math.PI)), B: S1.map((v) => v.map((s) => s / (2 * Math.PI))) };
+  return roomLightCache;
+};
+
 // ---- the view ---------------------------------------------------------------
-export const sceneWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+export const sceneWgsl = (sim, o) => {
+  const R = roomLight(), v3 = (a) => `vec3f(${a.map(fl).join(', ')})`;
+  return renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
 @group(0) @binding(1) var fieldTex: texture_3d<f32>;
 @group(0) @binding(2) var coarseTex: texture_3d<f32>;
@@ -345,11 +573,15 @@ export const sceneWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(5) var causticTex: texture_2d<f32>;
 @group(0) @binding(6) var gradTex: texture_3d<f32>;
 const MAX_EVENTS = ${o.maxEvents};
-const AMB = vec3f(0.07, 0.085, 0.105);
 const LAMP_TINT = vec3f(1.0, 0.93, 0.84);
-const LAMP_COL = vec3f(60.0, 52.0, 40.0);
-const GLASS = vec3f(0.95, 0.985, 0.965);
 const BALL_COL = array<vec3f, 2>(vec3f(0.95, 0.20, 0.08), vec3f(0.08, 0.35, 0.9));
+const N_COAT = 1.5;                              // the ball's glossy coat
+// The room's light on matte surfaces (see roomLight).
+const AMB = ${v3(R.amb)};
+const TABLE_FAR = ${v3(R.far)};
+const TABLE_MEAN = ${v3(R.mean)};
+const AMB_A = ${v3(R.A)};
+const AMB_B = mat3x3f(${v3(R.B[0])}, ${v3(R.B[1])}, ${v3(R.B[2])});
 ` + MARCH + /* wgsl */ `
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -357,21 +589,18 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 }
 
 fn hash2(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453); }
-// Tiles of 6 cm. w is the width of a pixel on the floor.
+// The tiles. w is the width of a pixel on the table: the pattern is averaged
+// over it.
 fn floorAlbedo(xz: vec2f, w: f32) -> vec3f {
-  let T = 0.06;
+  let T = ${fl(TILE.size)};
   let q = xz / T; let id = floor(q); let f = fract(q);
   let e = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)) * T;
   let ww = max(w, 2e-4);
-  var k = smoothstep(0.0011 - ww, 0.0011 + ww, e);
-  k = mix(k, 0.93, clamp(ww / (0.2 * T), 0.0, 1.0));
+  var k = smoothstep(${fl(TILE.grout)} - ww, ${fl(TILE.grout)} + ww, e);
+  k = mix(k, ${fl(1 - R.fill)}, clamp(ww / (0.2 * T), 0.0, 1.0));
   let fade = clamp(ww / (0.5 * T), 0.0, 1.0);
   let tone = mix(0.90 + 0.10 * hash2(id) - 0.05 * (abs(id.x + id.y) % 2.0), 0.925, fade);
-  return mix(vec3f(0.20, 0.20, 0.20), vec3f(0.60, 0.585, 0.56) * tone, k);
-}
-fn softbox(q: vec2f, c: vec2f, h: vec2f) -> f32 {
-  let d = abs(q - c) - h;
-  return (1.0 - smoothstep(-0.06, 0.06, d.x)) * (1.0 - smoothstep(-0.06, 0.06, d.y));
+  return mix(vec3f(${fl(TILE.groutColour)}), ${v3(TILE.colour)} * tone, k);
 }
 // A light panel standing in the room: centre azimuth, half width, and
 // elevation range in radians. Dark bars split it into panes.
@@ -381,108 +610,228 @@ fn panel(az: f32, el: f32, c: f32, hw: f32, e0: f32, e1: f32, panes: vec2f) -> f
   let u = (a + hw) / (2.0 * hw); let v = (el - e0) / (e1 - e0);
   if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) { return 0.0; }
   let f = abs(fract(vec2f(u, v) * panes) - 0.5);
-  let bars = smoothstep(0.5, 0.46, max(f.x, f.y) + 0.0);
+  let bars = 1.0 - smoothstep(0.46, 0.5, max(f.x, f.y));
   let edge = smoothstep(0.0, 0.02, min(min(u, 1.0 - u), min(v, 1.0 - v)));
   return bars * edge;
 }
-// The room as the camera sees it: dark walls and nothing else.
-fn room(d: vec3f) -> vec3f {
-  let horizon = vec3f(0.030, 0.036, 0.050);
-  var c = mix(horizon, vec3f(0.004, 0.006, 0.012), pow(clamp(d.y, 0.0, 1.0), 0.5));
-  if (d.y < 0.0) { c = mix(horizon, vec3f(0.006, 0.007, 0.009), clamp(-d.y * 4.0, 0.0, 1.0)); }
-  return c;
-}
-// The room as mirrors see it: the same walls plus two standing light panels
-// and one overhead. The panels are left out of the direct view, where they
-// read as stray rectangles.
+// Radiance of the room in the direction d. Below the horizon it is the table
+// far from the lamp.
 fn env(d: vec3f) -> vec3f {
-  var c = room(d);
-  let az = atan2(d.z, d.x); let el = asin(clamp(d.y, -1.0, 1.0));
-  c += vec3f(2.6, 3.0, 3.6) * panel(az, el, 2.3, 0.50, 0.10, 0.62, vec2f(3.0, 2.0));
-  c += vec3f(2.2, 1.9, 1.5) * panel(az, el, -1.0, 0.30, 0.16, 0.80, vec2f(1.0, 2.0));
-  if (d.y > 0.03) {
-    let q = d.xz / d.y;
-    c += vec3f(1.5, 1.7, 2.1) * softbox(q, vec2f(-0.3, 0.2), vec2f(0.5, 0.3));
+  if (d.y < 0.0) { return TABLE_FAR; }
+  var c = mix(${v3(ROOM.horizon)}, ${v3(ROOM.zenith)}, sqrt(min(d.y, 1.0)));
+${ROOM.panels.map((P) => `  if (dot(d, ${v3(P.dir)}) > ${fl(P.cos)}) { c += ${v3(P.L)} * panel(atan2(d.z, d.x), asin(min(d.y, 1.0)), ${fl(P.az)}, ${fl(P.hw)}, ${fl(P.e0)}, ${fl(P.e1)}, vec2f(${fl(P.panes[0])}, ${fl(P.panes[1])})); }`).join('\n')}
+  if (dot(d, ${v3(ROOM.box.dir)}) > ${fl(ROOM.box.cos)}) {
+    let s = abs(d.xz / d.y - vec2f(${fl(ROOM.box.c[0])}, ${fl(ROOM.box.c[1])})) - vec2f(${fl(ROOM.box.h[0])}, ${fl(ROOM.box.h[1])});
+    c += ${v3(ROOM.box.L)} * (1.0 - smoothstep(${fl(-ROOM.box.edge)}, ${fl(ROOM.box.edge)}, s.x)) * (1.0 - smoothstep(${fl(-ROOM.box.edge)}, ${fl(ROOM.box.edge)}, s.y));
   }
   return c;
 }
-fn lampGlow(o: vec3f, d: vec3f) -> vec3f {
-  let L = U.lamp - o; let l = length(L);
-  let c = max(dot(d, L / l), 0.0);
-  return LAMP_COL * (0.004 * pow(c, 300.0) + 0.02 * pow(c, 4000.0));
+// The lamp is a sphere of the radius LAMP_R that shines equally in all
+// directions. U.lampI is its intensity over pi, so that a matte surface of
+// albedo 1 facing it at the distance r has the radiance U.lampI / r^2, and
+// the lamp's own radiance is U.lampI / LAMP_R^2.
+fn lampRad() -> vec3f { return LAMP_TINT * (U.lampI / (LAMP_R * LAMP_R)); }
+// Share of a ray's footprint that the lamp fills. The footprint is a cone of
+// the angular radius c around d: half a pixel for a direct view, more after a
+// reflection off a curved surface.
+fn lampCover(o: vec3f, d: vec3f, c: f32) -> f32 {
+  let L = U.lamp - o;
+  if (dot(d, L) <= 0.0) { return 0.0; }
+  let l = length(L);
+  let a = LAMP_R / l;
+  let ang = length(cross(d, L)) / l;
+  let m = min(a, c);
+  return (m * m / (c * c)) * clamp((a + c - ang) / (2.0 * m), 0.0, 1.0);
 }
+// The room with the lamp in it.
+fn sky(o: vec3f, d: vec3f, c: f32) -> vec3f { return mix(env(d), lampRad(), lampCover(o, d, c)); }
 // What a ray sees once it is outside the tank: the lamp, the table, the room.
+// The glass box is convex, so a ray that has left it does not meet it again.
 fn outside(p: vec3f, d: vec3f, dist: f32) -> vec3f {
-  if (sphere(p, d, U.lamp, LAMP_R) > 0.0) { return LAMP_COL; }
-  if (d.y < -1e-4) {
-    let t = (-WALL - p.y) / d.y;
-    if (t > 0.0) {
-      let q = p + d * t;
-      let w = (dist + t) * U.pixAngle / max(-d.y, 0.05);
-      let L = U.lamp - q; let r2 = dot(L, L);
-      let e = U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
-      let off = max(abs(q.xz - 0.5 * SIZE.xz) - 0.5 * SIZE.xz - WALL, vec2f(0.0));
-      let ao = 0.5 + 0.5 * smoothstep(0.0, 0.14, length(off));
-      let far = length(q.xz - 0.5 * SIZE.xz);
-      let c = floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB) * ao;
-      return mix(c, room(normalize(vec3f(d.x, -0.02, d.z))), smoothstep(2.0, 9.0, far)) + lampGlow(p, d);
-    }
+  var c: vec3f;
+  if (d.y < -1e-5) {
+    let t = -p.y / d.y;
+    let q = p + d * t;
+    let w = (dist + t) * U.pixAngle / max(-d.y, 0.05);
+    let L = U.lamp - q; let r2 = dot(L, L);
+    let e = U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
+    c = floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB);
+  } else {
+    c = env(d);
   }
-  return room(d) + lampGlow(p, d);
+  return mix(c, lampRad(), lampCover(p, d, 0.5 * U.pixAngle));
 }
-fn shadeBall(q: vec3f, d: vec3f, bi: i32) -> vec3f {
+// The table under a pane, seen through the glass: the tiles carry on there. Its
+// light is taken from the floor of the tank beside it.
+fn underPane(q: vec3f, d: vec3f, dist: f32) -> vec3f {
+  let w = dist * U.pixAngle / max(-d.y, 0.05);
+  let texel = 1.5 / vec2f(textureDimensions(causticTex));
+  let e = textureSampleLevel(causticTex, lin, clamp(q.xz * INV_SIZE.xz, texel, 1.0 - texel), 0.0).rgb;
+  return floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB);
+}
+// The ball: a matte body under a smooth clear coat. The coat mirrors the room
+// by Fresnel's law for its index against the medium around it, so the gloss
+// all but disappears under water. dist: length of the path from the eye.
+fn shadeBall(q: vec3f, d: vec3f, bi: i32, wet: bool, dist: f32) -> vec3f {
   let B = bodies[bi];
   let n = normalize(q - B.pos);
   let L = U.lamp - q; let r2 = dot(L, L); let l = L / sqrt(r2);
-  let wet = fieldAt(q + n * 1.5 * DX);
-  let e = U.lampI / r2 * mix(1.0, 0.85, wet);
-  let h = normalize(l - d);
-  let spec = pow(max(dot(n, h), 0.0), 80.0) * 0.5 * e * step(0.0, dot(n, l));
-  let amb = AMB * (0.65 + 0.35 * n.y);
-  let f = 0.04 + 0.96 * pow(1.0 - max(-dot(n, d), 0.0), 5.0);
-  return BALL_COL[bi] * (LAMP_TINT * e * max(dot(n, l), 0.0) + amb * 2.0) + vec3f(spec) + f * 0.35 * env(reflect(d, n));
+  let eta = select(1.0, N_W, wet) / N_COAT;
+  let cosv = max(-dot(n, d), 0.0); let cosl = max(dot(n, l), 0.0);
+  let F = fresnel(cosv, eta);
+  let e = U.lampI / r2 * cosl * (1.0 - fresnel(cosl, eta));
+  let amb = max(AMB_A + AMB_B * n, vec3f(0.0));
+  // The mirror image of the lamp is smaller than a pixel: the footprint of the
+  // pixel on the ball turns the reflected ray by twice the angle between the
+  // normals across it.
+  let c = (dist / (B.radius * max(cosv, 0.1)) + 0.5) * U.pixAngle;
+  return (1.0 - F) * BALL_COL[bi] * (LAMP_TINT * e + amb) + F * sky(q, reflect(d, n), c);
 }
 
 fn trace(o0: vec3f, d0: vec3f) -> vec3f {
   var col = vec3f(0.0); var tr = vec3f(1.0);
-  let inv = 1.0 / safe(d0);
-  // Outer faces of the glass. The top is open.
-  let lo = vec3f(-WALL); let hi = SIZE + vec3f(WALL, 0.0, WALL);
-  let ta = (lo - o0) * inv; let tb = (hi - o0) * inv;
-  let tmn = min(ta, tb); let tmx = max(ta, tb);
-  let tN = max(tmn.x, max(tmn.y, tmn.z)); let tF = min(tmx.x, min(tmx.y, tmx.z));
-  if (tN > tF || tN < 0.0) { return outside(o0, d0, 0.0); }
-  let tl = sphere(o0, d0, U.lamp, LAMP_R);
-  if (tl > 0.0 && tl < tN) { return LAMP_COL; }
-  // Inner faces.
-  let ta2 = (vec3f(0.0) - o0) * inv; let tb2 = (SIZE - o0) * inv;
-  let tmn2 = min(ta2, tb2); let tmx2 = max(ta2, tb2);
-  let tN2 = max(tmn2.x, max(tmn2.y, tmn2.z)); let tF2 = min(tmx2.x, min(tmx2.y, tmx2.z));
+  // A ray that has left for the room, from pp along pd, carrying pw. What it
+  // sees is added at the top of the loop below, the one place where the room
+  // is looked at. done: the ray that was followed is that one.
+  var pw: vec3f; var pp: vec3f; var pd: vec3f; var pdist = 0.0; var pend = false; var done = false;
+  let inv0 = 1.0 / safe(d0);
+  // The glass box.
+  let ta0 = (G_LO - o0) * inv0; let tb0 = (G_HI - o0) * inv0;
+  let tmn0 = min(ta0, tb0); let tmx0 = max(ta0, tb0);
+  let tN0 = max(tmn0.x, max(tmn0.y, tmn0.z)); let tF0 = min(tmx0.x, min(tmx0.y, tmx0.z));
+  let miss = tN0 > tF0 || tN0 < 0.0;
+  if (!miss && dot(U.lamp - o0, d0) < tN0) {
+    // The lamp is in front of the tank.
+    let k = lampCover(o0, d0, 0.5 * U.pixAngle);
+    col = k * lampRad(); tr = vec3f(1.0 - k);
+  }
   var oax = 0;
-  if (tmn.y >= tmn.x && tmn.y >= tmn.z) { oax = 1; } else if (tmn.z >= tmn.x) { oax = 2; }
-  let on = -sign(d0[oax]) * axisVec(oax);
-  if (tN2 > tF2) {
-    // Only glass on this path: the rim or a corner seen edge on.
-    let through = outside(o0 + d0 * (tF - 1e-4) + vec3f(0.0, 2e-4, 0.0), d0, tF);
-    return through * vec3f(0.45, 0.78, 0.62) + 0.3 * env(reflect(d0, on)) + vec3f(0.004, 0.012, 0.009);
+  if (tmn0.y >= tmn0.x && tmn0.y >= tmn0.z) { oax = 1; } else if (tmn0.z >= tmn0.x) { oax = 2; }
+  let q0 = o0 + d0 * tN0;
+  // The ray is either in the tank (in water or in air) or in the glass.
+  var p: vec3f; var d = d0; var water = false; var glass = false; var dist = tN0;
+  if (miss) {
+    pw = vec3f(1.0); pp = o0; pd = d0; pend = true; done = true;
+  } else if (oax == 1 && all(q0.xz > vec2f(0.0)) && all(q0.xz < SIZE.xz)) {
+    // Through the open top.
+    p = clamp(q0, vec3f(1e-4), SIZE - 1e-4);
+    water = fieldAt(p + d0 * STEP) > 0.5;
+  } else {
+    // Into the glass: a side, or the rim from above. The mirror image in the
+    // outer face is exact. The inner face, when the ray crosses the pane
+    // straight to it, sends its image back along the same direction.
+    let n = -sign(d0[oax]) * axisVec(oax);
+    let R1 = fresnel(-dot(d0, n), 1.0 / N_G);
+    let dg = refract(d0, n, 1.0 / N_G);
+    var W: Walk;
+    W.end = -1;
+    if (oax != 1) { W = crossIn(q0, dg, n); }
+    var back = vec3f(R1);
+    pp = q0; pd = reflect(d0, n); pdist = tN0; pend = true;
+    if (W.end == 1) {
+      let a = exp(-SIGMA_G * W.len);
+      back += (1.0 - R1) * (1.0 - R1) * W.R * a * a;
+      p = W.p; d = W.d; water = W.water; dist += W.len;
+      pw = tr * back;
+      tr *= (1.0 - R1) * W.w * a;
+    } else {
+      pw = tr * back;
+      tr *= 1.0 - R1;
+      p = q0 - n * 1e-5; d = dg; glass = true;
+    }
   }
-  var axis = 0;
-  if (tmn2.y >= tmn2.x && tmn2.y >= tmn2.z) { axis = 1; } else if (tmn2.z >= tmn2.x) { axis = 2; }
-  if (axis == 1 && d0.y > 0.0) { return outside(o0, d0, 0.0); }
-  var d = d0;
-  var p = clamp(o0 + d0 * tN2, vec3f(1e-4), SIZE - 1e-4);
-  var water = fieldAt(p + d0 * STEP) > 0.5;
-  if (axis != 1) {
-    let n = -sign(d0[axis]) * axisVec(axis);
-    let cosi = -dot(d0, n);
-    // Two faces of the pane.
-    let R = min(2.0 * fresnel(cosi, 1.0 / 1.5), 1.0);
-    col += R * env(reflect(d0, n));
-    tr *= (1.0 - R) * GLASS;
-    if (water) { d = refract(d0, n, 1.0 / N_W); }
-  }
-  var dist = tN2;
-  for (var ev = 0; ev < MAX_EVENTS; ev++) {
+  var events = 0; var faces = 0;
+  for (var it = 0; ; it++) {
+    if (pend) { col += pw * outside(pp, pd, pdist); pend = false; }
+    if (done || it >= MAX_EVENTS + GLASS_EVENTS) { break; }
+    if (glass) {
+      // One face of the glass. At an outer face the reflected ray is followed
+      // when it carries more than FOLLOW of the light, and what the other one
+      // sees in the room is added. At a face of the tank the ray that carries
+      // more is followed.
+      faces++;
+      if (faces > GLASS_EVENTS) { return col; }
+      let inv = 1.0 / safe(d);
+      let tx = (select(G_LO, G_HI, d > vec3f(0.0)) - p) * inv;
+      var ao = 0; var tO = tx.x;
+      if (tx.y < tO) { tO = tx.y; ao = 1; }
+      if (tx.z < tO) { tO = tx.z; ao = 2; }
+      tO = max(tO, 0.0);
+      let ta = -p * inv; let tb = (SIZE - p) * inv;
+      let tmn = min(ta, tb); let tmx = max(ta, tb);
+      let tN = max(tmn.x, max(tmn.y, tmn.z)); let tF = min(tmx.x, min(tmx.y, tmx.z));
+      if (tN <= tF && tN > 0.0 && tN < tO) {
+        // A face of the tank.
+        var ai = 0;
+        if (tmn.y >= tmn.x && tmn.y >= tmn.z) { ai = 1; } else if (tmn.z >= tmn.x) { ai = 2; }
+        let q = p + d * tN;
+        tr *= exp(-SIGMA_G * tN); dist += tN;
+        let n = -sign(d[ai]) * axisVec(ai);
+        let qi = clamp(q, vec3f(1e-4), SIZE - 1e-4);
+        let wet = fieldAt(qi - n * (0.5 * DX)) > 0.5;
+        let eta = N_G / select(1.0, N_W, wet);
+        let R = fresnel(-dot(d, n), eta);
+        if (R <= 0.5) { tr *= 1.0 - R; p = qi; d = refract(d, n, eta); water = wet; glass = false; }
+        else { tr *= R; d = reflect(d, n); p = q + n * 1e-5; }
+      } else {
+        let q = p + d * tO;
+        tr *= exp(-SIGMA_G * tO); dist += tO;
+        if (ao == 1 && d.y < 0.0) { return col + tr * underPane(q, d, dist); }
+        let n = -sign(d[ao]) * axisVec(ao);
+        let R = fresnel(-dot(d, n), N_G);
+        if (R < 1.0) { pw = tr * (1.0 - R); pp = q; pd = refract(d, n, N_G); pdist = dist; pend = true; }
+        if (R <= FOLLOW) { done = true; continue; }
+        tr *= R; d = reflect(d, n); p = q + n * 1e-5;
+        if (R >= 1.0 && ao != 1) {
+          // Mirrored whole by the outer face of a pane. The face of the tank
+          // mirrors it whole too wherever it is dry, because the angle is the
+          // same, so the ray runs along the pane between the two. Each pair of
+          // reflections moves it by the same step, and only the faces of the
+          // tank need looking at: h is where it meets them.
+          let cn = dot(d, n);
+          let half = WALL / cn;
+          let along = (d - n * cn) * (2.0 * half);
+          let across = abs(n) > vec3f(0.5);
+          let Rw = fresnel(cn, N_G / N_W);
+          var h = q + d * half;
+          var k = 0; var leaves = false;
+          if (Rw >= 1.0) {
+            // Mirrored whole by water too: the number of reflections up to
+            // the end of the face follows from the step.
+            if (all(((h > vec3f(0.0)) & (h < SIZE)) | across)) {
+              let to = select((select(vec3f(0.0), SIZE, along > vec3f(0.0)) - h) / safe(along), vec3f(1e9), across);
+              k = i32(ceil(min(to.x, min(to.y, to.z))));
+              h += along * f32(k);
+            }
+          } else {
+            for (; k < GUIDE_HITS; k++) {
+              if (!all(((h > vec3f(0.0)) & (h < SIZE)) | across)) { break; }
+              if (fieldAt(clamp(h, vec3f(1e-4), SIZE - 1e-4) + n * (0.5 * DX)) > 0.5) {
+                if (Rw <= 0.5) { leaves = true; break; }
+                tr *= Rw;
+              }
+              h += along;
+            }
+            if (k == GUIDE_HITS) { return col; }
+          }
+          if (leaves) {
+            // Into the water.
+            let s = (2.0 * f32(k) + 1.0) * half;
+            tr *= exp(-SIGMA_G * s) * (1.0 - Rw); dist += s;
+            p = clamp(h, vec3f(1e-4), SIZE - 1e-4); d = refract(d, -n, N_G / N_W); water = true; glass = false;
+          } else if (k > 0) {
+            // Past the end of the pane: face by face again, from the last
+            // reflection off the tank's face.
+            let s = (2.0 * f32(k) - 1.0) * half;
+            tr *= exp(-SIGMA_G * s); dist += s;
+            p = h - along - n * 1e-5; d -= 2.0 * cn * n;
+          }
+        }
+      }
+      continue;
+    }
+    events++;
+    if (events > MAX_EVENTS) { break; }
     let ex = boxExit(p, d);
     var tMax = ex.x; var ball = -1;
     for (var b = 0; b < N_BODIES; b++) {
@@ -501,17 +850,14 @@ fn trace(o0: vec3f, d0: vec3f) -> vec3f {
       let rd = refract(d, n, eta);
       if (!water) {
         // Air to water: the mirror image of the room, then on into the water.
-        let r = reflect(d, n);
-        // The lamp's image is spread to about twice its angular size, which
-        // keeps it from flickering between pixels.
-        let toLamp = normalize(U.lamp - q);
-        let m = env(r) + LAMP_COL * pow(max(dot(r, toLamp), 0.0), 3000.0);
-        col += tr * R * m;
+        col += tr * R * sky(q, reflect(d, n), 0.5 * U.pixAngle);
         tr *= 1.0 - R; d = rd; water = true;
-      } else if (R > 0.5 || dot(rd, rd) < 0.5) {
-        d = reflect(d, n);
+      } else if (R > FOLLOW) {
+        // Water to air, mostly or wholly reflected: what gets out sees the room.
+        if (R < 1.0) { col += tr * (1.0 - R) * sky(q, rd, 0.5 * U.pixAngle); }
+        tr *= R; d = reflect(d, n);
       } else {
-        d = rd; water = false;
+        tr *= 1.0 - R; d = rd; water = false;
       }
       p = q;
       continue;
@@ -519,7 +865,7 @@ fn trace(o0: vec3f, d0: vec3f) -> vec3f {
     if (water) { tr *= exp(-SIGMA * tMax); }
     dist += tMax;
     let q = p + d * tMax;
-    if (ball >= 0) { return col + tr * shadeBall(q, d, ball); }
+    if (ball >= 0) { return col + tr * shadeBall(q, d, ball, water, dist); }
     let a = i32(ex.y);
     if (a == 1) {
       if (d.y < 0.0) {
@@ -528,18 +874,27 @@ fn trace(o0: vec3f, d0: vec3f) -> vec3f {
         let e = textureSampleLevel(causticTex, lin, clamp(q.xz * INV_SIZE.xz, texel, 1.0 - texel), 0.0).rgb;
         return col + tr * floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB);
       }
-      return col + tr * outside(q, d, dist);
+      pw = tr; pp = q; pd = d; pdist = dist; pend = true; done = true;
+      continue;
     }
+    // A pane, from inside.
     let n = -sign(d[a]) * axisVec(a);
-    if (water) {
-      let R = fresnel(-dot(d, n), N_W);
-      if (R > 0.5) { d = reflect(d, n); p = q + n * 1e-4; continue; }
-      d = refract(d, n, N_W);
-    }
-    return col + tr * GLASS * outside(q, d, dist);
+    let eta = select(1.0, N_W, water) / N_G;
+    tr *= 1.0 - fresnel(-dot(d, n), eta);
+    let dg = refract(d, n, eta);
+    let W = crossOut(q, dg, n);
+    if (W.end < 0) { p = q - n * 1e-5; d = dg; glass = true; continue; }
+    if (W.lw > 0.0) { pw = tr * W.lw * exp(-SIGMA_G * W.llen); pp = W.lp; pd = W.ld; pdist = dist + W.llen; pend = true; }
+    tr *= W.w * exp(-SIGMA_G * W.len);
+    dist += W.len;
+    if (W.end == 2) { pw = tr; pp = W.p; pd = W.d; pdist = dist; pend = true; done = true; continue; }
+    p = W.p; d = W.d; water = W.water;
   }
-  // Out of events, which happens to rays caught between the surface and a wall.
-  return col + tr * vec3f(0.35, 0.34, 0.32) * U.lampI * 0.5;
+  if (done) { return col; }
+  // Out of events, which happens to rays caught between the surface and a
+  // wall. They get the mean radiance of the lit floor.
+  let Lc = U.lamp - vec3f(0.5 * SIZE.x, 0.0, 0.5 * SIZE.z); let rc = dot(Lc, Lc);
+  return col + tr * TABLE_MEAN * (LAMP_TINT * (U.lampI * Lc.y / (rc * sqrt(rc))) + AMB);
 }
 
 @fragment
@@ -549,6 +904,7 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   return vec4f(trace(U.camPos, d) * U.exposure, 1.0);
 }
 `;
+};
 
 // ---- tone mapping to the screen ---------------------------------------------
 export const POST_WGSL = /* wgsl */ `
@@ -565,7 +921,9 @@ fn aces(x: vec3f) -> vec3f {
 @fragment
 fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   let c = textureSampleLevel(hdr, lin, fc.xy / R.xy, 0.0).rgb;
-  let m = pow(aces(c), vec3f(1.0 / 2.2));
+  // The display's encoding (IEC 61966-2-1).
+  let t = aces(c);
+  let m = select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, 12.92 * t, t <= vec3f(0.0031308));
   let n = fract(sin(dot(fc.xy, vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
   return vec4f(m + n / 255.0, 1.0);
 }

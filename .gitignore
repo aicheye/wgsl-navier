@@ -2,3 +2,4 @@ node_modules/
 tools/out/
 .vercel
 .env*
+.claude/worktrees/

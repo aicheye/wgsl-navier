@@ -20,17 +20,17 @@ const out = await page.evaluate(async ({ src, flags }) => {
   // Volume of water, largest speed, largest divergence, and the surface height range.
   const stats = async (sim) => {
     const g = sim.grid, n = sim.n;
-    const [phi, vel, coef, p] = await Promise.all([sim.read(sim.phiBuf), sim.read(sim.vel[0]), sim.read(sim.coef), sim.read(sim.p)]);
+    const [phi, vx, vy, vz, coef, p] = await Promise.all([sim.read(sim.phiBuf), ...sim.vel.map((v) => sim.read(v)), sim.read(sim.coef), sim.read(sim.p)]);
     let vol = 0, vmaxW = 0, vmaxA = 0, dmax = 0, nan = 0, over = 0;
     const sxy = g.nx * g.ny;
     for (let k = 0; k < g.nz; k++) for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
       const c = i + g.nx * (j + g.ny * k);
       const f = phi[c]; vol += f; if (f !== f) nan++; if (f > 1.0001 || f < -0.0001) over++;
-      const v = Math.hypot(vel[4 * c], vel[4 * c + 1], vel[4 * c + 2]);
+      const v = Math.hypot(vx[c], vy[c], vz[c]);
       if (f > 0.5) vmaxW = Math.max(vmaxW, v); else if (coef[4 * c + 3] < 2.5) vmaxA = Math.max(vmaxA, v);
       if (coef[4 * c + 3] < 2.5) {
-        let d = -(vel[4 * c] + vel[4 * c + 1] + vel[4 * c + 2]);
-        if (i < g.nx - 1) d += vel[4 * (c + 1)]; if (j < g.ny - 1) d += vel[4 * (c + g.nx) + 1]; if (k < g.nz - 1) d += vel[4 * (c + sxy) + 2];
+        let d = -(vx[c] + vy[c] + vz[c]);
+        if (i < g.nx - 1) d += vx[c + 1]; if (j < g.ny - 1) d += vy[c + g.nx]; if (k < g.nz - 1) d += vz[c + sxy];
         dmax = Math.max(dmax, Math.abs(d));
       }
     }
@@ -38,7 +38,7 @@ const out = await page.evaluate(async ({ src, flags }) => {
     let hmin = 1e9, hmax = -1e9;
     for (let k = 0; k < g.nz; k++) for (let i = 0; i < g.nx; i++) { let h = 0; for (let j = 0; j < g.ny; j++) h += phi[i + g.nx * (j + g.ny * k)]; hmin = Math.min(hmin, h); hmax = Math.max(hmax, h); }
     const r = (v, d = 4) => +v.toPrecision(d);
-    return { vol: r(vol * g.dx ** 3 * 1000, 7), vmaxW: r(vmaxW), vmaxA: r(vmaxA), div: r(dmax), colMin: r(hmin * g.dx), colMax: r(hmax * g.dx), nan, over, phi, vel, coef, p };
+    return { vol: r(vol * g.dx ** 3 * 1000, 7), vmaxW: r(vmaxW), vmaxA: r(vmaxA), div: r(dmax), colMin: r(hmin * g.dx), colMax: r(hmax * g.dx), nan, over, phi, vel: [vx, vy, vz], coef, p };
   };
   // Text picture of the volume fraction in the plane z = zc (cell index), y up.
   const slice = async (sim, zc, x0 = 0, x1 = 1e9, bodies = null) => {

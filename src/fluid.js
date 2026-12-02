@@ -53,8 +53,9 @@ const NCELL = ${g.nx * g.ny * g.nz};
 const PIN_EPS = 0.02;
 struct Params {
   dt: f32, g: f32, rhoW: f32, rhoA: f32,
-  thincC: f32, pad2: f32, vmax: f32, nBodies: u32,
+  maxSubs: f32, subs: f32, vmax: f32, nBodies: u32,   // subs: transport sub-steps per step, 0 to choose them from the speed
   volTarget: f32, volGain: f32, pk: f32, cw: f32,   // cw: 1 / rhoW, the coefficient of a face in water
+  volA: u32, volB: u32, pad1: f32, pad2: f32,        // volTarget in the units of the volume counter
 };
 struct Body {
   pos: vec3f, radius: f32,
@@ -133,59 +134,130 @@ const STENCIL = (V) => /* wgsl */ `
 `;
 
 // ---- velocity transport ---------------------------------------------------
+// x rounded to the nearest number a 16-bit float holds (11 significant bits).
+// The textures hold 16-bit floats, and a GPU may round towards zero when it
+// stores into them (a Radeon 760M does), which shrinks what is read back by
+// 2.4e-4 of itself per step on average.
+const Q16 = /* wgsl */ `
+fn q16(x: vec3f) -> vec3f { let fr = frexp(x); return ldexp(round(fr.fract * 2048.0) / 2048.0, fr.exp); }
+`;
+
+// Transport of velocity along the flow. Velocity is momentum over density,
+// both interpolated at the point the fluid came from, so that where water and
+// air mix the result is the velocity of the mass that arrives.
+//
+// One such look-up smooths the field by the interpolation, which damps a
+// vortex or a ripple a few cells wide within a few steps. The error is
+// measured by carrying the result back along the same flow and comparing with
+// the field it started from: half of the difference is what one look-up lost
+// (MacCormack; Selle et al. 2008). The first pass (advectWgsl) stores the
+// first look-up as momentum and density. The coefficient pass, which is the
+// only reader of the transported velocity, carries it back with the same
+// density-weighted interpolation and adds the correction (CARRIED). The
+// corrected value is kept within the eight values the first look-up was
+// interpolated from, so no new extremum appears.
+const LOOKUP = /* wgsl */ `
+fn coord(q: vec3f, d: i32) -> vec3f { var off = vec3f(0.0); off[d] = 0.5; return (q + off) / DIMS; }
+// The face at the far wall is not stored: velocity falls to zero towards it.
+fn far(q: vec3f, d: i32) -> f32 { return clamp(DIMS[d] - q[d], 0.0, 1.0); }
+// Velocity component d at position q (in cells): momentum over density, both
+// interpolated on the staggered lattice of that component.
+fn comp(q: vec3f, d: i32) -> f32 {
+  let tc = coord(q, d);
+  let m = textureSampleLevel(momTex, lin, tc, 0.0)[d];
+  let r = textureSampleLevel(rhoTex, lin, tc, 0.0)[d];
+  return m / max(r, 1e-3) * far(q, d);
+}
+fn velAt(q: vec3f) -> vec3f { return vec3f(comp(q, 0), comp(q, 1), comp(q, 2)); }
+`;
+// The first look-up, written to momHat and rhoHat for CARRIED.
 const advectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var momTex: texture_3d<f32>;
 @group(0) @binding(2) var rhoTex: texture_3d<f32>;
 @group(0) @binding(3) var lin: sampler;
-@group(0) @binding(4) var<storage, read> velIn: array<vec4f>;
-@group(0) @binding(5) var<storage, read> kind: array<u32>;
-@group(0) @binding(6) var<storage, read_write> velOut: array<vec4f>;
-${KIND(g)}
-// Velocity component d at position q (in cells): momentum over density, both
-// interpolated on the staggered lattice of that component.
-fn comp(q: vec3f, d: i32) -> f32 {
-  var off = vec3f(0.0); off[d] = 0.5;
-  let tc = (q + off) / DIMS;
-  let m = textureSampleLevel(momTex, lin, tc, 0.0)[d];
-  let r = textureSampleLevel(rhoTex, lin, tc, 0.0)[d];
-  return m / max(r, 1e-3) * clamp(DIMS[d] - q[d], 0.0, 1.0);
-}
-fn velAt(q: vec3f) -> vec3f { return vec3f(comp(q, 0), comp(q, 1), comp(q, 2)); }
+@group(0) @binding(4) var<storage, read> kind: array<u32>;
+@group(0) @binding(5) var<storage, read> velX: array<f32>;
+@group(0) @binding(6) var<storage, read> velY: array<f32>;
+@group(0) @binding(7) var<storage, read> velZ: array<f32>;
+@group(0) @binding(8) var momHat: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(9) var rhoHat: texture_storage_3d<rgba16float, write>;
+fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) { return velY[i]; } return velZ[i]; }
+${KIND(g)}${Q16}${LOOKUP}
 ` + CELL + /* wgsl */ `
   let k = P.dt * INV_DX;
-  var o = vec4f(0.0);
+  // Momentum and density of the three faces. given: bit d is set when the
+  // value of face d is not a look-up and gets no correction.
+  var mo = vec3f(0.0); var ro = textureLoad(rhoTex, c, 0).xyz; var given = 0u;
   let pinned = kindOf(c) == 0u;
   for (var d = 0; d < 3; d++) {
-    if (c[d] == 0) { continue; }
+    if (c[d] == 0) { given |= 1u << u32(d); continue; }
     if (pinned && kindOf(c - unit(d)) == 0u) {
       // Face inside open air, which the pressure solve does not cover: take the
       // mean of the neighbouring faces, so the air there follows the surface.
       var s = 0.0;
       for (var e = 0; e < 3; e++) {
         let u = unit(e);
-        s += velIn[idx(clamp(c - u, vec3i(0), IDIMS - 1))][d] + velIn[idx(clamp(c + u, vec3i(0), IDIMS - 1))][d];
+        s += velComp(idx(clamp(c - u, vec3i(0), IDIMS - 1)), d) + velComp(idx(clamp(c + u, vec3i(0), IDIMS - 1)), d);
       }
-      o[d] = s / 6.0;
+      mo[d] = ro[d] * s / 6.0; given |= 1u << u32(d);
       continue;
     }
     var q0 = vec3f(c) + 0.5; q0[d] -= 0.5;
     let v1 = velAt(q0);
     let v2 = velAt(clamp(q0 - 0.5 * k * v1, vec3f(0.0), DIMS));
-    o[d] = comp(clamp(q0 - k * v2, vec3f(0.0), DIMS), d);
+    let qd = clamp(q0 - k * v2, vec3f(0.0), DIMS);
+    let tc = coord(qd, d);
+    mo[d] = textureSampleLevel(momTex, lin, tc, 0.0)[d] * far(qd, d);
+    ro[d] = textureSampleLevel(rhoTex, lin, tc, 0.0)[d];
   }
-  velOut[i] = o;
+  textureStore(momHat, c, vec4f(q16(mo), 0.0));
+  textureStore(rhoHat, c, vec4f(q16(ro), f32(given)));
+}
+`;
+// The transported velocity at the faces of cell c with the correction.
+// The including shader declares P, momTex, rhoTex, momHat, rhoHat and lin.
+const CARRIED = LOOKUP + /* wgsl */ `
+fn carried(c: vec3i) -> vec4f {
+  let k = P.dt * INV_DX;
+  let mh = textureLoad(momHat, c, 0).xyz; let rg = textureLoad(rhoHat, c, 0); let given = u32(rg.w);
+  let m0 = textureLoad(momTex, c, 0).xyz; let r0 = textureLoad(rhoTex, c, 0).xyz;
+  var o = vec4f(0.0);
+  for (var d = 0; d < 3; d++) {
+    let first = mh[d] / max(rg[d], 1e-3);
+    if (((given >> u32(d)) & 1u) == 1u) { o[d] = first; continue; }
+    var q0 = vec3f(c) + 0.5; q0[d] -= 0.5;
+    let v1 = velAt(q0);
+    // Where the fluid at this face goes, and what the first look-up gives
+    // when it is carried back from there.
+    let w2 = velAt(clamp(q0 + 0.5 * k * v1, vec3f(0.0), DIMS));
+    let qa = clamp(q0 + k * w2, vec3f(0.0), DIMS);
+    let ta = coord(qa, d);
+    let back = textureSampleLevel(momHat, lin, ta, 0.0)[d] / max(textureSampleLevel(rhoHat, lin, ta, 0.0)[d], 1e-3) * far(qa, d);
+    // The eight values the first look-up was interpolated from.
+    let v2 = velAt(clamp(q0 - 0.5 * k * v1, vec3f(0.0), DIMS));
+    let base = vec3i(floor(coord(clamp(q0 - k * v2, vec3f(0.0), DIMS), d) * DIMS - 0.5));
+    var lo = first; var hi = first;
+    for (var e = 0; e < 8; e++) {
+      let t = clamp(base + vec3i(e & 1, (e >> 1) & 1, e >> 2), vec3i(0), IDIMS - 1);
+      let v = textureLoad(momTex, t, 0)[d] / max(textureLoad(rhoTex, t, 0)[d], 1e-3);
+      lo = min(lo, v); hi = max(hi, v);
+    }
+    o[d] = clamp(first + 0.5 * (m0[d] / max(r0[d], 1e-3) - back), lo, hi);
+  }
+  return o;
 }
 `;
 
 // ---- volume fraction transport (THINC, one direction per pass) -------------
 const thincWgsl = (g, dir, first, last, clampPhi = true) => head(g) + /* wgsl */ `
-@group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> vel: array<vec4f>;
-@group(0) @binding(2) var<storage, read> src: array<f32>;
-@group(0) @binding(3) var<storage, read_write> flag: array<f32>;
-@group(0) @binding(4) var<storage, read_write> dst: array<f32>;
-${first ? '@group(0) @binding(5) var<storage, read> kind: array<u32>;' + KIND(g) : ''}
+@group(0) @binding(0) var<storage, read> vel: array<f32>;   // the component along DIR
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> flag: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(4) var<storage, read> sub: array<f32>;   // [0]: cells per unit of velocity in one sub-step, [1]: sub-steps
+@group(0) @binding(5) var<uniform> which: vec4f;            // x: the index of this sub-step
+${first ? '@group(0) @binding(6) var<storage, read> kind: array<u32>;' + KIND(g) : ''}
 const DIR = ${dir};
 const E = vec3i(${dir === 0 ? 1 : 0}, ${dir === 1 ? 1 : 0}, ${dir === 2 ? 1 : 0});
 const EPS = 1e-4;
@@ -213,7 +285,7 @@ fn part(u: vec3i, s: f32, plus: bool) -> f32 {
 }
 fn courant(c: vec3i) -> f32 {
   if (c[DIR] <= 0 || c[DIR] >= IDIMS[DIR]) { return 0.0; }
-  return clamp(vel[idx(c)][DIR] * P.thincC, -2.9, 2.9);
+  return clamp(vel[idx(c)] * sub[0], -2.9, 2.9);
 }
 // Signed water volume crossing the lower face of cell c, in cell volumes.
 fn flux(c: vec3i) -> f32 {
@@ -229,6 +301,9 @@ fn flux(c: vec3i) -> f32 {
   return -(acc + part(u, a - f32(n), false));
 }
 ` + CELL + /* wgsl */ `
+  // A sub-step this step does not need does nothing: the volume fraction is
+  // in the same buffer before and after a sub-step.
+  if (which.x >= sub[1]) { return; }
   let f0 = src[i];
   // The compression term uses one indicator for all three passes of a step,
   // so the three terms sum to (indicator * div u), which is zero in the cells
@@ -258,7 +333,7 @@ fn widx(w: i32, y: i32, z: i32) -> i32 { return w + WX * (y + NY * z); }
 const floodPackWgsl = (g) => floodHead(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> phi: array<f32>;
 @group(0) @binding(1) var<storage, read_write> air: array<u32>;
-@group(0) @binding(2) var<storage, read_write> vol: atomic<u32>;
+@group(0) @binding(2) var<storage, read_write> vol: array<atomic<u32>, 2>;
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let c = vec3i(gid);
@@ -267,8 +342,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var m = 0u; var sum = 0.0;
   for (var b = 0; b < 32; b++) { let f = phi[base + b]; sum += f; m |= u32(f < 0.5) << u32(b); }
   air[widx(c.x, c.y, c.z)] = m;
-  // Total water volume in cells, in units of 1/1024 cell.
-  atomicAdd(&vol, u32(sum * 1024.0 + 0.5));
+  // Total water volume: vol[0] counts 1/64 of a cell and vol[1] what is left
+  // of each sum in units of 2^-22 cell, so the total is known to about 1e-10
+  // of itself. A 32-bit float would hold it to 1e-7.
+  let q = max(sum, 0.0) * 64.0; let whole = floor(q);
+  atomicAdd(&vol[0], u32(whole)); atomicAdd(&vol[1], u32((q - whole) * 65536.0 + 0.5));
 }
 `;
 const floodInitWgsl = (g) => floodHead(g) + /* wgsl */ `
@@ -362,18 +440,25 @@ const coefWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> phi: array<f32>;
 @group(0) @binding(2) var<storage, read> open: array<u32>;
-@group(0) @binding(3) var<storage, read> velIn: array<vec4f>;
+@group(0) @binding(3) var lin: sampler;
 @group(0) @binding(4) var<uniform> bodies: array<Body, ${MAX_BODIES}>;
 @group(0) @binding(5) var<storage, read_write> coef: array<vec4f>;
-@group(0) @binding(6) var<storage, read_write> velOut: array<vec4f>;
-@group(0) @binding(7) var<storage, read_write> p: array<f32>;
-@group(0) @binding(8) var<storage, read_write> kind: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> velX: array<f32>;
+@group(0) @binding(7) var<storage, read_write> velY: array<f32>;
+@group(0) @binding(8) var<storage, read_write> velZ: array<f32>;
+@group(0) @binding(9) var<storage, read_write> p: array<f32>;
+@group(0) @binding(10) var<storage, read_write> kind: array<atomic<u32>>;
+@group(0) @binding(11) var momTex: texture_3d<f32>;
+@group(0) @binding(12) var rhoTex: texture_3d<f32>;
+@group(0) @binding(13) var momHat: texture_3d<f32>;
+@group(0) @binding(14) var rhoHat: texture_3d<f32>;
+${CARRIED}
 fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + ${g.ny} * c.z)] >> u32(c.x & 31)) & 1u) == 1u; }
 ` + BODY_AT + CELL + /* wgsl */ `
   let f0 = phi[i];
   let open0 = isOpen(c);
   let pin0 = open0 && f0 < PIN_EPS;
-  var w = velIn[i];
+  var w = carried(c);
   var o = vec4f(0.0);
   var sumOpen = 0.0;
   // plain: every face of the cell is fully open and full of water.
@@ -409,7 +494,7 @@ fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + 
   if (cls > 3.5) { kd = 3u; } else if (cls > 2.5) { kd = 0u; } else if (cls == 1.0 && plain) { kd = 1u; }
   let sh = 2u * u32(c.x & 15); let wi = (c.x >> 4u) + ${g.nx / 16} * (c.y + ${g.ny} * c.z);
   atomicAnd(&kind[wi], ~(3u << sh)); atomicOr(&kind[wi], kd << sh);
-  velOut[i] = w;
+  velX[i] = w.x; velY[i] = w.y; velZ[i] = w.z;
 }
 `;
 
@@ -451,41 +536,46 @@ const applyS = (V) => STENCIL(V) + /* wgsl */ `
 // Residual of the last step's pressure: r = b - S x, where b is minus the
 // divergence of the transported velocity.
 // Transport and the unfinished pressure solve lose or gain a little water in
-// violent motion (0.02% per plunge, up to 0.5% per second while the ball is
-// thrashed at 3 m/s). To cancel that drift the water is
-// given a uniform expansion rate proportional to the missing volume, at most
-// 1% per second.
+// violent motion (about 1.5e-4 of the volume per step while the ball is
+// thrashed, half of it where the transport clips the fraction to [0, 1] and
+// half from the divergence the solve leaves). The total is counted every
+// step, and what is missing is returned in the next one as a uniform
+// expansion rate of the water.
 const residWgsl = (g) => head(g) + /* wgsl */ `
-@group(0) @binding(0) var<storage, read> vel: array<vec4f>;
+@group(0) @binding(0) var<storage, read> velX: array<f32>;
 @group(0) @binding(1) var<storage, read> coef: array<vec4f>;
 @group(0) @binding(2) var<storage, read> x: array<f32>;
 @group(0) @binding(3) var<storage, read_write> r: array<f32>;
 @group(0) @binding(4) var<uniform> P: Params;
-@group(0) @binding(5) var<storage, read_write> vol: atomic<u32>;
+@group(0) @binding(5) var<storage, read_write> vol: array<atomic<u32>, 2>;
 @group(0) @binding(6) var<uniform> bodies: array<Body, ${MAX_BODIES}>;
 @group(0) @binding(7) var<uniform> cgs: array<vec4f, 4>;
 @group(0) @binding(8) var<storage, read> kind: array<u32>;
+@group(0) @binding(9) var<storage, read> velY: array<f32>;
+@group(0) @binding(10) var<storage, read> velZ: array<f32>;
+fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) { return velY[i]; } return velZ[i]; }
 ` + KIND(g) + BODY_AT + GK + SCELL + /* wgsl */ `
   let kd = kindOf(c);
   if (kd == 0u || kd == 3u) { r[i] = 0.0; return; }
   let n = idx(c);
-  let total = f32(atomicLoad(&vol)) / 1024.0;
-  let rate = clamp(P.volGain * (P.volTarget - total) / max(P.volTarget, 1.0), -0.01, 0.01);
+  // Missing volume in cells, and the expansion rate that returns it in one step.
+  let missing = f32(i32(P.volA - atomicLoad(&vol[0]))) / 64.0 + f32(i32(P.volB - atomicLoad(&vol[1]))) / 4194304.0;
+  let rate = P.volGain * missing / (max(P.volTarget, 1.0) * P.dt);
   // Flux through a face: the fluid through its open part and the body through
   // the rest.
-  let v = vel[n];
+  let v = vec3f(velX[n], velY[n], velZ[n]);
   var div = 0.0;
   if (nearBody(c)) {
     let xc = (vec3f(c) + 0.5) * DX;
     for (var d = 0; d < 3; d++) {
       if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; let s = solid(x); div -= s.x * v[d] + (1.0 - s.x) * s.yzw[d]; }
-      if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; let s = solid(x); div += s.x * vel[n + STR[d]][d] + (1.0 - s.x) * s.yzw[d]; }
+      if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; let s = solid(x); div += s.x * velComp(n + STR[d], d) + (1.0 - s.x) * s.yzw[d]; }
     }
   } else {
     div = -(v.x + v.y + v.z);
-    if (c.x < IDIMS.x - 1) { div += vel[n + STR.x].x; }
-    if (c.y < IDIMS.y - 1) { div += vel[n + STR.y].y; }
-    if (c.z < IDIMS.z - 1) { div += vel[n + STR.z].z; }
+    if (c.x < IDIMS.x - 1) { div += velX[n + STR.x]; }
+    if (c.y < IDIMS.y - 1) { div += velY[n + STR.y]; }
+    if (c.z < IDIMS.z - 1) { div += velZ[n + STR.z]; }
   }
 ` + applyS('x') + /* wgsl */ `
   let src = select(0.0, rate * DX, abs(cls - 1.0) < 0.5);
@@ -502,15 +592,15 @@ const projectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> p: array<f32>;
 @group(0) @binding(2) var<storage, read> phi: array<f32>;
-@group(0) @binding(3) var<storage, read_write> vel: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> velX: array<f32>;
 @group(0) @binding(4) var momTex: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(5) var rhoTex: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(6) var<storage, read_write> fastest: atomic<u32>;
 @group(0) @binding(7) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
-// x rounded to the nearest number a 16-bit float holds (11 significant bits).
-fn q16(x: vec3f) -> vec3f { let fr = frexp(x); return ldexp(round(fr.fract * 2048.0) / 2048.0, fr.exp); }
-` + BODY_AT + CELL + /* wgsl */ `
-  var w = vel[i];
+@group(0) @binding(8) var<storage, read_write> velY: array<f32>;
+@group(0) @binding(9) var<storage, read_write> velZ: array<f32>;
+${Q16}` + BODY_AT + CELL + /* wgsl */ `
+  var w = vec3f(velX[i], velY[i], velZ[i]);
   let f0 = phi[i];
   let pi = p[sidx(c)];
   var rho = vec3f(mix(P.rhoA, P.rhoW, clamp(f0, 0.0, 1.0)));
@@ -527,8 +617,7 @@ fn q16(x: vec3f) -> vec3f { let fr = frexp(x); return ldexp(round(fr.fract * 204
     uf[d] = u;
     w[d] = s.x * u + (1.0 - s.x) * s.yzw[d];
   }
-  w.w = 0.0;
-  vel[i] = w;
+  velX[i] = w.x; velY[i] = w.y; velZ[i] = w.z;
   // Largest velocity component in mm/s, read back to choose the number of
   // transport sub-steps.
   let sp = u32(max(abs(w.x), max(abs(w.y), abs(w.z))) * 1000.0);
@@ -1060,11 +1149,20 @@ const bodyMoveWgsl = (g) => head(g) + CONTROL + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<uniform> ctl: array<Control, ${MAX_BODIES}>;
 @group(0) @binding(2) var<storage, read_write> bodies: array<Body, ${MAX_BODIES}>;
-@group(0) @binding(3) var<storage, read_write> vol: atomic<u32>;
+@group(0) @binding(3) var<storage, read_write> vol: array<atomic<u32>, 2>;
 @group(0) @binding(4) var<storage, read_write> fastest: atomic<u32>;
+@group(0) @binding(5) var<storage, read_write> sub: array<f32>;
 @compute @workgroup_size(1)
 fn main() {
-  atomicStore(&vol, 0u); atomicStore(&fastest, 0u);
+  // Sub-steps of the volume transport for this step. One pass follows 2.9
+  // cells, and the velocity that moves the water is the one the last
+  // projection left, whose largest component that projection recorded. The
+  // page dispatches P.maxSubs sub-steps, chosen from a reading that is one
+  // or two frames old; the ones beyond n do nothing.
+  var n = P.subs;
+  if (n == 0.0) { n = clamp(ceil((f32(atomicLoad(&fastest)) + 1.0) * 0.001 * P.dt * INV_DX / ${fl(g.cfl)}), 1.0, P.maxSubs); }
+  sub[0] = P.dt / n * INV_DX; sub[1] = n;
+  atomicStore(&vol[0], 0u); atomicStore(&vol[1], 0u); atomicStore(&fastest, 0u);
   if (P.nBodies == 0u) { return; }
   var B = bodies[0];
   let C = ctl[0];
@@ -1227,9 +1325,11 @@ const adoptVelWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
 @group(0) @binding(0) var momTex: texture_3d<f32>;
 @group(0) @binding(1) var rhoTex: texture_3d<f32>;
 @group(0) @binding(2) var lin: sampler;
-@group(0) @binding(3) var<storage, read_write> vel: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> velX: array<f32>;
+@group(0) @binding(4) var<storage, read_write> velY: array<f32>;
+@group(0) @binding(5) var<storage, read_write> velZ: array<f32>;
 ` + CELL + /* wgsl */ `
-  var o = vec4f(0.0);
+  var o = vec3f(0.0);
   for (var d = 0; d < 3; d++) {
     if (c[d] == 0) { continue; }
     // The face centre, and half a source cell further along d, where the
@@ -1238,7 +1338,7 @@ const adoptVelWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
     var tc = q / DIMS; tc[d] += 0.5 / f32(SN[d]);
     o[d] = textureSampleLevel(momTex, lin, tc, 0.0)[d] / max(textureSampleLevel(rhoTex, lin, tc, 0.0)[d], 1e-3);
   }
-  vel[i] = o;
+  velX[i] = o.x; velY[i] = o.y; velZ[i] = o.z;
 }
 `;
 const adoptPWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
@@ -1274,10 +1374,10 @@ export class Fluid {
       nx: 64, ny: 32, nz: 32, lx: 1.2, depth: 0.36,
       dt: 1 / 120, g: 9.81, rhoW: 998, rhoA: 1.2,
       thinc: 2, cycles: 2, pre: 2, post: 2, cgIters: 4, cgThreads: 64, bottomCells: 260, volGain: 1, fieldCentre: 6,
-      autoThinc: false, maxThinc: 6, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
+      autoThinc: false, maxThinc: 6, cfl: 2.9, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
     };
     this.device = device;
-    const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx };
+    const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx, cfl: o.cfl };
     this.size = [g.nx * g.dx, g.ny * g.dx, g.nz * g.dx];
     this.n = g.nx * g.ny * g.nz;
     // The coupled solve has one body.
@@ -1289,8 +1389,14 @@ export class Fluid {
     const res = this.resources = [];
     const buf = (bytes, usage = S) => { const b = device.createBuffer({ size: Math.ceil(bytes / 4) * 4, usage }); res.push(b); return b; };
     const n = this.n;
-    this.vel = [buf(n * 16), buf(n * 16)];
-    this.phi = [buf(n * 4), buf(n * 4)];
+    // Face velocities, one buffer per component: a pass that needs one
+    // component (the volume transport) reads 4 bytes a cell instead of 16.
+    this.vel = [buf(n * 4), buf(n * 4), buf(n * 4)];
+    // The volume fraction is in phi[0]. A transport sub-step goes 0 -> 1 -> 2 -> 0.
+    this.phi = [buf(n * 4), buf(n * 4), buf(n * 4)];
+    this.subBuf = buf(16);
+    this.whichBuf = Array.from({ length: o.maxThinc }, (_, m) => { const b = buf(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST); device.queue.writeBuffer(b, 0, new Float32Array([m, 0, 0, 0])); return b; });
+    this.dispatched = 1;
     this.flag = buf(n * 4);
     const words = (g.nx / 32) * g.ny * g.nz;
     this.open = buf(words * 4); this.air = buf(words * 4);
@@ -1306,7 +1412,7 @@ export class Fluid {
     this.part = buf(this.groups[0] * this.groups[1] * this.groups[2] * 16);
     this.cgs = buf(64, S | GPUBufferUsage.UNIFORM);
     this.bodyBuf = buf(MAX_BODIES * BODY_FLOATS * 4, S | GPUBufferUsage.UNIFORM);
-    this.paramBuf = buf(48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.paramBuf = buf(64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.volBuf = buf(16); this.fastBuf = buf(16);
     this.maxSpeed = 0;
     this.volTarget = 0;
@@ -1319,6 +1425,7 @@ export class Fluid {
       res.push(t); return t;
     };
     this.momTex = tex(); this.rhoTex = tex(); this.fieldTex = tex();
+    this.momHat = tex(); this.rhoHat = tex();
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
     // Coarse levels.
@@ -1395,22 +1502,26 @@ export class Fluid {
     const job = (pipeline, entries, count) => ({ pipeline, group: this.#bind(pipeline, entries), count });
     const J = this.jobs = {};
 
-    const pa = this.#pipe(advectWgsl(g), 'advect');
-    J.advect = job(pa, [P, mom, rho, this.sampler, this.vel[0], this.kind, this.vel[1]], cells);
+    const hats = [this.momHat.createView(), this.rhoHat.createView()];
+    J.advect = job(this.#pipe(advectWgsl(g), 'advect'), [P, mom, rho, this.sampler, this.kind, ...this.vel, ...hats], cells);
 
     // THINC: order x y z on even steps and z y x on odd ones.
     const th = {};
     for (const [key, dir, first, last] of [['fx', 0, true, false], ['fz', 2, true, false], ['my', 1, false, false], ['lz', 2, false, true], ['lx', 0, false, true]]) {
       th[key] = this.#pipe(thincWgsl(g, dir, first, last, o.clampPhi !== false), 'thinc-' + key);
     }
-    J.thinc = [0, 1].map((src) => {
-      const a = this.phi[src], b = this.phi[1 - src];
-      const mk = (pl, s, d) => job(pl, pl === th.fx || pl === th.fz ? [P, this.vel[0], s, this.flag, d, this.kind] : [P, this.vel[0], s, this.flag, d], cells);
-      return [
-        [mk(th.fx, a, b), mk(th.my, b, a), mk(th.lz, a, b)],
-        [mk(th.fz, a, b), mk(th.my, b, a), mk(th.lx, a, b)],
-      ];
-    });
+    {
+      const [a, b, c] = this.phi;
+      // J.thinc[sub-step][order]: the three passes.
+      J.thinc = this.whichBuf.map((w) => {
+        // The passes whose name starts with f are the first of a sub-step.
+        const mk = (key, s, d) => job(th[key], [this.vel['xyz'.indexOf(key[1])], s, this.flag, d, this.subBuf, w, ...(key[0] === 'f' ? [this.kind] : [])], cells);
+        return [
+          [mk('fx', a, b), mk('my', b, c), mk('lz', c, a)],
+          [mk('fz', a, b), mk('my', b, c), mk('lx', c, a)],
+        ];
+      });
+    }
 
     const WX = g.nx / 32;
     const c8 = (a, b) => [Math.ceil(a / 8), Math.ceil(b / 8), 1];
@@ -1423,10 +1534,10 @@ export class Fluid {
 
     const pc = this.#pipe(coefWgsl(g), 'coef');
     const half = this.half;
-    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.vel[1], this.bodyBuf, this.coef, this.vel[0], this.p, this.kind], cells));
-    J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs, this.kind], cells);
+    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, mom, rho, ...hats], cells));
+    J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs, this.kind, this.vel[1], this.vel[2]], cells);
     const pp = this.#pipe(projectWgsl(g), 'project');
-    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], mom, rho, this.fastBuf, this.bodyBuf], cells));
+    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], mom, rho, this.fastBuf, this.bodyBuf, this.vel[1], this.vel[2]], cells));
 
     // The multigrid cycle works on z with right-hand side r.
     J.smoothFirst = [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, true), 'smooth0-first-' + col), [this.coef, this.r, this.z, this.kind, P], half));
@@ -1446,7 +1557,7 @@ export class Fluid {
     });
 
     const span = Math.ceil(2 * o.maxRadius / g.dx) + 3;
-    J.bodyMove = job(this.#pipe(bodyMoveWgsl(g), 'body-move'), [P, this.ctlBuf, this.bodyBuf, this.volBuf, this.fastBuf], [1, 1, 1]);
+    J.bodyMove = job(this.#pipe(bodyMoveWgsl(g), 'body-move'), [P, this.ctlBuf, this.bodyBuf, this.volBuf, this.fastBuf, this.subBuf], [1, 1, 1]);
     J.bodySolve = job(this.#pipe(bodySolveWgsl(g, span), 'body-solve'), [P, this.p, this.ctlBuf, this.bodyBuf], [1, 1, 1]);
     const pd = this.#pipe(bodyDotWgsl(g, span), 'body-dot');
     J.bodyDotX = job(pd, [P, this.p, this.bodyBuf, this.cgs], [1, 1, 1]);
@@ -1461,12 +1572,13 @@ export class Fluid {
 
   writeParams() {
     const o = this.opts, g = this.grid;
-    const b = new ArrayBuffer(48), f = new Float32Array(b), u = new Uint32Array(b);
+    const b = new ArrayBuffer(64), f = new Float32Array(b), u = new Uint32Array(b);
     f[0] = o.dt; f[1] = o.g; f[2] = o.rhoW; f[3] = o.rhoA;
-    f[4] = o.dt / o.thinc / g.dx;
-    f[6] = 2.9 * g.dx * o.thinc / o.dt;     // fastest speed the phi transport can follow
+    f[4] = this.dispatched; f[5] = o.autoThinc ? 0 : o.thinc;
+    f[6] = 2.9 * g.dx * (o.autoThinc ? o.maxThinc : o.thinc) / o.dt;     // fastest speed the phi transport can follow
     u[7] = this.nBodies;
     f[8] = this.volTarget; f[9] = o.volGain; f[10] = DT_REF / o.dt; f[11] = 1 / o.rhoW;
+    u[12] = Math.floor(this.volTarget * 64); u[13] = Math.round((this.volTarget * 64 - u[12]) * 65536);
     this.device.queue.writeBuffer(this.paramBuf, 0, b);
   }
 
@@ -1489,8 +1601,7 @@ export class Fluid {
     this.phiCur = 0;
     q.writeBuffer(this.phi[0], 0, phi);
     q.writeBuffer(this.p, 0, new Float32Array(n));
-    q.writeBuffer(this.vel[0], 0, new Float32Array(n * 4));
-    q.writeBuffer(this.vel[1], 0, new Float32Array(n * 4));
+    for (const v of this.vel) q.writeBuffer(v, 0, new Float32Array(n));
     q.writeBuffer(this.coef, 0, new Float32Array(n * 4));
     q.writeBuffer(this.kind, 0, new Uint32Array(n / 16).fill(0xaaaaaaaa));
     const enc = this.device.createCommandEncoder();
@@ -1513,7 +1624,7 @@ export class Fluid {
     const job = (pipeline, entries) => ({ pipeline, group: this.#bind(pipeline, entries), count: this.groups });
     this.adoptJobs.set(src, {
       phi: [0, 1].map((k) => job(pPhi, [src.phi[k], this.phi[0]])),
-      vel: job(pVel, [src.momTex.createView(), src.rhoTex.createView(), this.sampler, this.vel[0]]),
+      vel: job(pVel, [src.momTex.createView(), src.rhoTex.createView(), this.sampler, ...this.vel]),
       p: job(pP, [src.p, this.p]),
     });
   }
@@ -1522,7 +1633,7 @@ export class Fluid {
     const A = this.adoptJobs.get(src), J = this.jobs, q = this.device.queue;
     this.volTarget = src.volTarget * this.n / src.n;
     this.maxSpeed = src.maxSpeed;
-    this.bodies.set(src.bodies); this.ctl.set(src.ctl);
+    this.bodies.set(src.bodies); this.ctl.set(src.ctl); this.held = src.held;
     q.writeBuffer(this.ctlBuf, 0, this.ctl);
     this.writeParams();
     this.phiCur = 0;
@@ -1561,6 +1672,7 @@ export class Fluid {
   setControl(i, { target = [0, 0, 0], grab = 0, resetPos = null, kSpring = 500, cSpring = 30, maxForce = 120, maxSpeed = this.opts.handSpeed }) {
     const c = this.ctl, o = i * 12;
     c.set(target, o); c[o + 3] = grab;
+    this.held = grab > 0;
     c.set(resetPos || [0, 0, 0], o + 4); c[o + 7] = resetPos ? 1 : 0;
     c[o + 8] = kSpring; c[o + 9] = cSpring; c[o + 10] = maxForce; c[o + 11] = maxSpeed;
     this.device.queue.writeBuffer(this.ctlBuf, 0, c);
@@ -1607,10 +1719,8 @@ export class Fluid {
     const J = this.jobs, o = this.opts;
     this.runJob(pass, J.bodyMove);
     this.runJob(pass, J.advect);
-    for (let m = 0; m < o.thinc; m++) {
-      for (const j of J.thinc[this.phiCur][this.thincParity]) this.runJob(pass, j);
-      this.phiCur ^= 1; this.thincParity ^= 1;
-    }
+    for (let m = 0; m < this.dispatched; m++) for (const j of J.thinc[m][(this.thincParity + m) & 1]) this.runJob(pass, j);
+    this.thincParity ^= 1;
     for (const j of J.flood[this.phiCur]) this.runJob(pass, j);
     this.runJob(pass, J.coef[this.phiCur]);
     for (const L of this.levels) this.runJob(pass, L.build);
@@ -1625,15 +1735,13 @@ export class Fluid {
   // pass: an optional descriptor for the compute pass, to time it.
   step(encoder, n = 1, passDesc) {
     const o = this.opts;
-    if (o.autoThinc) {
-      // One transport pass follows speeds up to 2.9 cells per sub-step. Use
-      // enough sub-steps for twice the fastest velocity of the last frame read
-      // back (the reading is one or two frames old) and for the fastest
-      // motion the hand can give the body.
-      const speed = Math.max(2 * this.maxSpeed, o.handSpeed);
-      const thinc = Math.min(o.maxThinc, Math.max(1, Math.ceil(speed * o.dt / (2.9 * this.grid.dx))));
-      if (thinc !== o.thinc) { o.thinc = thinc; this.writeParams(); }
-    }
+    // Sub-steps to dispatch: enough for twice the fastest velocity of the last
+    // frame read back (the reading is one or two frames old), and while the
+    // hand holds the body for the fastest motion it can give it. The solver
+    // uses as many of them as the velocity field of this step needs.
+    const speed = Math.max(2 * this.maxSpeed, this.held ? o.handSpeed : 0);
+    const k = o.autoThinc ? Math.min(o.maxThinc, Math.max(1, Math.ceil(speed * o.dt / (o.cfl * this.grid.dx)))) : o.thinc;
+    if (k !== this.dispatched) { this.dispatched = k; this.writeParams(); }
     const pass = encoder.beginComputePass(passDesc);
     for (let s = 0; s < n; s++) {
       this.prepare(pass);
