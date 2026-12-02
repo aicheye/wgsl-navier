@@ -17,7 +17,10 @@ if (!navigator.gpu) {
 }
 const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
 if (!adapter) fail('WebGPU is available but no graphics adapter was found.');
-const device = await adapter.requestDevice();
+// GPU timestamps give the time of a step directly. Without them it is measured
+// from the page, through whatever completion signal the browser has.
+const canTime = adapter.features.has('timestamp-query');
+const device = await adapter.requestDevice({ requiredFeatures: canTime ? ['timestamp-query'] : [] });
 device.addEventListener('uncapturederror', (e) => console.error('GPU error:', e.error.message));
 const context = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
@@ -32,16 +35,17 @@ const makeSim = (q, dt) => {
   return sim;
 };
 
-// The page runs at the display's refresh rate, whatever it is: the median of
-// 20 frame intervals. A hidden tab gets no frames, so after 1.5 s without them
-// 60 Hz is assumed. ?hz= overrides it.
+// The page runs at the display's refresh rate, whatever it is: the median
+// length of a frame over 30 frames, each taken as the mean of 10 because
+// Firefox rounds frame times to 1 ms. A hidden tab gets no frames, so after
+// 1.5 s without them 60 Hz is assumed. ?hz= overrides it.
 const measureHz = () => new Promise((resolve) => {
   const t = [];
   setTimeout(() => resolve(60), 1500);
   const tick = (now) => {
     t.push(now);
-    if (t.length < 21) { requestAnimationFrame(tick); return; }
-    const d = t.slice(1).map((v, i) => v - t[i]).sort((a, b) => a - b);
+    if (t.length < 31) { requestAnimationFrame(tick); return; }
+    const d = t.slice(10).map((v, i) => (v - t[i]) / 10).sort((a, b) => a - b);
     resolve(Math.min(360, Math.max(24, Math.round(1000 / d[10]))));
   };
   requestAnimationFrame(tick);
@@ -61,6 +65,24 @@ const hz = Number(query.get('hz')) || await measureHz();
 // ?q=low|medium|high|ultra and ?n=steps override the choice.
 const ORDER = ['low', 'medium', 'high', 'ultra'];
 const cellsOf = (q) => QUALITY_GRIDS[q].nx * QUALITY_GRIDS[q].ny * QUALITY_GRIDS[q].nz;
+// GPU time between two marks in one command buffer, in ms.
+const gpuClock = canTime && (() => {
+  const set = device.createQuerySet({ type: 'timestamp', count: 2 });
+  const resolved = device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+  const mark = (enc, i) => enc.beginComputePass({ timestampWrites: { querySet: set, beginningOfPassWriteIndex: i } }).end();
+  return async (work) => {
+    const out = device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const enc = device.createCommandEncoder();
+    mark(enc, 0); work(enc); mark(enc, 1);
+    enc.resolveQuerySet(set, 0, 2, resolved, 0);
+    enc.copyBufferToBuffer(resolved, 0, out, 0, 16);
+    device.queue.submit([enc.finish()]);
+    await out.mapAsync(GPUMapMode.READ);
+    const t = new BigInt64Array(out.getMappedRange().slice(0));
+    out.destroy();
+    return Number(t[1] - t[0]) / 1e6;
+  };
+})();
 const stepTime = async (sim) => {
   const time = async (n) => {
     const t0 = performance.now();
@@ -70,11 +92,28 @@ const stepTime = async (sim) => {
     await sim.read(sim.fastBuf, Uint32Array);
     return performance.now() - t0;
   };
-  await time(4);
+  // The first batches run while the GPU is still raising its clock speed.
+  await time(16);
+  if (gpuClock) {
+    let t = Infinity;
+    for (let i = 0; i < 4; i++) t = Math.min(t, await gpuClock((enc) => sim.step(enc, 8)) / 8);
+    if (t > 0.01 && t < 1000) return t;
+  }
   // Difference of two batch sizes, which removes the fixed delay a browser
-  // adds before it reports the work as done.
-  const slope = async () => { const a = await time(6); const b = await time(22); return (b - a) / 16; };
-  return Math.max(0.05, Math.min(await slope(), await slope()));
+  // adds before it reports the work as done. Firefox reports on a 100 ms
+  // timer, so the batch grows until the difference is 8 times that delay.
+  const delay = Math.min(await time(0), await time(0));
+  for (let n = 16; ; n *= 4) {
+    const a = await time(6), b = await time(6 + n);
+    if (b - a >= 8 * delay || n >= 1024) return Math.max(0.05, (b - a) / n);
+  }
+};
+// How long the browser takes to report an empty submission as done. The free
+// loop waits for that report once per frame.
+const doneDelay = async () => {
+  const t = [];
+  for (let i = 0; i < 3; i++) { const t0 = performance.now(); device.queue.submit([]); await device.queue.onSubmittedWorkDone(); t.push(performance.now() - t0); }
+  return t.sort((a, b) => a - b)[1];
 };
 let quality = query.get('q');
 let sim, stepMs = 0, lowMs = 0, nSteps = Number(query.get('n')) || 0;
@@ -85,6 +124,7 @@ if (!ORDER.includes(quality)) {
   lowMs = await stepTime(sim);
 }
 const interval = 1000 / rate;
+const doneMs = await doneDelay();
 const budget = 0.55 * interval;                      // the rest of the frame is for drawing
 const nMin = Math.max(1, Math.ceil(50 / rate));      // keeps the step at 1/50 s or shorter
 const nPref = Math.max(nMin, Math.round(120 / rate));
@@ -215,16 +255,20 @@ function frame(steps = nSteps) {
   sim.readBodies();
 }
 
-const app = { device, sim, renderer, camera, lamp, state, frame, viewFor, quality, hz, rate, nSteps, stepMs, setScale: (s) => { scale = s; } };
+const app = { device, sim, renderer, camera, lamp, state, frame, viewFor, quality, hz, rate, nSteps, stepMs, doneMs, gpuClock, setScale: (s) => { scale = s; } };
 window.app = app;
 
 // The loop runs free: one step and one drawing, again as soon as the GPU has
 // finished them. The step length is the measured time of a loop, so simulated
 // time is real time, and the frame rate shown is the real throughput. The
-// display shows the newest frame at each refresh. ?cap waits for the display
-// instead and takes nSteps steps per refresh.
+// display shows the newest frame at each refresh.
+// The other loop waits for the display and takes nSteps steps per refresh. It
+// is used with ?cap, and when the browser's report that the GPU has finished
+// arrives too late to pace a frame (Firefox reports on a 100 ms timer).
+// ?free forces the free loop.
 if (!query.has('manual')) {
-  const capped = query.has('cap');
+  const capped = query.has('cap') || (!query.has('free') && doneMs > 0.5 * interval);
+  app.capped = capped;
   let last = performance.now(), ema = interval, shown = 0, ceiling = 1, ceilingUntil = 0, lastProbe = 0, frames = 0;
   const fixedScale = query.has('scale');
   const tick = (now) => {
@@ -259,11 +303,16 @@ if (!query.has('manual')) {
     const channel = new MessageChannel();
     const yieldTask = () => new Promise((resolve) => { channel.port1.onmessage = resolve; channel.port2.postMessage(0); });
     const shownAgain = () => new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }));
+    // Two frames are in flight: the next one is submitted while the last is
+    // still running, so the GPU does not idle while the browser reports the
+    // last one as done. ?depth=1 waits for each frame.
+    const depth = Number(query.get('depth')) || 2, queued = [];
     (async () => {
       for (;;) {
         while (document.hidden) { await shownAgain(); last = performance.now(); }
         tick(performance.now());
-        await device.queue.onSubmittedWorkDone();
+        queued.push(device.queue.onSubmittedWorkDone());
+        if (queued.length >= depth) await queued.shift();
         await yieldTask();
       }
     })();
