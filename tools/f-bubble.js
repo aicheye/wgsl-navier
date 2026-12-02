@@ -1,7 +1,7 @@
 // An air bubble released at the bottom: closed air volume and height over time.
 const { Fluid, device, run, stats, brief, slice, print, flags } = ctx;
 const R = +(flags.R || 0.035);
-const sim = new Fluid(device, { nBodies: 0, cycles: +(flags.CYCLES || 2), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.SM ? { smooth: +flags.SM } : {}), ...(flags.DT ? { dt: 1 / +flags.DT } : {}), ...(flags.Q ? ctx.QUALITY_GRIDS[flags.Q] : {}) });
+const sim = new Fluid(device, { nBodies: 0, cycles: +(flags.CYCLES || 2), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.SM ? { pre: +flags.SM, post: +flags.SM } : {}), ...(flags.PRE ? { pre: +flags.PRE } : {}), ...(flags.POST ? { post: +flags.POST } : {}), ...(flags.DT ? { dt: 1 / +flags.DT } : {}), ...(flags.Q ? ctx.QUALITY_GRIDS[flags.Q] : {}) });
 const g = sim.grid, [LX, LY, LZ] = sim.size;
 const cx = LX / 2, cy = +(flags.Y || 0.07), cz = LZ / 2;
 sim.reset((x, y, z, f) => {

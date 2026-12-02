@@ -1,7 +1,7 @@
 // A ball thrown down into the water. Prints the ball state and cross-sections.
 const { Fluid, device, run, stats, brief, slice, print, flags } = ctx;
 const R = +(flags.R || 0.055), dens = +(flags.DENS || 450);
-const sim = new Fluid(device, { ...(flags.Q ? ctx.QUALITY_GRIDS[flags.Q] : {}), nBodies: 1, maxRadius: R, cycles: +(flags.CYCLES || 2), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.SM ? { smooth: +flags.SM } : {}), ...(flags.DT ? { dt: 1 / +flags.DT } : {}), ...(flags.THINC ? { thinc: +flags.THINC } : {}), clampPhi: flags.NOCLAMP ? false : true, });
+const sim = new Fluid(device, { ...(flags.Q ? ctx.QUALITY_GRIDS[flags.Q] : {}), nBodies: 1, maxRadius: R, cycles: +(flags.CYCLES || 2), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.SM ? { pre: +flags.SM, post: +flags.SM } : {}), ...(flags.PRE ? { pre: +flags.PRE } : {}), ...(flags.POST ? { post: +flags.POST } : {}), ...(flags.DT ? { dt: 1 / +flags.DT } : {}), ...(flags.THINC ? { thinc: +flags.THINC } : {}), clampPhi: flags.NOCLAMP ? false : true, });
 const g = sim.grid, [LX, LY, LZ] = sim.size;
 sim.setBody(0, { pos: [LX / 2, +(flags.Y0 || 0.40), LZ / 2], radius: R, density: dens, vel: [0, -(+(flags.V0 || 0)), 0] });
 sim.setControl(0, {});

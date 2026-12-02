@@ -1,7 +1,7 @@
 // Drag the ball with the mouse spring along a fast path through the water.
 const { Fluid, QUALITY_GRIDS, device, run, stats, brief, print, flags } = ctx;
 const R = 0.065;
-const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'low'], nBodies: 1, maxRadius: R, cycles: +(flags.CYCLES || 2), ...(flags.SM ? { smooth: +flags.SM } : {}), ...(flags.AUTO ? { autoThinc: true } : {}), ...(flags.DT ? { dt: 1 / +flags.DT, thinc: +(flags.THINC || 4) } : {}) });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'low'], nBodies: 1, maxRadius: R, cycles: +(flags.CYCLES || 2), ...(flags.SM ? { pre: +flags.SM, post: +flags.SM } : {}), ...(flags.PRE ? { pre: +flags.PRE } : {}), ...(flags.POST ? { post: +flags.POST } : {}), ...(flags.AUTO ? { autoThinc: true } : {}), ...(flags.DT ? { dt: 1 / +flags.DT, thinc: +(flags.THINC || 4) } : {}) });
 const [LX, LY, LZ] = sim.size;
 sim.setBody(0, { pos: [LX / 2, 0.46, LZ / 2], radius: R, density: 500 });
 sim.setControl(0, {});

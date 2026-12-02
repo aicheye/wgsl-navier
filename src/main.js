@@ -78,14 +78,11 @@ const stepTime = async (sim) => {
 };
 let quality = query.get('q');
 let sim, stepMs = 0, lowMs = 0, nSteps = Number(query.get('n')) || 0;
-// Frames per second to draw. A display faster than this GPU can step even the
-// smallest grid is followed at half its rate.
-let rate = hz;
+const rate = hz;
 if (!ORDER.includes(quality)) {
   quality = null;
   sim = makeSim('low', 1 / 120);
   lowMs = await stepTime(sim);
-  while (rate > 48 && Math.ceil(50 / rate) * lowMs > 0.8 * (1000 / rate)) rate /= 2;
 }
 const interval = 1000 / rate;
 const budget = 0.55 * interval;                      // the rest of the frame is for drawing
@@ -221,25 +218,29 @@ function frame(steps = nSteps) {
 const app = { device, sim, renderer, camera, lamp, state, frame, viewFor, quality, hz, rate, nSteps, stepMs, setScale: (s) => { scale = s; } };
 window.app = app;
 
+// The loop runs free: one step and one drawing, again as soon as the GPU has
+// finished them. The step length is the measured time of a loop, so simulated
+// time is real time, and the frame rate shown is the real throughput. The
+// display shows the newest frame at each refresh. ?cap waits for the display
+// instead and takes nSteps steps per refresh.
 if (!query.has('manual')) {
+  const capped = query.has('cap');
   let last = performance.now(), ema = interval, shown = 0, ceiling = 1, ceilingUntil = 0, lastProbe = 0, frames = 0;
   const fixedScale = query.has('scale');
-  const loop = (now) => {
-    const ms = now - last;
-    // On a display paced at half its rate, every other refresh is skipped.
-    if (ms < 0.75 * interval) { requestAnimationFrame(loop); return; }
-    last = now;
-    ema += (Math.min(ms, 100) - ema) * 0.08;
-    // One batch of steps per display refresh that went by, so simulated time
-    // follows the clock. Past three refreshes the simulation slows down.
-    frame(nSteps * Math.min(3, Math.max(1, Math.round(ms / interval))));
-    // Resolution follows the frame time. A scale that dropped frames is not
-    // tried again for 20 seconds. The first frames include pipeline
-    // compilation and are ignored.
-    if (++frames < 90) ema = interval;
+  const tick = (now) => {
+    const ms = now - last; last = now;
+    ema += (Math.min(ms, 100) - ema) * 0.05;
+    const steps = capped ? nSteps : 1;
+    // Below 30 loops a second the simulation runs slower than real time.
+    sim.setDt(Math.min(1 / 30, Math.max(1 / 2000, ema / 1000 / steps)));
+    frame(steps);
+    // Resolution follows the loop time: it drops when the loop cannot keep up
+    // with the display. A scale that failed is not tried again for 20
+    // seconds. The first frames include pipeline compilation and are ignored.
+    if (++frames < 90) ema = Math.min(ema, interval);
     else if (!fixedScale) {
       if (ema > 1.17 * interval && scale > 0.35) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(0.35, scale * 0.9); ema = interval; lastProbe = now; }
-      else if (ema < 1.055 * interval && now - lastProbe > 2500 && scale < 1) {
+      else if (ema < (capped ? 1.055 : 0.9) * interval && now - lastProbe > 2500 && scale < 1) {
         const cap = now < ceilingUntil ? ceiling : 1;
         scale = Math.min(cap, scale * 1.06); lastProbe = now;
       }
@@ -247,9 +248,24 @@ if (!query.has('manual')) {
     if (now - shown > 400) {
       shown = now;
       const g = sim.grid;
-      hud.textContent = `${(1000 / ema).toFixed(0)} fps (display ${hz} Hz)   ${g.nx}×${g.ny}×${g.nz} cells   ${nSteps} step${nSteps > 1 ? 's' : ''} per frame   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
+      hud.textContent = `${(1000 / ema).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
     }
-    requestAnimationFrame(loop);
   };
-  requestAnimationFrame(loop);
+  if (capped) {
+    const loop = (now) => { tick(now); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  } else {
+    // A message is delivered as its own task, so input is handled between loops.
+    const channel = new MessageChannel();
+    const yieldTask = () => new Promise((resolve) => { channel.port1.onmessage = resolve; channel.port2.postMessage(0); });
+    const shownAgain = () => new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }));
+    (async () => {
+      for (;;) {
+        while (document.hidden) { await shownAgain(); last = performance.now(); }
+        tick(performance.now());
+        await device.queue.onSubmittedWorkDone();
+        await yieldTask();
+      }
+    })();
+  }
 }

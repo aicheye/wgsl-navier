@@ -19,7 +19,7 @@ const time = async (jobs, reps) => {
   pass.end(); device.queue.submit([enc.finish()]); await device.queue.onSubmittedWorkDone();
   return performance.now() - t0;
 };
-const g = sim.grid; print(q, `${g.nx}x${g.ny}x${g.nz}`, 'levels', lv.map((L) => `${L.nx}x${L.ny}x${L.nz}`).join(' '), 'smooth', o.smooth, 'cycles', o.cycles);
+const g = sim.grid; print(q, `${g.nx}x${g.ny}x${g.nz}`, 'levels', lv.map((L) => `${L.nx}x${L.ny}x${L.nz}`).join(' '), 'pre/post', o.pre, o.post, 'cycles', o.cycles);
 for (const [name, jobs] of Object.entries(groups)) {
   await time(jobs, 5);
   const a = await time(jobs, 20), b = await time(jobs, 100);

@@ -18,8 +18,8 @@ Needs a browser with WebGPU. Firefox on Linux has it switched off: open
 the lamp. Drag anywhere else to
 orbit, and scroll or pinch to zoom.
 
-URL options: `?q=low|medium|high|ultra` fixes the grid, `?n=2` fixes the steps
-per frame, `?hz=60` fixes the frame rate, `?scale=0.5` fixes the render
+URL options: `?q=low|medium|high|ultra` fixes the grid, `?cap` ties the loop to
+the display's refresh (with `?n=2` steps per refresh), `?scale=0.5` fixes the render
 resolution, `?r=0.05` sets the ball radius in metres.
 
 The project's goals and rules are in `CLAUDE.md`.
@@ -98,9 +98,13 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 | ultra | 160×80×80 | 0.75 cm | 31.9 ms |
 
 At start-up the page measures the display's refresh rate and the time of one
-step, picks the finest grid that fits in 55% of a frame, and then takes as
-many steps per frame as still fit, up to a step of 1/120 s. On this GPU at
-60 Hz that is the medium grid with one step of 1/60 s per frame.
+step, and picks the finest grid whose step fits in 55% of a refresh. The loop
+then runs free: one step and one drawing, again as soon as the GPU has
+finished. The step length is the measured loop time, so simulated time is real
+time, and the frame rate shown is real throughput. On this GPU that is the
+medium grid at 100 fps and the low grid at 209 fps, drawn at 1280×720. The
+display shows the newest frame at each refresh, so extra loops shorten the
+time step and the input delay but are not extra pictures.
 
 Checks (`npm test`, more in `tools/`):
 
@@ -115,6 +119,8 @@ Checks (`npm test`, more in `tools/`):
   2 mm between steps of 1/120 s and 1/60 s and between the low and medium
   grids. The bobbing loses most of its height in three cycles by making
   waves, and afterwards the ball rides the waves that the tank reflects back.
+  Steps of random length between 0.5 and 1.7 times 1/120 s give the same
+  heights to 1 mm.
 - A ball dragged at 2 m/s follows the same path to 5 mm on four combinations
   of grid and time step after 1.5 s.
 

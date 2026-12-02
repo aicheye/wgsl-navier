@@ -12,7 +12,11 @@ for (let k = 0; k <= +(flags.T || 8) / 0.05; k++) {
   if (prev !== null && prevV > 0 && b[5] <= 0) peaks.push(`${(k * 0.05).toFixed(2)}:${b[1].toFixed(4)}`);
   prevV = b[5]; prev = b[1];
   if (k % 4 === 0) line += b[1].toFixed(3) + ' ';
-  await run(sim, per, per);
+  if (flags.JITTER) {
+    // Steps of varying length that add up to 0.05 s, as in the free-running page.
+    let left = 0.05, s = k * 7919;
+    while (left > 1e-6) { s = (s * 1103515245 + 12345) % 2147483648; const dt = Math.min(left, (1 / 120) * (0.5 + 1.2 * s / 2147483648)); sim.setDt(dt); await run(sim, 1, 1); left -= dt; }
+  } else await run(sim, per, per);
 }
 print('y every 0.2 s:', line);
 print('upper turning points t:y', peaks.join(' '));

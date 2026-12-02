@@ -35,6 +35,10 @@
 // level is solved by conjugate gradients inside a single workgroup.
 
 export const MAX_BODIES = 2;
+// The first solver unknown is pressure times DT_REF / dx, whatever the step
+// is, so the last solution stays a good first guess when the step changes.
+// P.pk is DT_REF / dt.
+const DT_REF = 1 / 120;
 export const BODY_FLOATS = 16;
 
 const fl = (x) => { const s = String(+x); return /[.e]/.test(s) ? s : s + '.0'; };
@@ -50,7 +54,7 @@ const PIN_EPS = 0.02;
 struct Params {
   dt: f32, g: f32, rhoW: f32, rhoA: f32,
   thincC: f32, pad2: f32, vmax: f32, nBodies: u32,
-  volTarget: f32, volGain: f32, pad0: f32, pad1: f32,
+  volTarget: f32, volGain: f32, pk: f32, pad1: f32,
 };
 struct Body {
   pos: vec3f, radius: f32,
@@ -371,7 +375,7 @@ const rhsWgsl = (g) => head(g) + /* wgsl */ `
       gk[d] = am - ap;
     }
   }
-  rhs[i] = vec4f(src - div, gk);
+  rhs[i] = vec4f((src - div) * P.pk, gk);
 }
 `;
 
@@ -387,7 +391,7 @@ const projectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(8) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
 ` + BODY_AT + /* wgsl */ `
 // Pressure for the body velocity the coupled solve found.
-fn pr(j: i32, dv: vec3f) -> f32 { let q = p[j]; return q.x - dot(dv, q.yzw); }
+fn pr(j: i32, dv: vec3f) -> f32 { let q = p[j]; return q.x / P.pk - dot(dv, q.yzw); }
 ` + CELL + /* wgsl */ `
   var w = vel[i];
   let cf = coef[i];
@@ -795,10 +799,11 @@ fn main(@builtin(local_invocation_index) t: u32) {
   if (t != 0u || P.nBodies == 0u) { return; }
   var F0 = vec3f(0.0); var K0 = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
   for (var k = 0; k < 256; k++) { F0 += pF[k]; K0 += pK[k]; }
+  F0 /= P.pk;
   let C = ctl[0];
   var nb = B;
-  // The solver stores pressure times dt / dx, so a sum of p times area in
-  // cells is an impulse after multiplying by dx^3.
+  // F0 is now pressure times dt / dx summed over closed face areas in cells,
+  // which is an impulse after multiplying by dx^3.
   let V3 = DX * DX * DX;
   // The exact matrix is symmetric. An unfinished solve leaves a small
   // antisymmetric part, which is dropped.
@@ -882,7 +887,7 @@ export class Fluid {
     const o = this.opts = {
       nx: 64, ny: 32, nz: 32, lx: 1.2, depth: 0.36,
       dt: 1 / 120, g: 9.81, rhoW: 998, rhoA: 1.2,
-      thinc: 2, cycles: 2, smooth: 2, cgIters: 24, cgThreads: 64, bottomCells: 260, volGain: 1, fieldCentre: 6,
+      thinc: 2, cycles: 2, pre: 2, post: 2, cgIters: 24, cgThreads: 64, bottomCells: 260, volGain: 1, fieldCentre: 6,
       autoThinc: false, maxThinc: 6, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
     };
     this.device = device;
@@ -1020,7 +1025,7 @@ export class Fluid {
     f[4] = o.dt / o.thinc / g.dx;
     f[6] = 2.9 * g.dx * o.thinc / o.dt;     // fastest speed the phi transport can follow
     u[7] = this.nBodies;
-    f[8] = this.volTarget; f[9] = o.volGain;
+    f[8] = this.volTarget; f[9] = o.volGain; f[10] = DT_REF / o.dt;
     this.device.queue.writeBuffer(this.paramBuf, 0, b);
   }
 
@@ -1036,7 +1041,7 @@ export class Fluid {
       let f = Math.min(1, Math.max(0, (o.depth - y0) / g.dx));
       if (init) f = init((i + 0.5) * g.dx, (j + 0.5) * g.dx, (k + 0.5) * g.dx, f);
       phi[c] = f; total += f;
-      p[4 * c] = o.rhoW * o.g * Math.max(0, o.depth - (j + 0.5) * g.dx) * o.dt / g.dx;
+      p[4 * c] = o.rhoW * o.g * Math.max(0, o.depth - (j + 0.5) * g.dx) * DT_REF / g.dx;
     }
     const q = this.device.queue;
     this.volTarget = total; this.writeParams();
@@ -1074,20 +1079,41 @@ export class Fluid {
     pass.setBindGroup(0, j.group);
     pass.dispatchWorkgroups(j.count[0], j.count[1], j.count[2]);
   }
-  #vcycle(pass, k) {
+  // One V cycle starting at level k (-1 is the fine grid).
+  vcycle(pass, k = -1) {
     const o = this.opts, lv = this.levels;
     const sm = k < 0 ? this.jobs.smooth0 : lv[k].smooth;
     const next = lv[k + 1];
-    for (let s = 0; s < o.smooth; s++) { this.runJob(pass, sm[0]); this.runJob(pass, sm[1]); }
+    // The restriction relies on the last pass before it being colour 1.
+    for (let s = 0; s < o.pre; s++) { this.runJob(pass, sm[0]); this.runJob(pass, sm[1]); }
     this.runJob(pass, next.restrict);
-    if (next.cg) this.runJob(pass, next.cg); else this.#vcycle(pass, k + 1);
+    if (next.cg) this.runJob(pass, next.cg); else this.vcycle(pass, k + 1);
     this.runJob(pass, next.prolong);
-    for (let s = 0; s < o.smooth; s++) { this.runJob(pass, sm[0]); this.runJob(pass, sm[1]); }
+    for (let s = 0; s < o.post; s++) { this.runJob(pass, sm[0]); this.runJob(pass, sm[1]); }
+  }
+  // Everything of a step before the pressure cycles, and everything after.
+  prepare(pass) {
+    const J = this.jobs, o = this.opts;
+    this.runJob(pass, J.bodyMove);
+    this.runJob(pass, J.advect);
+    for (let m = 0; m < o.thinc; m++) {
+      for (const j of J.thinc[this.phiCur][this.thincParity]) this.runJob(pass, j);
+      this.phiCur ^= 1; this.thincParity ^= 1;
+    }
+    for (const j of J.flood[this.phiCur]) this.runJob(pass, j);
+    this.runJob(pass, J.coef[this.phiCur]);
+    this.runJob(pass, J.rhs);
+    for (const L of this.levels) this.runJob(pass, L.build);
+    for (const L of this.levels) this.runJob(pass, L.diag);
+  }
+  finish(pass) {
+    this.runJob(pass, this.jobs.bodySolve);
+    this.runJob(pass, this.jobs.project[this.phiCur]);
   }
 
   // Advance n steps of length dt.
   step(encoder, n = 1) {
-    const J = this.jobs, o = this.opts;
+    const o = this.opts;
     if (o.autoThinc) {
       // One transport pass follows speeds up to 2.9 cells per sub-step. Use
       // enough sub-steps for twice the fastest velocity of the last frame read
@@ -1099,23 +1125,11 @@ export class Fluid {
     }
     const pass = encoder.beginComputePass();
     for (let s = 0; s < n; s++) {
-      this.runJob(pass, J.bodyMove);
-      this.runJob(pass, J.advect);
-      for (let m = 0; m < o.thinc; m++) {
-        for (const j of J.thinc[this.phiCur][this.thincParity]) this.runJob(pass, j);
-        this.phiCur ^= 1; this.thincParity ^= 1;
-      }
-      const k = this.phiCur;
-      for (const j of J.flood[k]) this.runJob(pass, j);
-      this.runJob(pass, J.coef[k]);
-      this.runJob(pass, J.rhs);
-      for (const L of this.levels) this.runJob(pass, L.build);
-      for (const L of this.levels) this.runJob(pass, L.diag);
-      for (let c = 0; c < o.cycles; c++) this.#vcycle(pass, -1);
-      this.runJob(pass, J.bodySolve);
-      this.runJob(pass, J.project[k]);
+      this.prepare(pass);
+      for (let c = 0; c < o.cycles; c++) this.vcycle(pass);
+      this.finish(pass);
     }
-    this.runJob(pass, J.field[this.phiCur]);
+    this.runJob(pass, this.jobs.field[this.phiCur]);
     pass.end();
   }
 
@@ -1132,8 +1146,7 @@ export class Fluid {
     staging.unmap(); staging.destroy();
     return out;
   }
-  // Change the time step. The stored pressure is p dt / dx, so the first solve
-  // after a change starts from a guess that is off by the ratio of the steps.
+  // Change the time step. It may change every step.
   setDt(dt) {
     if (dt === this.opts.dt) return;
     this.opts.dt = dt;
