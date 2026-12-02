@@ -2,9 +2,10 @@
 // the cost of an iteration, for several multigrid schedules. All start from
 // the same state in the middle of a fast drag.
 // --V=pre:post,... --K=iterations --Q=grid --DT=steps per second
+// --NEAR=factor within which the preconditioner takes a face as water's (1: only exact ones)
 const { Fluid, QUALITY_GRIDS, device, run, print, flags } = ctx;
 const q = flags.Q || 'medium';
-const sim = new Fluid(device, { ...QUALITY_GRIDS[q], nBodies: 1, maxRadius: 0.065, dt: 1 / +(flags.DT || 120), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}) });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[q], nBodies: 1, maxRadius: 0.065, dt: 1 / +(flags.DT || 120), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.NEAR ? { near: +flags.NEAR } : {}) });
 const [LX, , LZ] = sim.size, g = sim.grid;
 sim.setBody(0, { pos: [LX / 2, 0.46, LZ / 2], radius: 0.065, density: +(flags.DENS || 500) }); sim.setControl(0, {});
 await run(sim, 60);
@@ -29,8 +30,21 @@ const norms = (r) => {
   return [Math.sqrt(s), m, Math.sqrt(nb)];
 };
 const K = +(flags.K || 4);
+// --VS=factor: a second solver with that NEAR takes the same system (volume
+// fraction, ball, velocity and pressure after prepare) and is measured too.
+const sims = [[sim, 'NEAR ' + sim.opts.near]];
+if (flags.VS) {
+  const B = new Fluid(device, { ...sim.opts, near: +flags.VS });
+  B.bodies.set(sim.bodies); B.ctl.set(sim.ctl); B.volTarget = sim.volTarget; B.dispatched = sim.dispatched; B.writeParams();
+  const copy = (a, b) => { const enc = device.createCommandEncoder(); enc.copyBufferToBuffer(a, 0, b, 0, a.size); device.queue.submit([enc.finish()]); };
+  copy(sim.phi[sim.phiCur], B.phi[0]); copy(sim.bodyBuf, B.bodyBuf);
+  await submit((pass) => { for (const j of B.jobs.flood[0]) B.runJob(pass, j); B.runJob(pass, B.jobs.coef[0]); for (const L of B.levels) B.runJob(pass, L.build); for (const L of B.levels) B.runJob(pass, L.diag); });
+  for (let d = 0; d < 3; d++) copy(sim.vel[d], B.vel[d]);
+  copy(sim.p, B.p); copy(sim.volBuf, B.volBuf);   // the flood passes count the volume again
+  sims.push([B, 'NEAR ' + B.opts.near]);
+}
 print(q, `${g.nx}x${g.ny}x${g.nz}`, 'dt 1/' + Math.round(1 / sim.opts.dt), 'levels', sim.levels.length);
-for (const [pre, post] of (flags.V || '2:2,1:1,2:1,1:2').split(',').map((v) => v.split(':').map(Number))) {
+for (const [sim, name] of sims) for (const [pre, post] of (flags.V || '2:2,1:1,2:1,1:2').split(',').map((v) => v.split(':').map(Number))) {
   sim.opts.pre = pre; sim.opts.post = post;
   device.queue.writeBuffer(sim.p, 0, p0);
   await submit((pass) => sim.residual(pass));
@@ -46,6 +60,6 @@ for (const [pre, post] of (flags.V || '2:2,1:1,2:1,1:2').split(',').map((v) => v
   const time = async (reps) => { const t0 = performance.now(); await submit((pass) => { for (let r = 0; r < reps; r++) sim.iterate(pass, r === 0, false); }); return performance.now() - t0; };
   await time(4); const ms = ((await time(44)) - (await time(4))) / 40;
   const f = (h, j) => (h[j] / n0[j]).toExponential(1);
-  print(`V(${pre},${post})`, 'L2:', hist.map((h) => f(h, 0)).join(' '), ' max:', hist.map((h) => f(h, 1)).join(' '), ' near body:', hist.map((h) => f(h, 2)).join(' '),
+  print(name, `V(${pre},${post})`, 'L2:', hist.map((h) => f(h, 0)).join(' '), ' max:', hist.map((h) => f(h, 1)).join(' '), ' near body:', hist.map((h) => f(h, 2)).join(' '),
     ` fresh/recurrence ${(fresh[0] / hist[K - 1][0]).toFixed(3)}`, ` ${ms.toFixed(2)} ms/iteration`, 'digits/ms after 2:', (-Math.log10(hist[1][0] / n0[0]) / (2 * ms)).toFixed(3), 'after 3:', (-Math.log10(hist[2][0] / n0[0]) / (3 * ms)).toFixed(3));
 }

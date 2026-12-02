@@ -176,7 +176,8 @@ export class Renderer {
       bp.end();
     });
 
-    const sp = encoder.beginRenderPass({ colorAttachments: [{ view: this.hdrView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }] });
+    // timing.scene: the start of the passes whose time goes with the number of pixels.
+    const sp = encoder.beginRenderPass({ colorAttachments: [{ view: this.hdrView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }], ...(timing && timing.scene !== undefined ? { timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: timing.scene } } : {}) });
     sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup);
     sp.draw(3);
     sp.end();

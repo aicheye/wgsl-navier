@@ -78,6 +78,14 @@ Simulation (`src/fluid.js`), all in compute shaders:
   other, or inside the ball. A plain water cell has six equal coefficients,
   so it loads none. The coarse levels have the same map: a coarse cell made
   only of plain cells has one unknown and the coefficient 2^level / rhoW.
+- After violent motion most water cells hold a trace of air (a fraction of
+  1e-5 to 1e-2, left by bubbles smaller than a cell) and are not plain. The
+  preconditioner has a second map in which a face whose coefficient is
+  within 10% of water's counts as a water face, in its smoother and its
+  coarse levels alike, so it is the multigrid cycle of one symmetric matrix
+  close to the system's. Conjugate gradients solve the system with the
+  coefficients as they are, so this changes how fast the residual falls and
+  not what it falls towards.
   The transport leaves rounding errors of 1e-7 in the volume fraction of full
   cells, so a face counts as full of water from 1 - 1e-4 on. Velocity is
   stored as one array per component, so a transport pass along x reads 4
@@ -120,7 +128,7 @@ Rendering (`src/render.js`, `src/shaders.js`):
   with the energy it carries. Light the walls reflect is folded back into the
   tank, including light reflected by two walls. The ball's shadow is the set
   of rays the ball stops, and its soft edge comes from the lamp's size.
-- The room is one description (pale walls, two windows, a light overhead),
+- The room is one description (pale walls and ceiling, no visible lights),
   used for what is seen and reflected and, integrated over directions, for
   the ambient light on the table and the ball.
 
@@ -160,8 +168,12 @@ not come from the equations.
 - The velocity transport reads momentum and density with 11 significant
   bits (16-bit floats), rounded to nearest: a relative error of up to 2.4e-4
   per step without a preferred sign.
+- The preconditioner's 10% is not physics either: it was chosen as the value
+  with the most digits of residual per millisecond among 1%, 10%, 30% and
+  100%, and it does not enter the solution.
 - The page's rules use numbers that are not physics: it starts on
-  128×64×64, a frame's steps may take 80% of the frame, 45 frames a second
+  128×64×64, a frame's steps may take 80% of the frame, one frame in ten
+  may be late before the drawing resolution drops, 45 frames a second
   is the least it accepts before it takes a smaller grid, a grid is judged
   after 5 s, and a larger grid is taken when its predicted step fits in 55%
   of a refresh. The rules are in `src/main.js`.
@@ -203,14 +215,28 @@ Those are steps of 1/120 s with two transport sub-steps in still water,
 where every water cell is plain, in the first seconds of load
 (`tools/f-perf.js`). The commit before took 1.9, 4.4, 9.5 and 17.2 ms. With
 the sub-steps the solver chooses, a step on the high grid takes 6.2 ms in
-still water (one sub-step, at 1/60 s or 1/120 s) and 7.1 to 9.7 ms while the
-ball is dragged at 1/60 s (two to four sub-steps, `tools/f-motion.js`). The
-time rises during a drag because the water fills with cells that hold some
-air: after 4 s of it 37% of the water cells are still plain
+still water (one sub-step, at 1/60 s or 1/120 s).
+
+A drag fills the water with cells that hold some air: after 4 s of it half
+of the water cells are still plain, and after 6 s of rest about one in seven
 (`tools/f-kinds.js`). Below 0.25 m the mean air fraction is then 0.4%, most
 of it in bubbles the grid resolves, which leave in about 2 s. What stays is
 air spread thinner than one part in 100 over half of the cells; it leaves
-slowly, because the grid moves it with the water. In a fast drag the
+slowly, because the grid moves it with the water. With the preconditioner's
+own map of plain cells that costs little (128×64×64, step of 1/60 s, ms):
+
+| | 2 s of drag | 4 s of drag | at rest 2 to 6 s later |
+|---|---|---|---|
+| preconditioner uses the exact map | 7.9 | 9.0 | 9.0 to 9.1 |
+| preconditioner's own map, within 10% | 6.9 | 7.2 | 6.5 to 6.6 |
+
+Before, one hard drag left the page with a step 45% longer than in clean
+water for as long as it ran. On one system taken after 4 s of drag
+(`tools/f-conv.js --NEAR=1 --VS=1.1`), the residual after one to four
+iterations is 0.20, 0.015, 0.0037, 0.0022 of its start with the exact map
+and 0.20, 0.016, 0.0039, 0.0022 with the 10% one, and an iteration takes
+2.9 and 2.3 ms. With 1% the residuals equal the exact map's to two digits
+at 2.4 ms; with 30% and 100% the second is 0.020 and 0.033. In a fast drag the
 residual of the pressure system falls to 0.15, 0.064 and 0.018 of its start
 after one, two and three iterations on the high grid (measured before the
 corrected velocity transport).
@@ -231,10 +257,26 @@ multigrid levels leaves the residual per iteration unchanged.
 The page measures nothing before its first frame. It starts on the grid it
 ran at the last visit, 128×64×64 on a first visit: the solver and renderer
 are built 0.25 to 0.29 s after navigation in Chromium on this GPU, and the
-first frame is on screen at 0.6 s. It reads the GPU time of
+first frame is on screen at 0.6 s. In Firefox the GPU has finished the first
+frame 0.38 to 0.39 s after navigation (0.51 to 0.53 s before the page
+fetched its five modules at once and asked for the GPU adapter while they
+load); with the driver's shader cache off, as on a first visit, building
+takes 0.35 s instead of 0.11 to 0.19 s. The deployed site adds the
+downloads: 57 kB compressed, which were fetched one level of imports after
+another (four round trips) and are now fetched together. It reads the GPU time of
 its own steps and drawing from timestamp queries while it runs. The loop is
 paced by the display and draws a frame every m-th refresh, where m is the
 smallest number for which the steps fit in 80% of the frame.
+
+A browser's frame callbacks keep their rhythm when the GPU finishes frames
+late, so a frame rate counted from them reads 60 while frames reach the
+screen unevenly. The page therefore takes, from the same timestamps, how
+long after a frame was sent the GPU finished it. A frame not finished when
+the next one is sent is late. The frame rate shown counts only the frames
+that were on time. When more than one frame in ten is late, the drawing
+resolution drops to the one at which nine in ten would be finished in 80%
+of a frame, computed from the measured time per pixel. Late frames do not
+make the page take a smaller grid.
 
 - Chromium, 60 Hz, 1280×720: 128×64×64 at 60 frames a second and full
   resolution. A step of 1/60 s takes 7.9 to 8.6 ms, the drawing 2.2 ms (1.8
@@ -242,9 +284,15 @@ smallest number for which the steps fit in 80% of the frame.
 - Chromium with `?free` (loop not paced by the display): 112 loops a second
   on 128×64×64, a step 6.4 ms.
 - Firefox 161 in a visible 2880×1750 window on a 120 Hz compositor without a
-  screen: 128×64×64 at 60 frames a second (m = 2) and 90 to 100% resolution.
-  A step takes 6.6 to 7.0 ms (8.4 to 10.8 before), the drawing 4.2 to 4.6 ms
-  at full resolution.
+  screen, a frame every second refresh, 128×64×64 at full resolution. Still
+  water: a step takes 7.1 ms, the drawing 1.1 ms plus 3.0 ms for the pixels;
+  the GPU has finished a frame 12.4 ms (median) and 14.1 to 14.4 ms (nine in
+  ten) after it was sent, 2% of frames are late and the page shows 59. Over
+  8 s of hard dragging: step 8.2 to 8.4 ms, finished after 14.5 ms (median)
+  and 15.9 to 16.0 ms, 6% late, shown 56 to 57. Before this change the step
+  in that drag was 11.3 ms, a frame was finished after 31 ms (median) and
+  the page showed 60 throughout. A second browser tab was drawing on the
+  same GPU during all of these runs.
 
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in
@@ -310,11 +358,15 @@ Checks (`npm test`, more in `tools/`):
 - 128×64×64 at more than 100 frames a second is reached only in Chromium's
   free loop at 1280×720 on this GPU. Paced by a 120 Hz display it would need
   a step and a drawing in 8.3 ms together; the step alone takes 6.2 ms in
-  still water and 7 to 10 ms in a drag.
+  still water and about 7 ms in a drag.
 - Air mixed into the water below the cell size has no velocity of its own.
   Real bubbles of that size rise at about 0.2 m/s and are gone in two
-  seconds; here the thin remainder stays for much longer, and each cell that
-  holds some of it costs the solver more than a cell of plain water.
+  seconds; here the thin remainder stays for much longer. The cells that
+  hold it still cost the fine-grid passes outside the preconditioner their
+  coefficient loads: 0.3 to 0.5 ms of a step.
+- Whether a late frame is shown one refresh late or dropped is not known to
+  the page. Frames finished within a frame but in different refreshes of it
+  (a frame spans two refreshes at 120 Hz) are counted as on time.
 - Firefox was tested on a compositor without a screen, not on a physical
   display. A page opened in a background tab starts when it is shown.
 - Without GPU timestamps the display-paced loop cannot time its steps. It

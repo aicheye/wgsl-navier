@@ -17,7 +17,7 @@ if (!navigator.gpu) {
 }
 const marks = [['script', Math.round(performance.now())]];
 const mark = (name) => marks.push([name, Math.round(performance.now())]);
-const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+const adapter = await (window.gpuAdapter || navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }));
 if (!adapter) fail('WebGPU is available but no graphics adapter was found.');
 // GPU timestamps give the time of a step directly. Without them it is taken
 // from the times at which the browser reports submitted work as done.
@@ -203,26 +203,28 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 // ---- frame ------------------------------------------------------------------
-// GPU time of the simulation pass and of the drawing, read back from four
+// GPU time of the simulation pass and of the drawing, read back from five
 // timestamps. One reading is in flight at a time.
 const makeTimer = () => canTime && {
-  set: device.createQuerySet({ type: 'timestamp', count: 4 }),
-  resolved: device.createBuffer({ size: 32, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
-  out: device.createBuffer({ size: 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
+  set: device.createQuerySet({ type: 'timestamp', count: 5 }),
+  resolved: device.createBuffer({ size: 40, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+  out: device.createBuffer({ size: 40, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
   busy: false,
 };
 const timer = makeTimer(), trialTimer = makeTimer();
-// Resolve the timestamps of t in the encoder. then(times in ms) runs when
-// they are back: [simulation pass, drawing].
+// Resolve the timestamps of t in the encoder. then(times in ms, start, end)
+// runs when they are back: [simulation pass, drawing, the part of the drawing
+// that is done per pixel], and the GPU's clock at the start of the simulation
+// pass and at the end of the drawing, in ms.
 const readTimer = (encoder, t, then) => {
-  encoder.resolveQuerySet(t.set, 0, 4, t.resolved, 0);
-  encoder.copyBufferToBuffer(t.resolved, 0, t.out, 0, 32);
+  encoder.resolveQuerySet(t.set, 0, 5, t.resolved, 0);
+  encoder.copyBufferToBuffer(t.resolved, 0, t.out, 0, 40);
   t.busy = true;
   // The buffer is mapped after the encoder has been submitted.
   queueMicrotask(() => t.out.mapAsync(GPUMapMode.READ).then(() => {
     const v = new BigInt64Array(t.out.getMappedRange().slice(0));
     t.out.unmap(); t.busy = false;
-    then([Number(v[1] - v[0]) / 1e6, Number(v[3] - v[2]) / 1e6]);
+    then([Number(v[1] - v[0]) / 1e6, Number(v[3] - v[2]) / 1e6, Number(v[3] - v[4]) / 1e6], Number(v[0]) / 1e6, Number(v[3]) / 1e6);
   }));
 };
 const stepTiming = (t) => ({ timestampWrites: { querySet: t.set, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } });
@@ -245,13 +247,28 @@ function frame(steps = nSteps) {
     }
   }
   const view = viewFor(canvas.width / canvas.height);
-  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: timer.set, first: 2, last: 3 } : null);
+  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: timer.set, first: 2, last: 3, scene: 4 } : null);
   if (timed) {
-    const drawn = scale;
-    readTimer(encoder, timer, ([step, draw]) => {
+    const drawn = scale, sent = performance.now();
+    readTimer(encoder, timer, ([step, draw, pixels], start, end) => {
+      // How long after the frame was sent the GPU finished it. The GPU's
+      // clock has its own zero: it is taken from the frame that started
+      // soonest after it was sent, among the last 240 timed ones.
+      if (steps > 0 && end > start) {
+        ctl.zeros.push(start - sent); if (ctl.zeros.length > 240) ctl.zeros.shift();
+        const took = end - sent - Math.min(...ctl.zeros);
+        ctl.tooks.push(took); if (ctl.tooks.length > 240) ctl.tooks.shift();
+        ctl.took += (took - ctl.took) * 0.1;
+      }
       if (at !== cur) return;
-      // The drawing time at full resolution, taking it as one per pixel.
-      if (draw > 0 && draw < 1000) { ctl.draws.push(draw / (drawn * drawn)); if (ctl.draws.length > 5) ctl.draws.shift(); ctl.drawFull = median(ctl.draws); }
+      // The drawing: a part that does not depend on the resolution (the
+      // passes over the grid and the floor light) and a part per pixel.
+      // drawFull is the time of both at full resolution.
+      if (draw > 0 && draw < 1000 && pixels > 0 && pixels <= draw) {
+        ctl.draws.push([draw - pixels, pixels / (drawn * drawn)]); if (ctl.draws.length > 5) ctl.draws.shift();
+        ctl.drawFixed = median(ctl.draws.map((d) => d[0])); ctl.drawPixels = median(ctl.draws.map((d) => d[1]));
+        ctl.drawFull = ctl.drawFixed + ctl.drawPixels;
+      }
       if (steps > 0) reading(step / steps);
     });
   }
@@ -292,10 +309,10 @@ function frame(steps = nSteps) {
 // Without GPU timestamps the step time comes from the free loop itself (see
 // probe below) and the display-paced loop only raises m and goes down. The
 // grid, the refresh rate and the measured ratios are kept for the next visit.
-const SETTLE_MS = 250, DOWN_MS = 5000, DAY_MS = 86400e3, FLOOR_FPS = 45;
+const SETTLE_MS = 250, DOWN_MS = 5000, DAY_MS = 86400e3, FLOOR_FPS = 45, MIN_SCALE = 0.35;
 const ctl = {
-  samples: [], draws: [], drawFull: 0, since: performance.now(), busy: false, next: null, trial: null, from: null, changes: 0, capped: true, late: false,
-  m: 1, wantM: 0, slow: false,
+  samples: [], draws: [], drawFull: 0, drawFixed: 0, drawPixels: 0, since: performance.now(), busy: false, next: null, trial: null, from: null, changes: 0, capped: true, late: false,
+  m: 1, wantM: 0, slow: false, zeros: [], tooks: [], took: 0,
   ratio: Array.isArray(saved.ratio) ? saved.ratio.slice(0, ORDER.length - 1) : [],
   best: saved.best && typeof saved.best === 'object' ? saved.best : {},   // grid -> [step ms, when]
 };
@@ -336,7 +353,7 @@ function reading(ms) {
   }
   if (ctl.capped) {
     let m = 1;
-    while (m < mMax() && nMinAt(m) * stepMs > 0.8 * m * interval) m++;
+    while (m < mMax() && nMinAt(m) * stepMs + ctl.drawFixed + ctl.drawPixels * MIN_SCALE * MIN_SCALE > 0.8 * m * interval) m++;
     if (m < ctl.m && !(ctl.drawFull > 0 && nMinAt(ctl.m - 1) * stepMs + ctl.drawFull <= 0.75 * (ctl.m - 1) * interval)) m = ctl.m;
     else if (m < ctl.m) m = ctl.m - 1;
     if (m !== ctl.m) { ctl.wantM = m; return; }
@@ -384,7 +401,7 @@ function swap() {
   ctl.from = ctl.capped || (timer && next.k > old.k) ? null : { k: old.k, ms: stepMs };
   ctl.samples = []; ctl.since = performance.now(); ctl.changes++;
   if (next.k < old.k) { ctl.fullScale = true; ctl.wantM = 1; }
-  ctl.draws = []; ctl.drawFull = 0;
+  ctl.draws = []; ctl.drawFull = ctl.drawFixed = ctl.drawPixels = 0; ctl.tooks.length = 0;
   cur = next; sim = next.sim; renderer = next.renderer;
   // Frames already submitted still use the old grid.
   setTimeout(() => { old.sim.destroy(); old.renderer.destroy(); ctl.busy = false; }, 1000);
@@ -439,6 +456,7 @@ if (!query.has('manual')) {
     return 1;
   };
   const tick = (now, capped) => {
+    if (!started) { mark('first frame sent'); device.queue.onSubmittedWorkDone().then(() => mark('first frame done')); }
     started = true;
     if (ctl.next) swap();
     if (!capped) ctl.m = 1;
@@ -446,7 +464,7 @@ if (!query.has('manual')) {
     // resolution has fallen to half and refreshes are still missed.
     if (capped && !timer && !ctl.wantM && ctl.m < mMax() && scale <= 0.5 && ema > 1.1 * ctl.m * 1000 / hz && now > hold) ctl.wantM = ctl.m + 1;
     if (ctl.wantM) {
-      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; }
+      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; ctl.tooks.length = 0; }
       ctl.wantM = 0;
     }
     // interval: the time a frame is meant to take.
@@ -454,9 +472,22 @@ if (!query.has('manual')) {
     const ms = now - last; last = now;
     ema += (Math.min(ms, 100) - ema) * 0.05;
     ctl.worst = Math.max(ctl.worst || 0, ms);
-    ctl.capped = capped; ctl.late = ema > 1.055 * interval || scale < 1;
+    // The browser's frame callbacks keep their rhythm when the GPU finishes a
+    // frame late, so with GPU timestamps the display-paced loop goes by when
+    // the GPU finished each frame (ctl.tooks, since the last change of
+    // resolution, grid or m). done: nine in ten were finished after this
+    // long. The frames are late when that is longer than a frame, because
+    // then more than one in ten is still being drawn when the next is sent.
+    const timedLoop = capped && timer && ctl.tooks.length >= 20;
+    const done = timedLoop ? ctl.tooks.slice().sort((a, b) => a - b)[Math.floor(0.9 * (ctl.tooks.length - 1))] : 0;
+    const lateShare = timedLoop ? ctl.tooks.filter((t) => t > interval).length / ctl.tooks.length : 0;
+    const late = done > interval;
+    ctl.capped = capped; ctl.late = late || ema > 1.055 * interval || scale < 1;
+    if (capped && timer && late && scale <= MIN_SCALE && ctl.m < mMax() && now > hold && !ctl.wantM) ctl.wantM = ctl.m + 1;
     // Slower than the lowest frame rate with nothing left to give up.
-    ctl.slow = scale <= 0.35 && (capped ? ctl.m >= mMax() && ema > 1.1 * interval : ema > 1000 / FLOOR_FPS);
+    // Late frames alone do not send the page to a smaller grid: nine in ten
+    // have to take longer than a frame at the lowest frame rate.
+    ctl.slow = scale <= MIN_SCALE && (capped ? ctl.m >= mMax() && (ema > 1.1 * interval || done > 1000 / FLOOR_FPS) : ema > 1000 / FLOOR_FPS);
     slowFor = ctl.slow && now - ctl.since > DOWN_MS ? slowFor + ms : 0;
     if (slowFor > 2000 && !fixed && !ctl.busy && cur.k > 0) { slowFor = 0; ctl.best[cur.k] = [1e6, Date.now()]; change(cur.k - 1); }
     if (ctl.fullScale) { ctl.fullScale = false; if (!fixedScale) { scale = 1; ceiling = 1; ceilingUntil = 0; } }
@@ -484,7 +515,21 @@ if (!query.has('manual')) {
       // resolution drops when more than one in ten is missed. It drops at
       // most once a second, so that a stall of a few frames costs one step
       // of resolution and not all of them.
-      if (ema > (capped ? 1.1 : 1.17) * interval && scale > 0.35 && now - lastDrop > 1000) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(0.35, scale * 0.9); ema = interval; lastProbe = lastDrop = now; }
+      //
+      // With GPU timestamps: the per-pixel part of the drawing takes
+      // drawPixels times the square of the resolution, so the resolution at
+      // which nine in ten frames would be finished in 80% of a frame follows
+      // from done. Late frames send the
+      // resolution there at once. It goes up by 6% when that resolution is
+      // at least 6% above the present one.
+      if (capped && timer) {
+        const slowLoop = ema > 1.1 * interval;
+        if (done > 0 && ctl.drawPixels > 0) {
+          const fit = Math.sqrt(Math.max(scale * scale + (0.8 * interval - done) / ctl.drawPixels, 0));
+          if ((late || slowLoop) && scale > MIN_SCALE) { scale = Math.max(MIN_SCALE, Math.min(fit, late ? 1 : scale * 0.9)); ema = interval; ctl.tooks.length = 0; lastProbe = lastDrop = now; }
+          else if (!late && !slowLoop && scale < 1 && fit >= 1.06 * scale && now - lastProbe > 2500) { scale = Math.min(1, scale * 1.06); ctl.tooks.length = 0; lastProbe = now; }
+        }
+      } else if (ema > (capped ? 1.1 : 1.17) * interval && scale > MIN_SCALE && now - lastDrop > 1000) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(MIN_SCALE, scale * 0.9); ema = interval; lastProbe = lastDrop = now; }
       else if (ema < (capped ? 1.055 : 0.9) * interval && now - lastProbe > 2500 && scale < 1) {
         const cap = now < ceilingUntil ? ceiling : 1;
         scale = Math.min(cap, scale * 1.06); lastProbe = now;
@@ -493,7 +538,9 @@ if (!query.has('manual')) {
     if (now - shown > 400) {
       shown = now;
       const g = sim.grid;
-      hud.textContent = `${(1000 / ema).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
+      // Frames a second that the GPU finished before the next one was sent.
+      ctl.lateShare = lateShare;
+      hud.textContent = `${(1000 / ema * (1 - lateShare)).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
     }
   };
   // A message is delivered as its own task, so input is handled between loops.
