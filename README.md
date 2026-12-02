@@ -35,8 +35,19 @@ Simulation (`src/fluid.js`), all in compute shaders:
   with real densities (998 and 1.2 kg/m³) and one pressure field.
 - The water volume fraction moves with THINC/SW volume-of-fluid transport in
   flux form with the Weymouth-Yue correction, so volume is conserved and the
-  interface stays about one cell wide.
-- Velocity moves with second-order semi-Lagrangian transport of momentum.
+  interface stays about one cell wide. One pass follows the water over 2.9
+  cells. The pass that moves the ball counts the sub-steps this step needs
+  from the fastest velocity the last projection left, on the GPU, so calm
+  water takes one sub-step and a splash takes as many as it needs.
+- Velocity moves along the flow as momentum over density, both interpolated
+  at the point the fluid came from. One such look-up smooths the field: a
+  wave 16 cells long lost 4.5% of its height every half period. The error is
+  measured by carrying the result back along the same flow and comparing it
+  with the field it started from; half of the difference is added back
+  (MacCormack; Selle et al. 2008), with the same density-weighted
+  interpolation both ways. The corrected value is kept within the eight
+  values the first look-up was interpolated from. The same wave now loses
+  0.3% per half period.
 - Pressure solves `div((1/rho) grad p) = div(u*) / dt` by conjugate gradients.
   The preconditioner is one symmetric multigrid V-cycle on the same matrix:
   red-black Gauss-Seidel, two sweeps down and two up in mirrored order. Coarse
@@ -68,7 +79,11 @@ Simulation (`src/fluid.js`), all in compute shaders:
   so it loads none. The coarse levels have the same map: a coarse cell made
   only of plain cells has one unknown and the coefficient 2^level / rhoW.
   The transport leaves rounding errors of 1e-7 in the volume fraction of full
-  cells, so a face counts as full of water from 1 - 1e-4 on.
+  cells, so a face counts as full of water from 1 - 1e-4 on. Velocity is
+  stored as one array per component, so a transport pass along x reads 4
+  bytes of velocity per cell instead of 16. The corrected velocity is
+  computed inside the pass that builds the pressure system, its only reader,
+  and is never stored on its own.
 - Momentum and density go to the velocity transport through 16-bit float
   textures, which the GPU can interpolate. Both are rounded to the nearest
   16-bit value in the shader, and the momentum is made from the rounded
@@ -100,10 +115,23 @@ Rendering (`src/render.js`, `src/shaders.js`):
 Listed so that none of it is hidden. Each item is a number or rule that does
 not come from the equations.
 
-- Volume: the water gets a uniform expansion rate of at most 1% per second
-  that cancels volume lost to the unfinished pressure solve in violent motion.
+- Volume: violent motion loses about 1.5e-4 of the water per step, half
+  where the transport clips the volume fraction to [0, 1] and half through
+  the divergence the two pressure iterations leave. The water is counted
+  every step (in two integers, to 1e-10 of the total) and what is missing is
+  returned in the next step as a uniform expansion rate of the water. The
+  return is exact in total and not local: water lost at a splash comes back
+  spread over the whole body. The earlier rule (a rate proportional to the
+  loss, at most 1% per second) left the water 0.65% low after a 6 s drag;
+  this one leaves it 0.003% low.
 - Speed limit: velocities are capped at what the volume transport can follow
-  (2.9 cells per sub-step, sub-steps chosen from the fastest velocity).
+  with six sub-steps (17.4 cells per step). The page dispatches the sub-steps
+  from a velocity reading one or two frames old, doubled, and for a hand
+  speed of 5 m/s while the ball is held; the solver uses as many of them as
+  the step needs.
+- The corrected velocity transport is limited to the range of the values
+  around the point the fluid came from. Where the limit acts, the transport
+  is first order as before.
 - The hand is a damped spring to the pointer (500 N/m, 30 N s/m, at most
   120 N and 5 m/s). The ball stops dead at a wall instead of bouncing.
 - A cell face less than 5% open counts as closed. Open air is held at
