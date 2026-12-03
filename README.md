@@ -128,6 +128,21 @@ Rendering (`src/render.js`, `src/shaders.js`):
   with the energy it carries. Light the walls reflect is folded back into the
   tank, including light reflected by two walls. The ball's shadow is the set
   of rays the ball stops, and its soft edge comes from the lamp's size.
+- Light on the ball: the same rays, in a second batch of 128×128 aimed at
+  the part of the floor grid whose rays met the ball, so the batch follows
+  the ball and the lamp without a search. The rays are drawn on a map of the
+  ball (the whole sphere on a disc, equal in area). A triangle of rays gives
+  the irradiance across the rays; each texel of the map takes it times the
+  cosine to its normal and times what the ball's coat lets in at that angle.
+  The ball therefore carries the caustics of the surface above it, the
+  water's absorption, the shadow of a splash, and, half out of the water,
+  the two kinds of light on its two parts.
+- The table beside the tank is lit along the straight line to the lamp. The
+  line is followed back through the pane and the tank: it carries what the
+  glass lets through if it meets only air, and nothing if it meets water,
+  the ball, the rim or an edge of the glass. That gives the shadow of the
+  water body around the foot of the tank, the lighter zone seen through the
+  glass above the waterline, and the shadow lines of the rim and corners.
 - The room is one description (pale walls and ceiling, no visible lights),
   used for what is seen and reflected and, integrated over directions, for
   the ambient light on the table and the ball.
@@ -172,8 +187,11 @@ not come from the equations.
   with the most digits of residual per millisecond among 1%, 10%, 30% and
   100%, and it does not enter the solution.
 - The page's rules use numbers that are not physics: it starts on
-  128×64×64, a frame's steps may take 80% of the frame, one frame in ten
-  may be late before the drawing resolution drops, 45 frames a second
+  128×64×64, a frame's steps may take 80% of the frame, the steps and the
+  drawing together 90% of it before the drawing resolution drops, the
+  resolution moves when the one that fits is 6% or more away, three
+  dropped frames in 240 or one uneven frame in ten lower it by a tenth
+  for 20 s, 45 frames a second
   is the least it accepts before it takes a smaller grid, a grid is judged
   after 5 s, and a larger grid is taken when its predicted step fits in 55%
   of a refresh. The rules are in `src/main.js`.
@@ -189,10 +207,17 @@ not come from the equations.
   triangle of lamp rays is taken to land on no less than one texel of the
   floor map (2.3 mm on the high grid), which bounds the brightness of a
   focus. This replaces the earlier cap at 24 times the unfocused value.
-- The table outside the tank is lit by the lamp without the tank's shadow or
-  caustics. The ball is lit along the straight line to the lamp, without
-  caustics or the water's shadow. Ambient light on the tank floor is not
-  attenuated by the water.
+- The table beside the tank takes the lamp's light along straight lines
+  only, so light that crosses the water and leaves through a pane is
+  missing there. With the lamp above the tank and a still surface none
+  leaves. Waves send some out, and so does a lamp held beside the tank. The
+  lamp's size is a Gaussian there, the waterline's shadow is as soft as the
+  volume fraction at the glass, and a splash inside the tank casts a
+  hard-edged shadow.
+- The ball takes no light from the floor: its underside has the room's
+  ambient light only. Ambient light on the tank floor and on the ball is not
+  attenuated by the water, and the tank does not shade the room's light on
+  the table.
 - The four corners of the tank are solid glass. The room, the tiles, the
   ball's paint, the lamp's strength and the exposure are a description of
   the scene. The tone curve is the ACES fit, a display transform. The
@@ -270,29 +295,51 @@ smallest number for which the steps fit in 80% of the frame.
 
 A browser's frame callbacks keep their rhythm when the GPU finishes frames
 late, so a frame rate counted from them reads 60 while frames reach the
-screen unevenly. The page therefore takes, from the same timestamps, how
-long after a frame was sent the GPU finished it. A frame not finished when
-the next one is sent is late. The frame rate shown counts only the frames
-that were on time. When more than one frame in ten is late, the drawing
-resolution drops to the one at which nine in ten would be finished in 80%
-of a frame, computed from the measured time per pixel. Late frames do not
-make the page take a smaller grid.
+screen unevenly. The page therefore times every frame on the GPU's clock
+(four readings can be in flight) and takes three things from it:
+
+- the time between the ends of consecutive frames. The frame rate shown is
+  the one that nine in ten of these gaps keep, counted in whole frames, or
+  the mean rate at which the GPU finishes frames if that is lower.
+- the GPU's time for one frame, from the start of its steps to the end of
+  its drawing. The Radeon 760M lowers its clock when a frame leaves it time
+  to spare: in Chromium at 60 Hz the same step takes 7 ms and 13 ms in
+  alternate pairs of frames. The time that one frame in ten stays under is
+  therefore taken as the time at the full clock.
+- the drawing time, split into a part per pixel and a part that does not
+  depend on the resolution.
+
+The drawing resolution is the one at which the GPU's time for a frame is
+90% of the frame, computed from the time per pixel. It moves there in one
+step when that is 6% or more away from the present resolution: down as
+soon as it is measured, up at most once in 2.5 s. When the GPU's own time
+fits and frames are uneven or dropped all the same (three or more in 240),
+the resolution goes down by a tenth and does not pass the failed value for
+20 s. Uneven frames alone do not make the page take a smaller grid.
 
 - Chromium, 60 Hz, 1280×720: 128×64×64 at 60 frames a second and full
-  resolution. A step of 1/60 s takes 7.9 to 8.6 ms, the drawing 2.2 ms (1.8
-  before the glass panes).
+  resolution. A step of 1/60 s takes 7 ms at the full clock (8.6 to 8.9 ms
+  as the median over both clocks), the drawing 2.4 ms (1.8 before the glass
+  panes, 2.2 before the tank's shadow on the table). The light on the ball
+  adds 0.10 to 0.13 ms to the part that does not depend on the resolution
+  (1.27 to 1.34 ms at the full clock) and takes 0.05 ms off the part per
+  pixel.
 - Chromium with `?free` (loop not paced by the display): 112 loops a second
   on 128×64×64, a step 6.4 ms.
 - Firefox 161 in a visible 2880×1750 window on a 120 Hz compositor without a
-  screen, a frame every second refresh, 128×64×64 at full resolution. Still
-  water: a step takes 7.1 ms, the drawing 1.1 ms plus 3.0 ms for the pixels;
-  the GPU has finished a frame 12.4 ms (median) and 14.1 to 14.4 ms (nine in
-  ten) after it was sent, 2% of frames are late and the page shows 59. Over
-  8 s of hard dragging: step 8.2 to 8.4 ms, finished after 14.5 ms (median)
-  and 15.9 to 16.0 ms, 6% late, shown 56 to 57. Before this change the step
-  in that drag was 11.3 ms, a frame was finished after 31 ms (median) and
-  the page showed 60 throughout. A second browser tab was drawing on the
-  same GPU during all of these runs.
+  screen, a frame every second refresh, 128×64×64, two runs. Still water: a
+  step takes 6.7 to 6.9 ms, the drawing 1.2 ms plus 4.0 to 4.2 ms for the
+  pixels, the GPU's time for a frame is 11.8 ms, and the page shows 60 at
+  100% resolution in one run and at 90% in the other. Over 8 s of hard
+  dragging the step takes 8.3 to 8.6 ms, the resolution is 90% and the page
+  shows 60 and 58; 6 s later the resolution is 90% and 100%. Before this
+  change the page stayed at 100% in that drag, 6% of its frames were
+  finished after the next one was sent, and it showed 56 to 57. In the drag
+  the frames wait for one another: a frame is finished 15 and 25 ms (median)
+  after it was sent, against 13 ms in still water.
+- With a second copy of the page drawing on the same GPU, in one run: the
+  page read the display as 85 to 90 Hz, drew a frame every refresh, and
+  went to 37% resolution on 128×64×64.
 
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in
@@ -333,6 +380,12 @@ Checks (`npm test`, more in `tools/`):
   to 5 mm between steps of 1/120 s and 1/60 s and to 1.5 mm between the low
   and medium grids. The bobbing loses most of its height in three cycles by making
   waves, and afterwards the ball rides the waves that the tank reflects back.
+- Light on a ball under still water (`tools/f-balllight.js`), lamp straight
+  above: the ball's map against the closed form for a flat surface (the
+  light of the cone of rays up to an angle, over the cap of the ball it
+  falls on, with Fresnel's law at the surface and at the coat and the
+  water's absorption). At 0° to 60° from the top the map is within 0.3%,
+  at 70° 0.9% low, at 80° 1.0% high.
 - A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
   to 1 mm after 3 s on the low and medium grids at 1/120 s, and on the low,
   medium and high grids at 1/60 s. The two time steps differ by 5 mm there.
@@ -364,9 +417,13 @@ Checks (`npm test`, more in `tools/`):
   seconds; here the thin remainder stays for much longer. The cells that
   hold it still cost the fine-grid passes outside the preconditioner their
   coefficient loads: 0.3 to 0.5 ms of a step.
-- Whether a late frame is shown one refresh late or dropped is not known to
-  the page. Frames finished within a frame but in different refreshes of it
-  (a frame spans two refreshes at 120 Hz) are counted as on time.
+- When a frame reaches the screen is not known to the page. It knows when
+  the GPU finished the frame, and it counts frames as even when the gaps
+  between those times round to one frame. A browser that holds a frame back
+  for another refresh is not seen.
+- In a hard drag in Firefox frames queue one deep, which adds about a frame
+  (10 to 17 ms) between the hand and the picture. The page does not lower
+  the resolution for that.
 - Firefox was tested on a compositor without a screen, not on a physical
   display. A page opened in a background tab starts when it is shown.
 - Without GPU timestamps the display-paced loop cannot time its steps. It

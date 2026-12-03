@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "node tools/serve.mjs",
-    "test": "node tools/fprobe.mjs tools/f-rest.js && node tools/fprobe.mjs tools/f-slosh.js && node tools/fprobe.mjs tools/f-added.js && node tools/fprobe.mjs tools/f-bob.js && node tools/fprobe.mjs tools/f-adopt.js"
+    "test": "node tools/fprobe.mjs tools/f-rest.js && node tools/fprobe.mjs tools/f-slosh.js && node tools/fprobe.mjs tools/f-added.js && node tools/fprobe.mjs tools/f-bob.js && node tools/fprobe.mjs tools/f-adopt.js && node tools/fprobe.mjs tools/f-balllight.js"
   },
   "devDependencies": {
     "playwright-core": "^1.50.0"

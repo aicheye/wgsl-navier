@@ -1,6 +1,6 @@
 // Draws a Fluid: coarse occupancy blocks, light rays from the lamp, the floor
 // irradiance they produce, the ray-marched view, and tone mapping.
-import { coarseWgsl, gradWgsl, photonWgsl, causticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
+import { coarseWgsl, gradWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
 
 export const RENDER_PRESETS = {
   low: { photons: [256, 128], caustic: [256, 128] },
@@ -16,6 +16,10 @@ const DEFAULTS = {
   // holds no more. The presets with fewer rays use a map of one texel per ray,
   // which is two texels between neighbouring rays of one lamp point.
   photons: [256, 128], caustic: [512, 256], margin: 0.35,
+  // ballPhotons: the rays of a ball's batch. ballMap: the side of a ball's
+  // map in texels: 1 mm on a ball of 65 mm, which is the width of the lamp's
+  // penumbra on it under 0.2 m of water.
+  ballPhotons: [128, 128], ballMap: 256,
   // Absorption per metre at 611, 549 and 464 nm, the dominant wavelengths of
   // the display's red, green and blue. Water: Pope and Fry 1997. Glass: clear
   // float glass, 4 pi k / wavelength with k from Rubin 1985, and its index.
@@ -47,6 +51,8 @@ const pipelineDescs = (device, format, sim, o) => {
     grad: compute(gradWgsl(sim, o), 'grad'),
     coarse: compute(coarseWgsl(sim, o), 'coarse'),
     photon: compute(photonWgsl(sim, o), 'photon'),
+    ballPhoton: compute(ballPhotonWgsl(sim, o), 'ballPhoton'),
+    ballCaustic: render(ballCausticWgsl(sim, o), 'ballCaustic', { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
     caustic: render(causticWgsl(sim, o), 'caustic', { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
     blur: render(BLUR_WGSL, 'blur', { format: 'rgba16float' }),
     scene: render(sceneWgsl(sim, o), 'scene', { format: 'rgba16float' }),
@@ -84,6 +90,19 @@ export class Renderer {
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.photonBuf = device.createBuffer({ size: o.photons[0] * o.photons[1] * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    // The balls' batches of rays, the floor nodes whose rays met each ball,
+    // and the balls' maps side by side.
+    const nb = Math.max(sim.nBodies, 1);
+    this.ballPhotonBuf = device.createBuffer({ size: nb * o.ballPhotons[0] * o.ballPhotons[1] * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.ballDirBuf = device.createBuffer({ size: nb * o.ballPhotons[0] * o.ballPhotons[1] * 16, usage: GPUBufferUsage.STORAGE });
+    this.boxBuf = device.createBuffer({ size: 16 * nb, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    this.boxClear = new Uint32Array(4 * nb); for (let b = 0; b < nb; b++) this.boxClear.set([0xffffffff, 0xffffffff, 0, 0], 4 * b);
+    const btex = () => device.createTexture({
+      size: [nb * o.ballMap, o.ballMap], format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    this.ballRaw = btex(); this.ballTmp = btex(); this.ballTex = btex();
+    this.ballBlurBuf = Array.from({ length: 2 * nb }, () => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
     const ctex = () => device.createTexture({
       size: o.caustic, format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
@@ -104,17 +123,25 @@ export class Renderer {
     this.coarsePipe = pipes.coarse;
     this.coarseGroup = bind(this.coarsePipe, [field, coarse]);
     this.photonPipe = pipes.photon;
-    this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, grad]);
+    this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, grad, this.boxBuf]);
+    this.ballPhotonPipe = pipes.ballPhoton;
+    this.ballPhotonGroup = bind(this.ballPhotonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.ballPhotonBuf, grad, this.boxBuf, this.ballDirBuf]);
+    this.ballCausticPipe = pipes.ballCaustic;
+    this.ballCausticGroup = bind(this.ballCausticPipe, [this.sceneBuf, this.ballPhotonBuf, this.boxBuf, sim.bodyBuf, this.ballDirBuf]);
+    this.ballVerts = (Math.floor(o.ballPhotons[0] / 2) - 1) * (Math.floor(o.ballPhotons[1] / 2) - 1) * 6;
     this.causticPipe = pipes.caustic;
     this.causticGroup = bind(this.causticPipe, [this.sceneBuf, this.photonBuf]);
     // One mesh per lamp point, of every second ray each way.
     this.causticVerts = (Math.floor(o.photons[0] / 2) - 1) * (Math.floor(o.photons[1] / 2) - 1) * 6;
     this.blurPipe = pipes.blur;
     this.blurGroup = [bind(this.blurPipe, [this.causticRaw.createView(), this.lin, this.blurBuf[0]]), bind(this.blurPipe, [this.causticTmp.createView(), this.lin, this.blurBuf[1]])];
+    // The same blur on the balls' maps, each with its own width: [2 b] across, [2 b + 1] down.
+    this.ballBlurGroup = this.ballBlurBuf.map((buf, i) => bind(this.blurPipe, [(i % 2 ? this.ballTmp : this.ballRaw).createView(), this.lin, buf]));
     this.scenePipe = pipes.scene;
-    this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), grad]);
+    this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), grad, this.ballTex.createView()]);
     this.postPipe = pipes.post;
-    this.resources = [this.coarseTex, this.gradTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf];
+    this.resources = [this.coarseTex, this.gradTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf,
+      this.ballPhotonBuf, this.ballDirBuf, this.boxBuf, this.ballRaw, this.ballTmp, this.ballTex, ...this.ballBlurBuf];
     this.hdr = null;
   }
 
@@ -155,6 +182,15 @@ export class Renderer {
     this.device.queue.writeBuffer(this.blurBuf[0], 0, new Float32Array([tap / o.caustic[0], 0, 0, 0]));
     this.device.queue.writeBuffer(this.blurBuf[1], 0, new Float32Array([0, tap / o.caustic[1], 0, 0]));
     this.device.queue.writeBuffer(this.postBuf, 0, new Float32Array([outW, outH, 0, 0]));
+    this.device.queue.writeBuffer(this.boxBuf, 0, this.boxClear);
+    // The same Gaussian on a ball's map, for the depth of the ball's centre.
+    for (let b = 0; b < this.sim.nBodies; b++) {
+      const y = this.sim.bodies[16 * b + 1], rad = this.sim.bodies[16 * b + 3] || 1;
+      const s = LAMP_POINT * o.lampRadius * Math.max(h - y, 0) / (1.333 * Math.max(lamp.pos[1] - h, 0.05));
+      const t = Math.min(Math.max(s / (rad * 4.1 / o.ballMap), 0.8), 6) / 2;
+      this.device.queue.writeBuffer(this.ballBlurBuf[2 * b], 0, new Float32Array([t / (Math.max(this.sim.nBodies, 1) * o.ballMap), 0, 0, 0]));
+      this.device.queue.writeBuffer(this.ballBlurBuf[2 * b + 1], 0, new Float32Array([0, t / o.ballMap, 0, 0]));
+    }
 
     const g = this.sim.grid;
     const cp = encoder.beginComputePass(timing ? { timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: timing.first } } : undefined);
@@ -164,6 +200,10 @@ export class Renderer {
     cp.dispatchWorkgroups(Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4));
     cp.setPipeline(this.photonPipe); cp.setBindGroup(0, this.photonGroup);
     cp.dispatchWorkgroups(Math.ceil(o.photons[0] / 8), Math.ceil(o.photons[1] / 8));
+    if (this.sim.nBodies > 0) {
+      cp.setPipeline(this.ballPhotonPipe); cp.setBindGroup(0, this.ballPhotonGroup);
+      cp.dispatchWorkgroups(Math.ceil(o.ballPhotons[0] / 8), Math.ceil(o.ballPhotons[1] / 8), this.sim.nBodies);
+    }
     cp.end();
 
     const ca = encoder.beginRenderPass({ colorAttachments: [{ view: this.causticRaw.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
@@ -173,6 +213,16 @@ export class Renderer {
     [this.causticTmp, this.causticTex].forEach((t, i) => {
       const bp = encoder.beginRenderPass({ colorAttachments: [{ view: t.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }] });
       bp.setPipeline(this.blurPipe); bp.setBindGroup(0, this.blurGroup[i]); bp.draw(3);
+      bp.end();
+    });
+    const ba = encoder.beginRenderPass({ colorAttachments: [{ view: this.ballRaw.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+    ba.setPipeline(this.ballCausticPipe); ba.setBindGroup(0, this.ballCausticGroup);
+    if (this.sim.nBodies > 0) ba.draw(this.ballVerts, 4 * this.sim.nBodies);
+    ba.end();
+    [this.ballTmp, this.ballTex].forEach((t, i) => {
+      const bp = encoder.beginRenderPass({ colorAttachments: [{ view: t.createView(), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }] });
+      bp.setPipeline(this.blurPipe);
+      for (let b = 0; b < this.sim.nBodies; b++) { bp.setScissorRect(b * o.ballMap, 0, o.ballMap, o.ballMap); bp.setBindGroup(0, this.ballBlurGroup[2 * b + i]); bp.draw(3); }
       bp.end();
     });
 

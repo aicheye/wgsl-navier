@@ -37,6 +37,10 @@ const STEP = ${fl(0.75 * g.dx)};
 const PN = vec2i(${o.photons[0]}, ${o.photons[1]});
 const MARGIN = ${fl(o.margin)};
 const N_BODIES = ${sim.nBodies};
+const N_COAT = 1.5;                              // the ball's glossy coat
+const BP = vec2i(${o.ballPhotons[0]}, ${o.ballPhotons[1]});
+const CHART = 4.1;                               // width of a ball's map: the disc of radius 2 and a margin
+const N_MAPS = ${Math.max(sim.nBodies, 1)};      // maps side by side in the balls' texture
 struct Body {
   pos: vec3f, radius: f32,
   vel: vec3f, mass: f32,
@@ -276,7 +280,39 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // mirrored by a pane stores its landing point mirrored back through that pane,
 // so that the landing points of neighbouring rays stay next to each other.
 export const LAMP_POINT = Math.SQRT1_2 / 2;    // a / LAMP_R
-export const photonWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+// A ball's map: the whole sphere on a disc of radius 2, by Lambert's
+// equal-area projection about the direction to the lamp. An area on the map
+// times the square of the radius is the area on the ball.
+const BALL_CHART = /* wgsl */ `
+fn chartOf(n: vec3f, centre: vec3f) -> vec2f {
+  let a = normalize(U.lamp - centre);
+  let u = normalize(cross(a, select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(a.z) > 0.9)));
+  let v = cross(a, u);
+  return sqrt(2.0 / max(1.0 + dot(n, a), 1e-4)) * vec2f(dot(n, u), dot(n, v));
+}
+// The direction from the ball's centre of the point X of the map.
+fn chartNormal(X: vec2f, centre: vec3f) -> vec3f {
+  let a = normalize(U.lamp - centre);
+  let u = normalize(cross(a, select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(a.z) > 0.9)));
+  let v = cross(a, u);
+  let r2 = min(dot(X, X), 4.0);
+  return sqrt(1.0 - 0.25 * r2) * (X.x * u + X.y * v) + (1.0 - 0.5 * r2) * a;
+}
+`;
+const FRESNEL = MARCH.match(/fn fresnel[\s\S]*?\n}\n/)[0];
+// The light rays. Each starts at one of four points of the lamp and is aimed
+// at a node of a grid on the floor plane.
+//   floor batch (ball false): followed to the floor of the tank. The nodes
+//     whose rays meet ball b are recorded in box[4 b ..]: lowest x, lowest y,
+//     highest x, highest y.
+//   ball batch (ball true): a finer grid over the nodes recorded for ball
+//     gid.z (and two more on each side), followed to that ball. photons: the
+//     point of the ball's map it meets, the path in water, the share of the
+//     light left (and the path in glass, as for the floor). dirs: its
+//     direction there, and its distance from the ball's centre over the
+//     radius, negative when it arrives through air. A ray that misses gives
+//     the same for the point where it came closest to the ball.
+const photonSrc = (sim, o, ball) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
 @group(0) @binding(1) var fieldTex: texture_3d<f32>;
 @group(0) @binding(2) var coarseTex: texture_3d<f32>;
@@ -284,8 +320,10 @@ export const photonWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> bodies: array<Body, 2>;
 @group(0) @binding(5) var<storage, read_write> photons: array<vec4f>;
 @group(0) @binding(6) var gradTex: texture_3d<f32>;
-` + MARCH + /* wgsl */ `
-fn trace(o: vec3f, aim: vec3f) -> vec4f {
+@group(0) @binding(7) var<storage, ${ball ? 'read' : 'read_write'}> box: array<${ball ? 'u32' : 'atomic<u32>'}, ${4 * Math.max(sim.nBodies, 1)}>;
+${ball ? '@group(0) @binding(8) var<storage, read_write> dirs: array<vec4f>;' : ''}
+` + MARCH + BALL_CHART + /* wgsl */ `
+fn trace(o: vec3f, aim: vec3f, ${ball ? 'bi: i32, at: i32' : 'c: vec2i'}) -> vec4f {
   let dead = vec4f(0.0, 0.0, 0.0, -1.0);
   var d = normalize(aim - o);
   let inv = 1.0 / safe(d);
@@ -325,14 +363,46 @@ fn trace(o: vec3f, aim: vec3f) -> vec4f {
   }
   if (blocked || axis == 1) { water = fieldAt(p + d * STEP) > 0.5; }
   var sgn = vec2f(1.0); var off = vec2f(0.0);
+${ball ? `
+  let B = bodies[bi];
+  dirs[at] = vec4f(d, 1.0);
+  // The point of the ray nearest to the ball's centre so far, from the
+  // centre, and the ray there.
+  var near = vec3f(0.0, 1.0, 0.0); var nd = 1e9; var ndir = d; var nw = 0.0; var nlen = 0.0; var nglen = 0.0; var nwater = false;` : ''}
   for (var ev = 0; ev < 6; ev++) {
     let ex = boxExit(p, d);
-    var tMax = ex.x;
+    let tMax = ex.x;
+${ball ? `
+    // To the first ball on this stretch, or to the water surface before it.
+    var tb1 = tMax; var hb = -1;
     for (var b = 0; b < N_BODIES; b++) {
       let ts = sphere(p, d, bodies[b].pos, bodies[b].radius);
-      if (ts > 0.0 && ts < tMax) { w = 0.0; }
+      if (ts > 0.0 && ts < tb1) { tb1 = ts; hb = b; }
     }
+    let th = march(p, d, tb1, &water);
+    let lim = select(tb1, th, th >= 0.0);
+    let tc = clamp(dot(B.pos - p, d), 0.0, lim);
+    let pc = p + d * tc - B.pos;
+    if (dot(pc, pc) < nd) { nd = dot(pc, pc); near = pc; ndir = d; nw = w; nlen = len + select(0.0, tc, water); nglen = glen; nwater = water; }
+    if (th < 0.0 && hb >= 0) {
+      // In the shadow of another ball.
+      if (hb != bi) { nw = 0.0; break; }
+      if (water) { len += tb1; }
+      let n = normalize(p + d * tb1 - B.pos);
+      dirs[at] = vec4f(d, select(-1.0, 1.0, water));
+      return vec4f(chartOf(n, B.pos), len, floor(w * 1023.0 + 0.5) + min(0.5 * glen, 0.99));
+    }` : `
+    // The water surface first: a ball beyond it is not on this stretch.
     let th = march(p, d, tMax, &water);
+    let lim = select(tMax, th, th >= 0.0);
+    for (var b = 0; b < N_BODIES; b++) {
+      let ts = sphere(p, d, bodies[b].pos, bodies[b].radius);
+      if (ts > 0.0 && ts < lim) {
+        w = 0.0;
+        atomicMin(&box[4 * b], u32(c.x)); atomicMin(&box[4 * b + 1], u32(c.y));
+        atomicMax(&box[4 * b + 2], u32(c.x)); atomicMax(&box[4 * b + 3], u32(c.y));
+      }
+    }`}
     if (th >= 0.0) {
       if (water) { len += th; }
       let q = p + d * th;
@@ -350,14 +420,14 @@ fn trace(o: vec3f, aim: vec3f) -> vec4f {
     let q = p + d * tMax;
     let a = i32(ex.y);
     if (a == 1) {
-      if (d.y < 0.0) { return vec4f(sgn * q.xz + off, len, floor(w * 1023.0 + 0.5) + min(0.5 * glen, 0.99)); }
-      return dead;
+${ball ? `      break;` : `      if (d.y < 0.0) { return vec4f(sgn * q.xz + off, len, floor(w * 1023.0 + 0.5) + min(0.5 * glen, 0.99)); }
+      return dead;`}
     }
     // A pane: the light it sends back in, when that is more than FOLLOW of
     // what the ray carries.
     let n = -sign(d[a]) * axisVec(a);
     let M = paneMirror(d, n, water);
-    if (M.x <= FOLLOW) { return dead; }
+    if (M.x <= FOLLOW) { ${ball ? 'break' : 'return dead'}; }
     w *= M.x; glen += M.z;
     let h = a / 2;
     off[h] += sgn[h] * 2.0 * q[a]; sgn[h] = -sgn[h];
@@ -365,7 +435,8 @@ fn trace(o: vec3f, aim: vec3f) -> vec4f {
     p = clamp(q + along * (M.y / max(length(along), 1e-6)), vec3f(1e-4), SIZE - 1e-4);
     d = reflect(d, n);
   }
-  return dead;
+${ball ? `  dirs[at] = vec4f(ndir, select(-1.0, 1.0, nwater) * max(sqrt(nd) / B.radius, 1.0));
+  return vec4f(chartOf(normalize(near), B.pos), nlen, floor(nw * 1023.0 + 0.5) + min(0.5 * nglen, 0.99));` : `  return dead;`}
 }
 // The lamp point of the node c.
 fn lampPoint(c: vec2i, aim: vec3f) -> vec3f {
@@ -375,6 +446,17 @@ fn lampPoint(c: vec2i, aim: vec3f) -> vec3f {
   let s = vec2f(c & vec2i(1)) * 2.0 - 1.0;
   return U.lamp + (${fl(LAMP_POINT)} * LAMP_R) * (s.x * u + s.y * v);
 }
+${ball ? `
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = vec2i(gid.xy); let bi = i32(gid.z);
+  if (any(c >= BP)) { return; }
+  let at = bi * BP.x * BP.y + c.x + BP.x * c.y;
+  if (box[4 * bi] > box[4 * bi + 2]) { photons[at] = vec4f(0.0, 0.0, 0.0, -1.0); return; }
+  let aimxz = ballAim(vec2f(c), bi);
+  let aim = vec3f(aimxz.x, 0.0, aimxz.y);
+  photons[at] = trace(lampPoint(c, aim), aim, bi, at);
+}` : `
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let c = vec2i(gid.xy);
@@ -382,7 +464,94 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let g = vec2f(c) / vec2f(PN - 1);
   let ext = SIZE.xz * (1.0 + 2.0 * MARGIN);
   let aim = vec3f(-MARGIN * SIZE.x + g.x * ext.x, 0.0, -MARGIN * SIZE.z + g.y * ext.y);
-  photons[c.x + PN.x * c.y] = trace(lampPoint(c, aim), aim);
+  photons[c.x + PN.x * c.y] = trace(lampPoint(c, aim), aim, c);
+}`}
+`;
+// Where on the floor plane the node c of a ball's batch is aimed. Declared
+// where box is an array of u32.
+const BALL_AIM = /* wgsl */ `
+fn ballAim(c: vec2f, bi: i32) -> vec2f {
+  let lo = vec2f(f32(box[4 * bi]), f32(box[4 * bi + 1])) - 2.0;
+  let hi = vec2f(f32(box[4 * bi + 2]), f32(box[4 * bi + 3])) + 2.0;
+  let ext = SIZE.xz * (1.0 + 2.0 * MARGIN) / vec2f(PN - 1);
+  return -MARGIN * SIZE.xz + mix(lo, hi, c / vec2f(BP - 1)) * ext;
+}
+`;
+export const photonWgsl = (sim, o) => photonSrc(sim, o, false);
+export const ballPhotonWgsl = (sim, o) => photonSrc(sim, o, true) + BALL_AIM;
+
+// ---- the light on a ball --------------------------------------------------------
+// The mesh of a ball's batch, drawn on the ball's map. A triangle of rays
+// carries the light that the same triangle would shed on the floor plane
+// without the tank. Where it arrives, that light is spread over the area of
+// the triangle across the rays, taken between the points where the rays meet
+// the ball or pass closest to it. A texel of the map takes that irradiance
+// times the cosine between its normal and the rays, and times what the coat
+// lets in at that angle. A triangle with rays that miss the ball reaches to
+// the edge of the lit side, where the cosine is zero. One instance per ball
+// and lamp point. The maps of the balls lie side by side.
+export const ballCausticWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+@group(0) @binding(0) var<uniform> U: Scene;
+@group(0) @binding(1) var<storage, read> photons: array<vec4f>;
+@group(0) @binding(2) var<storage, read> box: array<u32, ${4 * Math.max(sim.nBodies, 1)}>;
+@group(0) @binding(3) var<storage, read> bodies: array<Body, 2>;
+@group(0) @binding(4) var<storage, read> dirs: array<vec4f>;
+` + BALL_AIM + BALL_CHART + FRESNEL + /* wgsl */ `
+struct VOut {
+  @builtin(position) pos: vec4f,
+  @location(0) @interpolate(flat) e: vec3f,     // irradiance across the rays
+  @location(1) w: f32,                          // share of the light left
+  @location(2) X: vec2f,                        // point of the map
+  @location(3) d: vec3f,                        // direction of the rays
+  @location(4) @interpolate(flat) eta: f32,     // index of the medium over the coat's
+  @location(5) @interpolate(flat) bi: u32,
+};
+const HB = vec2u(${Math.floor(o.ballPhotons[0] / 2)}u, ${Math.floor(o.ballPhotons[1] / 2)}u);   // nodes of one lamp point
+const TEXEL = ${fl((4.1 / o.ballMap) ** 2)};                                                    // area of a texel of the map, on a ball of radius 1
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOut {
+  let quad = vi / 6u; let k = vi % 6u;
+  let w = HB.x - 1u;
+  let bi = inst / 4u; let sub = inst % 4u;
+  let base = 2u * vec2u(quad % w, quad / w) + vec2u(sub & 1u, sub >> 1u);
+  var ca = base; var cb = base + vec2u(2u, 0u); var cc = base + vec2u(0u, 2u);
+  if (k >= 3u) { ca = base + vec2u(2u, 0u); cb = base + vec2u(2u, 2u); }
+  let first = bi * u32(BP.x * BP.y);
+  let ia = first + ca.x + u32(BP.x) * ca.y; let ib = first + cb.x + u32(BP.x) * cb.y; let ic = first + cc.x + u32(BP.x) * cc.y;
+  let pa = photons[ia]; let pb = photons[ib]; let pc = photons[ic];
+  let da = dirs[ia]; let db = dirs[ib]; let dc = dirs[ic];
+  var out: VOut;
+  out.pos = vec4f(2.0, 2.0, 2.0, 1.0); out.e = vec3f(0.0); out.w = 0.0; out.X = vec2f(0.0); out.d = vec3f(0.0, -1.0, 0.0); out.eta = 1.0; out.bi = bi;
+  if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { return out; }
+  // No ray of the three meets the ball.
+  if (min(abs(da.w), min(abs(db.w), abs(dc.w))) > 1.0) { return out; }
+  let B = bodies[bi];
+  // Where the rays meet the ball or pass closest to it, from its centre.
+  let qa = abs(da.w) * B.radius * chartNormal(pa.xy, B.pos); let qb = abs(db.w) * B.radius * chartNormal(pb.xy, B.pos); let qc = abs(dc.w) * B.radius * chartNormal(pc.xy, B.pos);
+  let dm = normalize(da.xyz + db.xyz + dc.xyz);
+  let across = 0.5 * abs(dot(cross(qb - qa, qc - qa), dm));
+  let fa = ballAim(vec2f(ca), i32(bi)); let fb = ballAim(vec2f(cb), i32(bi)); let fc = ballAim(vec2f(cc), i32(bi));
+  let area0 = 0.5 * abs((fb.x - fa.x) * (fc.y - fa.y) - (fb.y - fa.y) * (fc.x - fa.x));
+  let aim = (fa + fb + fc) / 3.0;
+  let L = U.lamp - vec3f(aim.x, 0.0, aim.y);
+  let r2 = dot(L, L);
+  let e0 = 0.25 * U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
+  let len = (pa.z + pb.z + pc.z) / 3.0;
+  let glen = 2.0 * (fract(pa.w) + fract(pb.w) + fract(pc.w)) / 3.0;
+  out.e = e0 * area0 / max(across, B.radius * B.radius * TEXEL) * exp(-SIGMA * len - SIGMA_G * glen);
+  let me = select(select(pc, pb, k % 3u == 1u), pa, k % 3u == 0u);
+  let md = select(select(dc, db, k % 3u == 1u), da, k % 3u == 0u);
+  out.w = floor(me.w) / 1023.0;
+  out.X = me.xy; out.d = md.xyz;
+  out.eta = select(1.0, N_W, da.w + db.w + dc.w > 0.0) / N_COAT;
+  out.pos = vec4f((f32(bi) + 0.5 + me.x / CHART) / f32(N_MAPS) * 2.0 - 1.0, -2.0 * me.y / CHART, 0.0, 1.0);
+  return out;
+}
+@fragment
+fn fs(v: VOut) -> @location(0) vec4f {
+  let n = chartNormal(v.X, bodies[v.bi].pos);
+  let c = max(-dot(n, normalize(v.d)), 0.0);
+  return vec4f(v.e * (v.w * c * (1.0 - fresnel(c, v.eta))), 1.0);
 }
 `;
 
@@ -557,10 +726,12 @@ export const sceneWgsl = (sim, o) => {
 @group(0) @binding(4) var<storage, read> bodies: array<Body, 2>;
 @group(0) @binding(5) var causticTex: texture_2d<f32>;
 @group(0) @binding(6) var gradTex: texture_3d<f32>;
+@group(0) @binding(7) var ballTex: texture_2d<f32>;
 const MAX_EVENTS = ${o.maxEvents};
+${BALL_CHART}
 const LAMP_TINT = vec3f(1.0, 0.93, 0.84);
 const BALL_COL = array<vec3f, 2>(vec3f(0.95, 0.20, 0.08), vec3f(0.08, 0.35, 0.9));
-const N_COAT = 1.5;                              // the ball's glossy coat
+const PANE_T = ${fl((() => { const r = ((o.glassIndex - 1) / (o.glassIndex + 1)) ** 2; return (1 - r) / (1 + r); })())};   // a pane in air at normal incidence
 // The room's light on matte surfaces (see roomLight).
 const AMB = ${v3(R.amb)};
 const TABLE_FAR = ${v3(R.far)};
@@ -626,6 +797,99 @@ fn lampCover(o: vec3f, d: vec3f, c: f32) -> f32 {
 }
 // The room with the lamp in it.
 fn sky(o: vec3f, d: vec3f, c: f32) -> vec3f { return mix(env(d), lampRad(), lampCover(o, d, c)); }
+// The light of the lamp on the table beside the tank, along straight lines.
+// Light that the water has bent is not on such a line: under a lamp above
+// the tank a still surface sends all of it to the floor and to total
+// reflection at the walls, so the table is dark as far as the water's shadow
+// reaches.
+//
+// The lamp is a disc of directions. Seen from the table it is taken as a
+// Gaussian of the same second moments (sigma = LAMP_R / 2), and ncdf is its
+// distribution across a straight edge.
+fn ncdf(x: f32) -> f32 {
+  let z = x * 0.70710678; let z2 = z * z;
+  return 0.5 + 0.5 * sign(z) * sqrt(1.0 - exp(-z2 * (1.2732395 + 0.147 * z2) / (1.0 + 0.147 * z2)));
+}
+fn span(lo: f32, hi: f32, c: f32, s: f32) -> f32 { return ncdf((hi - c) / s) - ncdf((lo - c) / s); }
+// Share of the lamp's light that reaches the table point q along the line to
+// the lamp's centre lp: all of it when the line passes the glass box, what
+// the panes let through when it crosses the tank through air, and none when
+// it meets water, the rim or an edge of the glass. Where the line crosses
+// the inner face of a pane the share is the air fraction there, which is the
+// waterline averaged over about a cell, as the lamp's size averages it. A
+// body hides the part of the lamp's footprint it covers.
+fn lampSeen(q: vec3f, lp: vec3f) -> vec3f {
+  let L = lp - q; let dl = length(L); let d = L / dl;
+  var open = 1.0;
+  for (var b = 0; b < N_BODIES; b++) {
+    let oc = bodies[b].pos - q; let along = dot(oc, d);
+    if (along > 0.0 && along < dl) {
+      let off = sqrt(max(dot(oc, oc) - along * along, 0.0));
+      open *= ncdf((off - bodies[b].radius) / (0.5 * LAMP_R * along / dl));
+    }
+  }
+  let inv = 1.0 / safe(d);
+  let ta = (G_LO - q) * inv; let tb = (G_HI - q) * inv;
+  let tmn = min(ta, tb); let tmx = max(ta, tb);
+  let tN = max(tmn.x, max(tmn.y, tmn.z)); let tF = min(tmx.x, min(tmx.y, tmx.z));
+  if (tN > tF || tF < 0.0 || tN > dl) { return vec3f(open); }
+  var axis = 0;
+  if (tmn.y >= tmn.x && tmn.y >= tmn.z) { axis = 1; } else if (tmn.z >= tmn.x) { axis = 2; }
+  if (axis == 1) { return vec3f(0.0); }
+  // Across the pane into the tank.
+  let n = -sign(d[axis]) * axisVec(axis);
+  let R1 = fresnel(-dot(d, n), 1.0 / N_G);
+  let W = crossIn(q + d * tN, refract(d, n, 1.0 / N_G), n);
+  if (W.end != 1) { return vec3f(0.0); }
+  var w = open * (1.0 - R1) * W.w / (1.0 - R1 * W.R) * (1.0 - clamp(fieldAt(W.p - n * (0.5 * DX)), 0.0, 1.0));
+  var glen = W.len;
+  if (W.water) { return w * exp(-SIGMA_G * glen); }
+  // Through the tank, to the lamp, the open top or the pane opposite.
+  let ex = boxExit(W.p, W.d);
+  let toLamp = length(lp - W.p);
+  var water = false;
+  let th = march(W.p, W.d, min(ex.x, toLamp), &water);
+  if (th >= 0.0 || water) { return vec3f(0.0); }
+  if (toLamp > ex.x && i32(ex.y) != 1) {
+    let a = i32(ex.y);
+    let n2 = -sign(W.d[a]) * axisVec(a);
+    let cosi = -dot(W.d, n2);
+    w *= 1.0 - paneMirror(W.d, n2, false).x;
+    glen += WALL / sqrt(1.0 - (1.0 - cosi * cosi) / (N_G * N_G));
+  }
+  return w * exp(-SIGMA_G * glen);
+}
+// Irradiance of the table beside the tank from the lamp, over the lamp's
+// intensity. The lamp's footprint in the plane of the rim is split into the
+// part over the opening, the part on the glass and the part outside. The
+// part on the glass is dark (the rim's shadow). The line to the lamp's
+// centre gives the share for the part it lies in.
+fn tableLight(q: vec3f) -> vec3f {
+  let L = U.lamp - q; let r2 = dot(L, L); let dl = sqrt(r2);
+  if (L.y <= SIZE.y) { return vec3f(0.0); }
+  let d = L / dl;
+  let tt = SIZE.y / d.y;
+  let T = q + d * tt;
+  let sg = 0.5 * LAMP_R * tt / dl;
+  let sx = sg * sqrt(1.0 + d.x * d.x / (d.y * d.y)); let sz = sg * sqrt(1.0 + d.z * d.z / (d.y * d.y));
+  // Distances of T from the glass, in sigmas: outside the box and inside the
+  // opening. Beyond four of them the split is all or nothing.
+  let sv = vec2f(sx, sz);
+  let away = max(G_LO.xz - T.xz, T.xz - G_HI.xz) / sv;
+  let deep = min(T.xz, SIZE.xz - T.xz) / sv;
+  var wIn = 0.0; var wOut = 1.0;
+  if (min(deep.x, deep.y) > 4.0) { wIn = 1.0; wOut = 0.0; }
+  else if (max(away.x, away.y) < 4.0) {
+    wIn = span(0.0, SIZE.x, T.x, sx) * span(0.0, SIZE.z, T.z, sz);
+    wOut = 1.0 - span(G_LO.x, G_HI.x, T.x, sx) * span(G_LO.z, G_HI.z, T.z, sz);
+  }
+  let inOpening = all(T.xz > vec2f(0.0)) && all(T.xz < SIZE.xz);
+  let onGlass = !inOpening && all(T.xz > G_LO.xz) && all(T.xz < G_HI.xz);
+  var a = vec3f(1.0); var b = vec3f(PANE_T);
+  if (inOpening) { if (wIn > 1e-3) { b = lampSeen(q, U.lamp); } }
+  else if (!onGlass) { if (wOut > 1e-3) { a = lampSeen(q, U.lamp); } }
+  return (L.y / (r2 * dl)) * (wOut * a + wIn * b);
+}
 // What a ray sees once it is outside the tank: the lamp, the table, the room.
 // The glass box is convex, so a ray that has left it does not meet it again.
 fn outside(p: vec3f, d: vec3f, dist: f32) -> vec3f {
@@ -634,8 +898,7 @@ fn outside(p: vec3f, d: vec3f, dist: f32) -> vec3f {
     let t = -p.y / d.y;
     let q = p + d * t;
     let w = (dist + t) * U.pixAngle / max(-d.y, 0.05);
-    let L = U.lamp - q; let r2 = dot(L, L);
-    let e = U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
+    let e = U.lampI * tableLight(q);
     c = floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB);
   } else {
     c = env(d);
@@ -652,15 +915,18 @@ fn underPane(q: vec3f, d: vec3f, dist: f32) -> vec3f {
 }
 // The ball: a matte body under a smooth clear coat. The coat mirrors the room
 // by Fresnel's law for its index against the medium around it, so the gloss
-// all but disappears under water. dist: length of the path from the eye.
+// all but disappears under water. dist: length of the path from the eye. The
+// lamp's light is read from the ball's map: what the light rays brought to
+// this point of the ball, through the water surface and the glass, and let
+// into the coat.
 fn shadeBall(q: vec3f, d: vec3f, bi: i32, wet: bool, dist: f32) -> vec3f {
   let B = bodies[bi];
   let n = normalize(q - B.pos);
-  let L = U.lamp - q; let r2 = dot(L, L); let l = L / sqrt(r2);
   let eta = select(1.0, N_W, wet) / N_COAT;
-  let cosv = max(-dot(n, d), 0.0); let cosl = max(dot(n, l), 0.0);
+  let cosv = max(-dot(n, d), 0.0);
   let F = fresnel(cosv, eta);
-  let e = U.lampI / r2 * cosl * (1.0 - fresnel(cosl, eta));
+  let X = chartOf(n, B.pos) / CHART;
+  let e = textureSampleLevel(ballTex, lin, vec2f((f32(bi) + 0.5 + X.x) / f32(N_MAPS), 0.5 + X.y), 0.0).rgb;
   let amb = max(AMB_A + AMB_B * n, vec3f(0.0));
   // The mirror image of the lamp is smaller than a pixel: the footprint of the
   // pixel on the ball turns the reflected ray by twice the angle between the
