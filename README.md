@@ -438,9 +438,11 @@ average (five at most, in a handful of pixels, from the rounding of the
 
 Measured and not taken: remembering the block a sample is in, to skip the
 look-up of its range for the next sample in the same block, made the frame
-0.3 ms slower. Of the rest, 0.9 ms is the lamp's light on the table (0.4 ms
-of it the march that looks for water between a point of the table and the
-lamp) and 1.4 ms does not depend on the number of pixels.
+0.3 ms slower. Before the larger blocks, 0.9 ms of the frame was the lamp's
+light on the table, 0.4 ms of it the march that looks for water between a
+point of the table and the lamp. After both changes 1.2 ms of the frame
+does not depend on the number of pixels (from the same run at 1440×875:
+1.9, 2.4 and 2.7 ms).
 
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in
