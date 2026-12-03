@@ -38,6 +38,10 @@ const collectEarly = (now) => { if (!started) { early.push(now); requestAnimatio
 requestAnimationFrame(collectEarly);
 
 const BALL = { radius: Number(query.get('r')) || 0.065, density: 500 };
+// ?tank=0.9: the length of the tank in metres (0.6 to 1.2, 1.2 without it).
+// Width, height and water depth keep their proportions, and so does the
+// grid, so a shorter tank has smaller cells.
+const TANK = Math.min(1.2, Math.max(0.6, Number(query.get('tank')) || 1.2)), TS = TANK / 1.2;
 const ORDER = ['low', 'medium', 'high', 'ultra'];
 const cellsOf = (k) => { const g = QUALITY_GRIDS[ORDER[k]]; return g.nx * g.ny * g.nz; };
 // A grid and its renderer, with pipelines compiled off the main thread. still:
@@ -46,10 +50,10 @@ const cellsOf = (k) => { const g = QUALITY_GRIDS[ORDER[k]]; return g.nx * g.ny *
 // gentle: the pipelines are compiled one at a time, for a build beside a
 // running grid.
 const build = async (k, still, gentle = false) => {
-  const sim = await Fluid.create(device, { ...QUALITY_GRIDS[ORDER[k]], autoThinc: true, nBodies: 1, maxRadius: BALL.radius, ...(query.has('fc') ? { fieldCentre: Number(query.get('fc')) } : {}) }, still, gentle);
+  const sim = await Fluid.create(device, { ...QUALITY_GRIDS[ORDER[k]], lx: TANK, depth: 0.36 * TS, autoThinc: true, nBodies: 1, maxRadius: BALL.radius, ...(query.has('fc') ? { fieldCentre: Number(query.get('fc')) } : {}) }, still, gentle);
   if (still) {
     const [lx, , lz] = sim.size;
-    sim.setBody(0, { pos: [lx * 0.5, 0.5, lz * 0.5], radius: BALL.radius, density: BALL.density });
+    sim.setBody(0, { pos: [lx * 0.5, 0.5 * TS, lz * 0.5], radius: BALL.radius, density: BALL.density });
     sim.setControl(0, {});
   }
   return { k, sim, renderer: await Renderer.create(device, format, sim, RENDER_PRESETS[ORDER[k]], gentle) };
@@ -106,9 +110,9 @@ if (!query.has('hz')) {
 }
 
 const camera = new OrbitCamera();
-camera.target = [LX / 2, 0.24, LZ / 2];
-camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 2.15;
-const lamp = { pos: [LX * 0.62, 1.15, LZ * 0.35], intensity: 4.5 };
+camera.target = [LX / 2, 0.24 * TS, LZ / 2];
+camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 2.15 * TS;
+const lamp = { pos: [LX * 0.62, 1.15 * TS, LZ * 0.35], intensity: 4.5 * TS * TS };
 
 let scale = Number(query.get('scale')) || 1;
 const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.32 };

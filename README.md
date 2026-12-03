@@ -23,7 +23,9 @@ rate, `?scale=0.5` the render resolution and `?n=2` the steps per frame.
 `?free` runs the loop free of the display, `?depth=2` sets how many frames
 that loop keeps in flight, `?fresh` ignores the grid kept from the last visit,
 `?notime` switches GPU timestamps off, `?r=0.05` sets the ball radius in
-metres.
+metres. `?tank=0.9` sets the length of the tank in metres (0.6 to 1.2), keeping its
+proportions and the grid, so the cells shrink with it: 0.70 cm on 128×64×64
+at 0.9 m against 0.94 cm at 1.2 m.
 
 The project's goals and rules are in `CLAUDE.md`.
 
@@ -443,6 +445,23 @@ light on the table, 0.4 ms of it the march that looks for water between a
 point of the table and the lamp. After both changes 1.2 ms of the frame
 does not depend on the number of pixels (from the same run at 1440×875:
 1.9, 2.4 and 2.7 ms).
+
+The map of the light on the floor is drawn from the light rays' landing
+points as triangles, and a triangle that lies across a wall is drawn again
+in each mirror image it reaches. All 259 000 triangles were drawn three
+times for that, two of the copies discarded in the vertex shader for nearly
+all of them. A compute pass now lists the triangles that need a copy, and
+an indirect draw takes the list: the part of a frame that does not depend
+on the number of pixels went from 1.14 to 0.99 ms (`s-perf.js` at 320×200),
+with the picture unchanged to one level of 255.
+
+Firefox 161 again after these changes, same window and compositor
+(`tools/p-drag.js`, one run): in still water a step takes 5.7 ms, the
+drawing 1.0 ms plus 2.8 ms for the pixels, and the GPU's time for a frame
+is 9.3 ms (11.8 before). Through 8 s of hard dragging the page stays at
+100% resolution and shows 60; the step takes 7.6 ms, the GPU's time for a
+frame is 11.8 to 12.7 ms, and a frame is finished 14 ms (median) after it
+was sent, against 15 and 25 ms at 90% resolution before.
 
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in

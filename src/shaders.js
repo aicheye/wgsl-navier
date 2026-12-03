@@ -583,34 +583,65 @@ fn fs(v: VOut) -> @location(0) vec4f {
 // image of the tank beside the tank. A triangle is drawn once for each image
 // its three corners lie in, folded back by that image's reflections and cut
 // off at the edge of the map, so each of the four meshes is drawn three times.
+// The light rays' landing points as a mesh: the triangles between the nodes
+// of one lamp point. A triangle whose nodes landed in different mirror
+// images of the tank is drawn once for each image, and the edge of the map
+// cuts each copy at the wall. Few triangles are like that, so the pass
+// foldsWgsl lists them and the first draw takes every triangle in the image
+// of its first node only.
+const TRIS = (o) => /* wgsl */ `
+const HN = vec2u(${Math.floor(o.photons[0] / 2)}u, ${Math.floor(o.photons[1] / 2)}u);   // nodes of one lamp point
+fn node(c: vec2u) -> vec4f { return photons[c.x + u32(PN.x) * c.y]; }
+// The nodes of corner 0, 1, 2 of triangle t (0 or 1) of a quad, for lamp point sub.
+fn corners(quad: u32, sub: u32, t: u32) -> array<vec2u, 3> {
+  let w = HN.x - 1u;
+  let base = 2u * vec2u(quad % w, quad / w) + vec2u(sub & 1u, sub >> 1u);
+  if (t == 1u) { return array<vec2u, 3>(base + vec2u(2u, 0u), base + vec2u(2u, 2u), base + vec2u(0u, 2u)); }
+  return array<vec2u, 3>(base, base + vec2u(2u, 0u), base + vec2u(0u, 2u));
+}
+`;
+export const foldsWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> photons: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> args: array<atomic<u32>, 4>;   // the indirect draw: [0] is its vertex count
+@group(0) @binding(2) var<storage, read_write> list: array<u32>;
+` + TRIS(o) + /* wgsl */ `
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= HN.x - 1u || gid.y >= HN.y - 1u) { return; }
+  let quad = gid.x + (HN.x - 1u) * gid.y;
+  for (var t = 0u; t < 2u; t++) {
+    let c = corners(quad, gid.z, t);
+    let pa = node(c[0]); let pb = node(c[1]); let pc = node(c[2]);
+    if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { continue; }
+    let ia = floor(pa.xy * INV_SIZE.xz); let ib = floor(pb.xy * INV_SIZE.xz); let ic = floor(pc.xy * INV_SIZE.xz);
+    let id = quad | (gid.z << 20u) | (t << 22u);
+    if (!all(ib == ia)) { list[atomicAdd(&args[0], 3u) / 3u] = id | (1u << 23u); }
+    if (!(all(ic == ia) || all(ic == ib))) { list[atomicAdd(&args[0], 3u) / 3u] = id | (2u << 23u); }
+  }
+}
+`;
 export const causticWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
 @group(0) @binding(1) var<storage, read> photons: array<vec4f>;
+@group(0) @binding(2) var<storage, read> list: array<u32>;
 struct VOut { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) e: vec3f, @location(1) w: f32 };
-const HN = vec2u(${Math.floor(o.photons[0] / 2)}u, ${Math.floor(o.photons[1] / 2)}u);   // nodes of one lamp point
 const TEXEL = ${fl((sim.size[0] / o.caustic[0]) * (sim.size[2] / o.caustic[1]))};       // area of a texel of the map
-fn node(c: vec2u) -> vec4f { return photons[c.x + u32(PN.x) * c.y]; }
 fn aimOf(c: vec2u) -> vec2f {
   let g = vec2f(c) / vec2f(PN - 1);
   return -MARGIN * SIZE.xz + g * SIZE.xz * (1.0 + 2.0 * MARGIN);
 }
-@vertex
-fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOut {
-  let quad = vi / 6u; let k = vi % 6u;
-  let w = HN.x - 1u;
-  let sub = inst / 3u; let which = inst % 3u;
-  let base = 2u * vec2u(quad % w, quad / w) + vec2u(sub & 1u, sub >> 1u);
-  var ca = base; var cb = base + vec2u(2u, 0u); var cc = base + vec2u(0u, 2u);
-  if (k >= 3u) { ca = base + vec2u(2u, 0u); cb = base + vec2u(2u, 2u); }
+` + TRIS(o) + /* wgsl */ `
+// Corner k of a triangle, in the image of its node number which.
+fn corner(quad: u32, sub: u32, t: u32, k: u32, which: u32) -> VOut {
+  let c = corners(quad, sub, t);
+  let ca = c[0]; let cb = c[1]; let cc = c[2];
   let pa = node(ca); let pb = node(cb); let pc = node(cc);
   var out: VOut;
   out.pos = vec4f(2.0, 2.0, 2.0, 1.0); out.e = vec3f(0.0); out.w = 0.0;
   if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { return out; }
-  // The image of the tank each node landed in, and the one this instance draws.
+  // The image of the tank each node landed in, and the one this copy draws.
   let ia = floor(pa.xy * INV_SIZE.xz); let ib = floor(pb.xy * INV_SIZE.xz); let ic = floor(pc.xy * INV_SIZE.xz);
-  var image = ia;
-  if (which == 1u) { if (all(ib == ia)) { return out; } image = ib; }
-  if (which == 2u) { if (all(ic == ia) || all(ic == ib)) { return out; } image = ic; }
+  let image = select(select(ic, ib, which == 1u), ia, which == 0u);
   let area = 0.5 * abs((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x));
   let cell = 2.0 * SIZE.xz * (1.0 + 2.0 * MARGIN) / vec2f(PN - 1);
   let area0 = 0.5 * cell.x * cell.y;
@@ -622,13 +653,25 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOu
   let len = (pa.z + pb.z + pc.z) / 3.0;
   let glen = 2.0 * (fract(pa.w) + fract(pb.w) + fract(pc.w)) / 3.0;
   out.e = e0 * ratio * exp(-SIGMA * len - SIGMA_G * glen);
-  let me = select(select(pc, pb, k % 3u == 1u), pa, k % 3u == 0u);
+  let me = select(select(pc, pb, k == 1u), pa, k == 0u);
   out.w = floor(me.w) / 1023.0;
   // Folded back into the tank: an odd image is a mirror image.
   let r = me.xy * INV_SIZE.xz - image;
   let uv = select(r, 1.0 - r, fract(0.5 * image) != vec2f(0.0));
   out.pos = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
   return out;
+}
+// Every triangle of lamp point inst, in the image of its first node.
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOut {
+  let k = vi % 6u;
+  return corner(vi / 6u, inst, k / 3u, k % 3u, 0u);
+}
+// The listed copies in the other images.
+@vertex
+fn vsFold(@builtin(vertex_index) vi: u32) -> VOut {
+  let id = list[vi / 3u];
+  return corner(id & 0xfffffu, (id >> 20u) & 3u, (id >> 22u) & 1u, vi % 3u, id >> 23u);
 }
 @fragment
 fn fs(v: VOut) -> @location(0) vec4f { return vec4f(v.e * v.w, 1.0); }
