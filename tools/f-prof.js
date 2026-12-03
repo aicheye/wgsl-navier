@@ -17,10 +17,10 @@ if (flags.DRAG) {
 const J = sim.jobs, lv = sim.levels, o = sim.opts;
 const groups = {
   advect: [J.advect], thinc3: J.thinc[0][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], resid: [J.bodyDotX, J.resid],
-  build: [...lv.map((L) => L.build), ...lv.map((L) => L.diag)], smoothFirst: J.smoothFirst, smooth0x2: J.smooth0, restrict0: [lv[0].restrict], prolong0: [lv[0].prolong],
-  ...(lv[0].smooth ? { smooth1x2: lv[0].smooth } : {}), ...(lv[1] ? { restrict1: [lv[1].restrict], prolong1: [lv[1].prolong] } : {}),
-  ...(lv[1]?.smooth ? { smooth2x2: lv[1].smooth } : {}),
-  thincIdle: J.thinc.at(-1)[0],
+  build: [...lv.map((L) => L.build), ...lv.map((L) => L.diag)], smoothFirst: J.smoothFirst.slice(0, 2), smooth0x2: J.smooth0.slice(0, 2), restrict0: [lv[0].restrict], prolong0: [lv[0].prolong],
+  ...(lv[0].smooth ? { smooth1x2: lv[0].smooth.slice(0, 2) } : {}), ...(lv[1] ? { restrict1: [lv[1].restrict], prolong1: [lv[1].prolong] } : {}),
+  ...(lv[1]?.smooth ? { smooth2x2: lv[1].smooth.slice(0, 2) } : {}),
+  thincIdle: J.thinc.at(-1)[0], thincX: [J.thinc[0][0][0]], thincY: [J.thinc[0][0][1]], thincZ: [J.thinc[0][0][2]],
   cg: [lv.at(-1).cg], matvecFirst: [J.bodyDotZ, J.matvecFirst], matvecLast: [J.alt.bodyDotZ, J.alt.matvec], reduce: [J.reduce[1]], updateTwo: [J.updateTwo], updateLast: [J.alt.updateLast],
   bodyMove: [J.bodyMove], bodySolve: [J.bodySolve], project: [J.project[sim.phiCur]], field: [J.field[sim.phiCur]],
 };
