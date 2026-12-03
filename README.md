@@ -270,7 +270,11 @@ part that is left: 0.53 per sub-step, two or three of them in a drag at
 1/60 s. One sweep instead of two on the coarse levels was measured and not
 taken: 35% more residual after two iterations for 8% of an iteration's time
 (`tools/f-conv.js --V=2:2,2:2:1:1`). The fastest face is always one that
-carries water, so no sub-step is spent on air alone.
+carries water, so no sub-step is spent on air alone. Leaving out blocks of
+cells that hold exactly no water would save little: 22% of the 4×4×4
+blocks at rest and 1% after 4 s of drag, when spray has left a trace in
+nearly every block of air, and no block is exactly full
+(`tools/f-blocks.js`).
 
 A drag fills the water with cells that hold some air: after 4 s of it half
 of the water cells are still plain, and after 6 s of rest about one in seven
