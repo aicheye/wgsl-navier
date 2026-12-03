@@ -128,6 +128,15 @@ Rendering (`src/render.js`, `src/shaders.js`):
   with the energy it carries. Light the walls reflect is folded back into the
   tank, including light reflected by two walls. The ball's shadow is the set
   of rays the ball stops, and its soft edge comes from the lamp's size.
+- Light on the ball: the same rays, in a second batch of 128×128 aimed at
+  the part of the floor grid whose rays met the ball, so the batch follows
+  the ball and the lamp without a search. The rays are drawn on a map of the
+  ball (the whole sphere on a disc, equal in area). A triangle of rays gives
+  the irradiance across the rays; each texel of the map takes it times the
+  cosine to its normal and times what the ball's coat lets in at that angle.
+  The ball therefore carries the caustics of the surface above it, the
+  water's absorption, the shadow of a splash, and, half out of the water,
+  the two kinds of light on its two parts.
 - The table beside the tank is lit along the straight line to the lamp. The
   line is followed back through the pane and the tank: it carries what the
   glass lets through if it meets only air, and nothing if it meets water,
@@ -205,9 +214,10 @@ not come from the equations.
   lamp's size is a Gaussian there, the waterline's shadow is as soft as the
   volume fraction at the glass, and a splash inside the tank casts a
   hard-edged shadow.
-- The ball is lit along the straight line to the lamp, without caustics or
-  the water's shadow. Ambient light on the tank floor is not attenuated by
-  the water, and the tank does not shade the room's light on the table.
+- The ball takes no light from the floor: its underside has the room's
+  ambient light only. Ambient light on the tank floor and on the ball is not
+  attenuated by the water, and the tank does not shade the room's light on
+  the table.
 - The four corners of the tank are solid glass. The room, the tiles, the
   ball's paint, the lamp's strength and the exposure are a description of
   the scene. The tone curve is the ACES fit, a display transform. The
@@ -310,7 +320,10 @@ the resolution goes down by a tenth and does not pass the failed value for
 - Chromium, 60 Hz, 1280×720: 128×64×64 at 60 frames a second and full
   resolution. A step of 1/60 s takes 7 ms at the full clock (8.6 to 8.9 ms
   as the median over both clocks), the drawing 2.4 ms (1.8 before the glass
-  panes, 2.2 before the tank's shadow on the table).
+  panes, 2.2 before the tank's shadow on the table). The light on the ball
+  adds 0.10 to 0.13 ms to the part that does not depend on the resolution
+  (1.27 to 1.34 ms at the full clock) and takes 0.05 ms off the part per
+  pixel.
 - Chromium with `?free` (loop not paced by the display): 112 loops a second
   on 128×64×64, a step 6.4 ms.
 - Firefox 161 in a visible 2880×1750 window on a 120 Hz compositor without a
@@ -367,6 +380,12 @@ Checks (`npm test`, more in `tools/`):
   to 5 mm between steps of 1/120 s and 1/60 s and to 1.5 mm between the low
   and medium grids. The bobbing loses most of its height in three cycles by making
   waves, and afterwards the ball rides the waves that the tank reflects back.
+- Light on a ball under still water (`tools/f-balllight.js`), lamp straight
+  above: the ball's map against the closed form for a flat surface (the
+  light of the cone of rays up to an angle, over the cap of the ball it
+  falls on, with Fresnel's law at the surface and at the coat and the
+  water's absorption). At 0° to 60° from the top the map is within 0.3%,
+  at 70° 0.9% low, at 80° 1.0% high.
 - A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
   to 1 mm after 3 s on the low and medium grids at 1/120 s, and on the low,
   medium and high grids at 1/60 s. The two time steps differ by 5 mm there.

@@ -42,7 +42,8 @@ possible and how it is running on their phone.
 ## Working rules
 
 - Work on the branch `sean/devel`.
-- `npm test` runs the solver checks in headless Chromium.
+- `npm test` runs the solver checks and the ball light check in headless
+  Chromium.
 - The site is deployed on Vercel as project `wgsl-navier`, at
   navier.seanyang.ca.
 - Production deploys from `main`. `sean/devel` reaches `main` by pull
