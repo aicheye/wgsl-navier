@@ -213,6 +213,10 @@ not come from the equations.
 - The hand is a damped spring to the pointer (500 N/m, 30 N s/m, at most
   120 N and 5 m/s). The ball stops dead at a wall instead of bouncing.
 - Open air is held at atmospheric pressure instead of being solved.
+- The transport places the water inside a cell with a tanh profile of
+  steepness 2.3 per cell across a whole interface (the usual value for
+  THINC), scaled by the largest step of the fraction along the normal
+  within two cells where less than a whole interface is present.
 - The ball's cut: the piece of the sphere inside a cut cell is given the
   area of the spherical cap with the same vector area when the cell's fluid
   volume is computed. Summed over a sphere of 7.5 cells radius the volumes
@@ -559,15 +563,14 @@ Checks (`npm test`, more in `tools/`):
 - Still water stays still: speeds below 0.04 mm/s, volume constant to seven
   digits.
 - Sloshing (`tools/f-slosh.js`): the first mode has a period of 1.446 s
-  against 1.4448 s analytic, and its six peaks over three periods are 1.001,
-  0.997, 0.994, 0.994, 0.993 and 0.991 times the starting amplitude. With
+  against 1.4448 s analytic (1.445 on the medium grid, 1.4444 to 1.4448 on
+  the high one), and its six peaks over three periods are 0.998, 0.995,
+  0.993, 0.992, 0.991 and 0.989 times the starting amplitude. With
   the mean of the two cells' fractions as the face density they were
   1.448 s and 1.009 to 1.007, and with the single look-up they fell to
   0.980. The eighth mode on the low grid (a wave 16 cells long, 0.2 cells
-  high) has the peaks 1.023, 1.012, 1.002, 1.008, 0.991, 1.006, 1.000,
-  1.002, 1.001 and 1.001 over ten half periods; with the single look-up it
-  fell from 1.005 to 0.73. Its period is 0.449 s against 0.438 s analytic.
-  The first peak of that mode was 1.07 before this round.
+  high) has the peaks 0.982, 0.963, 0.960, 0.950, 0.927 and 0.932 over six
+  half periods, and a period of 0.448 s against 0.438 s analytic.
 - Added mass of a submerged sphere, from Newton's law (`tools/f-added.js`):
   the ball is pushed with a known force in still water without gravity, and
   its acceleration gives the mass that moves with it. With the solve
@@ -597,10 +600,11 @@ Checks (`npm test`, more in `tools/`):
   a cell. With the surface exactly at the cell centres it moves by up to
   0.5 mm.
 - A ball dropped onto the water (`tools/f-bob.js`): the heights of its first
-  three bobs (0.428, 0.399 and 0.378 m) agree to 2 mm between the low,
-  medium and high grids at a step of 1/120 s. They depend on the step: the
-  first bob is 0.421 m at 1/60 s, 0.428 at 1/120, 0.430 to 0.439 at 1/240
-  and 0.443 at 1/480 (low grid), so the entry loses less energy with a
+  three bobs are 0.431, 0.395 and 0.377 m on the low grid, 0.427, 0.397 and
+  0.378 on medium and 0.429, 0.401 and 0.378 on high at a step of 1/120 s
+  (3.8, 6.7 and 0.8 mm apart). They depend on the step: the first bob is
+  0.414 m at 1/60 s, 0.431 at 1/120, 0.433 at 1/240 and 0.444 at 1/480 (low
+  grid), so the entry loses less energy with a
   smaller step and has not converged in the step. The bobbing loses most of
   its height in three cycles by making waves, and afterwards the ball rides
   the waves that the tank reflects back.
@@ -725,12 +729,201 @@ The sphere should move only vertically. It drifts sideways by less than
 1 mm in the first 3 s on the two smaller drops (2.4 mm on the largest) and
 by up to 12 mm after 6.2 s on the smallest.
 
+## The standard benchmark: a dam break
+
+The heave decay above is a record of eleven models with their computing
+effort, but it is used mostly for wave energy converters (OpenAlex lists
+34 works that cite it). The case most free-surface codes are checked on is the dam break: a
+column of water at rest behind a gate collapses on a dry floor. Three
+versions with public data, by how widely they are used:
+
+- SPHERIC Test 2 (Kleefsman et al. 2005, the MARIN tank with a box on the
+  floor; https://www.spheric-sph.org/tests/test-02). It is also the timing
+  case of GPU particle codes, and one paper tabulates error and run time
+  together (Amaro Jr et al. 2023, arXiv 2306.01959, Tables 1 and 2, 1.6
+  million particles: pressure impulse at three sensors within 5.6 to 10.7%
+  of the measured one in 2 days 14 hours on a 20-core Xeon, or within 7.5
+  to 55% in 4 hours on a Tesla K40m).
+  The solver runs it with a fixed box in the place of the ball
+  (`tools/f-spheric2.js`); the result is below and does not yet support a
+  comparison.
+- Lobovský et al. 2014 (J. Fluids Struct. 48, 407; arXiv 1308.0115; data
+  at https://canal.etsin.upm.es/papers/lobovskyetaljfs2014/). A tank of
+  1610 x 600 x 150 mm, water 300 mm deep behind a gate 600 mm from the end
+  wall, 100 repeats. It fits this solver without change.
+- Martin and Moyce 1952 (Phil. Trans. R. Soc. A 244, 312): position of the
+  front of a column twice as tall as it is long, read from the paper's
+  Figure 3 in PySPH's `db_exp_data.py`.
+
+`tools/f-dambreak.js` runs the collapse, `tools/lobovsky-score.mjs` and
+`tools/dambreak-score.mjs` score it. The page and these runs use the same
+solver with no option between them.
+
+**Open air.** Open air is held at atmospheric pressure and is not in the
+pressure solve, so its faces need a velocity from somewhere: it is what
+water has when it arrives there, and what carries it there. A face in open
+air takes the velocity of the fluid of the pressure system around it,
+followed back along that field for one step. The fluid around it is read
+from a table built once a step: momentum and density of the solved faces
+per block of 2, 4, 8 and 16 cells, the four sizes summed, so that a look-up
+is the mean velocity of the mass within about 16 cells and one texture
+sample. The rule it replaces (the mean of the six neighbouring faces) moved
+the water's velocity one cell into the air per step, so water that crossed
+more than a cell in a step entered faces that held none of it: a collapsing
+column lost 38% of its energy at 1.16 cells per step.
+
+A cell of open air belongs to the air when the air in it outweighs the
+water (a fraction below rhoA / (rhoA + rhoW) = 0.12%), and to the pressure
+system otherwise. This replaces a threshold of 2% that was a chosen number.
+The checks of this section do not move between 0.12%, 0.5% and 2% (film
+energy 1.15, 1.14, 1.12; Martin and Moyce energy at 1/1920 s 1.00, 1.02,
+1.02; first bob 0.428 to 0.431 m). At 0.01% the film test gains 1.9 to 4.2
+times its energy, and at 10% the sloshing period on the high grid is
+1.4436 s.
+
+**Films and sheets thinner than a cell.** With the open-air rule alone a
+column 4 cells long and 2 tall (320×64×16, 1/1920 s) had 2.4 times its
+starting energy as kinetic energy after 0.3 s, where it can have at most 1,
+and a ball dropped onto the water bobbed to 0.411, 0.430 and 0.424 m on the
+three grids. The cause was in the transport. It places the water inside a
+cell with a tanh profile whose steepness (2.3 per cell) is that of a whole
+interface, from all water to all air. In a film a quarter of a cell thick,
+the fraction along the floor varies between, say, 0.2 and 0.3, and the
+transport sharpened that variation as if it were a whole interface: it
+gathered the film into drops 3 to 4 cells long, which raised water that no
+force had lifted. The steepness is now scaled by how much of an interface
+is present: the largest step of the fraction along its normal within two
+cells, at most 1. A whole interface is transported as before (the sloshing
+periods above), and a film keeps its shape. The same column now has 1.15
+times its starting energy at 0.25 s (kinetic 1.02, potential 0.13, the
+potential counted from the height of the water in each cell), and 1.15
+with a column 4 cells tall. The 15% that remains is not explained.
+
+The earlier fix stays: the fraction continues linearly across a tank wall
+in the transport and in the face densities, where it used to repeat the
+wall cell (14.7 times the starting energy in the film test of that time).
+
+A ball bobbing at 1/60 s on 128×64×64 (`tools/f-jets.js`, four starts 0.3
+to 1.1 mm apart, 5 s each): the fastest water is 0.8 to 1.9 m/s in the
+first 0.7 s, at most 1.4 m/s after that, and 0.12 to 0.3 m/s most of the
+time. The last commit had 3.1 to 6.6 m/s in all four runs.
+
+Lobovský, 0 < t sqrt(g/H) < 6. Levels: RMS difference from the mean of the
+experiment's two repeats at the four probes, in % of H (the two repeats
+differ by 0.9, 0.5 and 2.4 at H2, H3 and H4). Front: RMS difference of its
+position. P1: the pressure 3 mm above the floor on the end wall, RMS
+difference from the median of 100 repeats, and its peak (median peak
+2.66). The experiment's clock starts when the gate starts to move and the
+run has no gate. Wall time is for 1.45 s of flow on the Radeon 760M with a
+read-back every 0.1 s, measured on battery (there the last commit's step on
+128×64×64 takes 7.5 ms, against 5.2 ms on mains); the scores are from runs of the same settings
+read back 240 times a second.
+
+| cells | step | levels H1, H2, H3, H4 | all | front | P1 RMS, peak | wall |
+|---|---|---|---|---|---|---|
+| 160x64x16, 10.1 mm | 1/240 s | 2.0, 2.1, 2.0, 4.6 | 2.9 | 0.16 H | 0.19, 2.3 | 1.5 s |
+| | 1/480 s | 2.0, 2.2, 2.8, 3.4 | 2.6 | 0.16 H | 0.19, 2.4 | 3.0 s |
+| | 1/960 s | 2.0, 2.5, 2.2, 2.7 | 2.4 | 0.17 H | 0.23, 2.6 | 5.9 s |
+| | 1/1920 s | 2.6, 1.5, 3.0, 5.2 | 3.4 | 0.17 H | 0.28, 2.3 | 13.2 s |
+| 352x160x32, 4.6 mm | 1/480 s | 1.9, 2.2, 2.5, 4.7 | 3.0 | 0.18 H | 0.22, 2.5 | 14.5 s |
+| | 1/960 s | 2.0, 2.8, 2.8, 4.7 | 3.2 | 0.20 H | 0.25, 2.5 | |
+
+- The levels at H1, H2 and H3 are within 1.5 to 3.0% of H at every setting
+  (1.9 to 2.1 at the last commit). H4, next to the end wall, is 2.7 to 5.2.
+- The front is 0.16 to 0.20 H from the measured one at every setting.
+- The pressure peak is 2.3 to 2.6 against 2.66 at all six settings; the
+  last commit had 5.1 and 14.0 at two of them. The pressure is inside the
+  experiment's 2.5% to 97.5% band 55 to 72% of the time.
+- No ranking against other codes follows from the record. The one table
+  of computing time for this case (Zhang, Rezavand and Hu 2019,
+  arXiv 1905.12302, Table 1: 583 s, 10 408 s and 187 314 s of CPU time on
+  a Xeon L5520 for 64 560, 269 472 and 1 290 364 particles, 20, 40 and 80
+  across H) has no error numbers, and no paper found tabulates both.
+
+Martin and Moyce: front position Z = z/a at the 25 measured times, as RMS
+and mean of (run - measured), and the water's potential plus kinetic
+energy at 0.4 s (t sqrt(2g/a) = 7.4, before the front reaches the end
+wall) and at 0.5 s over its potential energy at the start. Without
+viscosity that sum is 1. The kinetic energy is summed over the faces with
+the water in the two half cells next to each, and the potential energy
+from the height of the water in each cell. 320×64×16, 20 cells per a.
+
+| step | cells the fastest face crosses per step | energy at 0.4 s, 0.5 s | energy at 0.4 s with the neighbour-mean rule | front RMS, mean |
+|---|---|---|---|---|
+| 1/240 s | 2.3 | 0.965, 0.948 | | 0.65, +0.56 |
+| 1/480 s | 1.16 | 0.990, 0.985 | 0.68 | 0.90, +0.75 |
+| 1/960 s | 0.58 | 0.995, 0.964 | 0.85 | 0.76, +0.66 |
+| 1/1920 s | 0.29 | 1.001, 0.985 | 0.96 | 0.83, +0.72 |
+
+- The energy is between 0.97 and 1.00 at 0.4 s at every step, and no
+  longer above 1 (1.02 to 1.04 at small steps before the transport's
+  steepness was scaled).
+- The front is ahead of the measurement by 0.56 to 0.75 a at every setting.
+  Computations without viscosity are known to lead this experiment.
+
+**SPHERIC Test 2.** The box takes the place of the ball in the solver
+(`box` in the options: a fixed box with its faces along the axes, cut into
+the cells by exact areas and volumes). `tools/f-spheric2.js` runs the
+case on 128 K × 40 K × 40 K cells and `tools/spheric2-score.mjs` scores
+it against the experiment's spreadsheet: RMS difference of the four water
+depths, and the pressure impulse (the integral of the pressure over
+0 < t < 6 s) at the eight sensors. The experiment's impulses from the
+spreadsheet are 13392, 10961 and 9500 Pa s at P1, P2 and P3, which are the
+numbers of Amaro Jr et al. 2023, Table 2, so the measure is the same.
+
+| cells | step | impulse P1, P2, P3, difference from the experiment | P4 | P5 to P8 (top of the box) | depth RMS H1 to H4, mm | wall, with a read-back 100 times a second (50 in the first row) |
+|---|---|---|---|---|---|---|
+| 128x40x40, 25.2 mm | 1/240 s | +5.6%, -1.0%, -15.7% | -55% | -13%, +226%, +61%, +25% | 27, 40, 55, 19 | 12 s |
+| 256x80x80, 12.6 mm, 1.64 million | 1/480 s | +11.6%, +9.3%, +0.2% | -16% | -1%, +61%, +18%, +19% | 32, 35, 58, 30 | 150 s |
+| 256x80x80 | 1/960 s | +38%, +51%, +45% | +42% | +173%, +113%, +170%, +203% | 55, 38, 78, 23 | 274 s |
+
+- At 1/480 s the impulses at P1, P2 and P3 are within 12% of the
+  experiment in 150 s on a laptop GPU on battery. The published particle
+  results at 1.6 million particles are 5.6 to 10.7% in 2 days 14 hours on
+  20 cores, and 7.5 to 55% in 4 hours on a Tesla K40m.
+- **That row is not a result to rank, because the pressure does not
+  converge in the step.** At 1/960 s every sensor reads about 1000 Pa more.
+  The same shows without the box: the mean pressure on the floor between 3
+  and 6 s of this collapse, less the weight of the mean depth above it, is
+  0 to +190 Pa at 1/240 s, +180 to +570 at 1/480, +1200 to +1700 at
+  1/960 and -1700 to -3500 at 1/1920 (128×40×40, six positions, 30
+  samples). The last commit has +190 to +710 Pa at 1/960 s. More pressure
+  cycles (2, 4, 8) and switching off the return of lost volume do not
+  change it. The cause is not found. At the page's steps (1/60 to 1/120 s)
+  the 1/240 s row is the nearest measurement.
+- The depths are named as the columns of the experiment's spreadsheet,
+  where the water reaches H1 first and H3 last. The figure of the test's
+  document numbers the three probes in the tank the other way round; with
+  that order the run's first probe would fill 1 s before the measured one.
+  The probe behind the box (H3) fills at the measured time (0.012 m mean
+  between 0.5 and 1 s in both) and then more slowly than measured (0.13
+  against 0.25 m between 1 and 1.5 s).
+
+**Cost.** On 128×64×64 with a bobbing ball the step takes 7.9 ms against
+7.55 ms at the last commit, and 8.4 to 8.5 against 7.8 ms in a drag
+(`tools/f-step.js`, alternating runs, on battery). 0.10 ms of that is the
+table: its first level is summed inside the projection pass, where the
+values are at hand (0.04 ms), because a pass of its own that read the two
+full-size textures back took 0.17 ms. The rest is the criterion of 0.12%:
+after a 1 s drag 22 500 cells of open air are in the pressure system
+against 8 500 with the threshold of 2%, and each costs the passes of the
+solve the same as a cell at the surface.
+
 ## Limits
 
 - Features smaller than two cells (3.8 cm on the low grid) are not drawn, so
   small bubbles and spray are missing on low and appear on high.
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
+- The pressure depends on the time step where the flow is violent: its mean
+  on the floor after a dam break is within 190 Pa of the weight above at
+  1/240 s and 1200 to 1700 Pa over it at 1/960 s (see SPHERIC Test 2
+  above). The cause is not found, and the pressure impulses of that
+  benchmark cannot be ranked until it is.
+- A film thinner than a cell still gains 15% of the column's energy in the
+  film test (see the dam break above).
+- The only solids are the tank and one body: the ball, or a fixed box in
+  its place.
 - A sphere of exactly the water's density sinks at 0.004 m/s² on the low
   grid, 0.002 on medium and 0.001 on high: the sphere's volume as its cut
   cells sum it is 0.06% below the exact one at 3.5 cells radius and 0.01% at
