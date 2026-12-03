@@ -305,7 +305,7 @@ fn carried(c: vec3i) -> vec4f {
 const thincWgsl = (g, dir, first, last, clampPhi = true) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> vel: array<f32>;   // the component along DIR
 @group(0) @binding(1) var<storage, read> src: array<f32>;
-@group(0) @binding(2) var<storage, read_write> flag: array<f32>;
+@group(0) @binding(2) var<storage, ${first ? 'read_write' : 'read'}> flag: array<u32>;   // one bit per cell, 4 cells along x per word
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(4) var<storage, read> sub: array<f32>;   // [0]: cells per unit of velocity in one sub-step, [1]: sub-steps
 @group(0) @binding(5) var<uniform> which: vec4f;            // x: the index of this sub-step
@@ -314,17 +314,23 @@ const DIR = ${dir};
 const E = vec3i(${dir === 0 ? 1 : 0}, ${dir === 1 ? 1 : 0}, ${dir === 2 ? 1 : 0});
 const EPS = 1e-4;
 
+${first ? 'fn on(c: vec3i, f: f32) -> bool { let kd = kindOf(c); return f >= 0.5 && (kd == 1u || kd == 2u); }' : ''}
+const ST = ${[1, g.nx, g.nx * g.ny][dir]};   // index step along DIR
+const ND = ${[g.nx, g.ny, g.nz][dir]};       // cells along DIR
 fn phiC(c: vec3i) -> f32 { return src[idx(clamp(c, vec3i(0), IDIMS - 1))]; }
-fn phi0(c: vec3i) -> f32 { if (!inside(c)) { return 0.0; } return src[idx(c)]; }
+fn pure(f: f32) -> bool { return f < EPS || f > 1.0 - EPS; }
 fn lncosh(z: f32) -> f32 { let a = abs(z); return a + log(1.0 + exp(-2.0 * a)) - 0.6931472; }
 
-// Water volume that leaves cell u when a fraction s of its width is swept out
-// through its upper (plus) or lower face along DIR.
-fn part(u: vec3i, s: f32, plus: bool) -> f32 {
-  if (s <= 0.0 || !inside(u)) { return 0.0; }
-  let f = src[idx(u)];
-  let fm = phiC(u - E); let fp = phiC(u + E);
+// The cells along DIR are addressed by index j and position q along DIR; cu
+// is a cell on the same line (its position along DIR is not used).
+// Water volume that leaves cell (j, q) when a fraction s of its width is
+// swept out through its upper (plus) or lower face along DIR.
+fn part(j: i32, q: i32, cu: vec3i, s: f32, plus: bool) -> f32 {
+  if (s <= 0.0 || q < 0 || q >= ND) { return 0.0; }
+  let f = src[j];
+  let fm = src[select(j, j - ST, q > 0)]; let fp = src[select(j, j + ST, q < ND - 1)];
   if (f < EPS || f > 1.0 - EPS || (fp - f) * (f - fm) <= 0.0) { return f * s; }
+  var u = cu; u[DIR] = q;
   let n = vec3f(phiC(u + vec3i(1, 0, 0)) - phiC(u - vec3i(1, 0, 0)), phiC(u + vec3i(0, 1, 0)) - phiC(u - vec3i(0, 1, 0)), phiC(u + vec3i(0, 0, 1)) - phiC(u - vec3i(0, 0, 1)));
   let bt = 2.3 * abs(n[DIR]) / max(length(n), 1e-12) + 0.01;
   let gam = sign(fp - fm);
@@ -335,22 +341,23 @@ fn part(u: vec3i, s: f32, plus: bool) -> f32 {
   else { v = 0.5 * (s + gam / bt * (lncosh(bt * (s - xt)) - lncosh(bt * xt))); }
   return clamp(v, max(0.0, f - (1.0 - s)), min(s, f));
 }
-fn courant(c: vec3i) -> f32 {
-  if (c[DIR] <= 0 || c[DIR] >= IDIMS[DIR]) { return 0.0; }
-  return clamp(vel[idx(c)] * sub[0], -2.9, 2.9);
+// Cells crossed in this sub-step at the lower face of cell (j, q).
+fn courant(j: i32, q: i32) -> f32 {
+  if (q <= 0 || q >= ND) { return 0.0; }
+  return clamp(vel[j] * sub[0], -2.9, 2.9);
 }
-// Signed water volume crossing the lower face of cell c, in cell volumes.
-fn flux(c: vec3i) -> f32 {
-  let cn = courant(c);
+// Signed water volume crossing the lower face of cell (j, q), in cell
+// volumes, for the Courant number cn of that face.
+fn flux(j0: i32, q0: i32, cu: vec3i, cn: f32) -> f32 {
   var acc = 0.0;
   if (cn > 0.0) {
-    let n = i32(floor(cn)); var u = c - E;
-    for (var m = 0; m < n; m++) { acc += phi0(u); u -= E; }
-    return acc + part(u, cn - f32(n), true);
+    let n = i32(floor(cn)); var j = j0 - ST; var q = q0 - 1;
+    for (var m = 0; m < n; m++) { if (q >= 0) { acc += src[j]; } j -= ST; q--; }
+    return acc + part(j, q, cu, cn - f32(n), true);
   }
-  let a = -cn; let n = i32(floor(a)); var u = c;
-  for (var m = 0; m < n; m++) { acc += phi0(u); u += E; }
-  return -(acc + part(u, a - f32(n), false));
+  let a = -cn; let n = i32(floor(a)); var j = j0; var q = q0;
+  for (var m = 0; m < n; m++) { if (q < ND) { acc += src[j]; } j += ST; q++; }
+  return -(acc + part(j, q, cu, a - f32(n), false));
 }
 ` + CELL + /* wgsl */ `
   // A sub-step this step does not need does nothing: the volume fraction is
@@ -360,9 +367,28 @@ fn flux(c: vec3i) -> f32 {
   // The compression term uses one indicator for all three passes of a step,
   // so the three terms sum to (indicator * div u), which is zero in the cells
   // the pressure solve covered. It is off elsewhere, so volume is conserved.
+  // It is one bit. The first pass stores it for the two later ones, four
+  // cells along x to a word: a word is one row of a workgroup, and the first
+  // thread of the row writes it whole, so no atomic operation is needed.
+  let wi = (c.x >> 2u) + ${g.nx / 4} * (c.y + ${g.ny} * c.z);
   var ind: f32;
-  ${first ? 'let kd = kindOf(c); ind = step(0.5, f0) * f32(kd == 1u || kd == 2u); flag[i] = ind;' : 'ind = flag[i];'}
-  var f = f0 + flux(c) - flux(c + E) + ind * (courant(c + E) - courant(c));
+  ${first ? `ind = f32(on(c, f0));
+  if ((c.x & 3) == 0) {
+    var bits = u32(ind);
+    for (var k = 1; k < 4; k++) { let q = c + vec3i(k, 0, 0); if (q.x < IDIMS.x && on(q, src[i + k])) { bits |= 1u << u32(k); } }
+    flag[wi] = bits;
+  }` : 'ind = f32((flag[wi] >> u32(c.x & 3)) & 1u);'}
+  let q = c[DIR]; let cl = courant(i, q); let ch = courant(i + ST, q + 1);
+  // Most cells are far from the interface: the cell and its two neighbours
+  // along DIR hold water or air alone and the faces move under one cell. The
+  // fluxes are then the donor's fraction times the Courant number, the same
+  // numbers flux() returns, without its loops and calls.
+  let fm = src[select(i, i - ST, q > 0)]; let fp = src[select(i, i + ST, q < ND - 1)];
+  var fl = 0.0; var fh = 0.0;
+  if (abs(cl) < 1.0 && abs(ch) < 1.0 && pure(fm) && pure(f0) && pure(fp)) {
+    fl = select(f0, fm, cl > 0.0) * cl; fh = select(fp, f0, ch > 0.0) * ch;
+  } else { fl = flux(i, q, c, cl); fh = flux(i + ST, q + 1, c, ch); }
+  var f = f0 + fl - fh + ind * (ch - cl);
   ${last && clampPhi ? 'f = clamp(f, 0.0, 1.0);' : ''}
   dst[i] = f;
 }
@@ -805,7 +831,7 @@ const updateWgsl = (g, mode) => {
 }
 `;
 };
-const smoothFineWgsl = (g, color, first) => head(g) + /* wgsl */ `
+const smoothFineWgsl = (g, color, first, w = 1) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
 @group(0) @binding(1) var<storage, read> f: array<f32>;
 @group(0) @binding(2) var<storage, read_write> u: array<f32>;
@@ -823,7 +849,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (kd == 0u || kd == 3u) { ${first ? 'u[i] = 0.0; ' : ''}return; }
 ` + STENCIL('u', true) + /* wgsl */ `
   // The first sweep of a cycle on colour 0 has zeros for neighbours.
-  if (dg > 0.0) { u[i] = (f[i]${first && color === 0 ? '' : ' + nbs'}) / dg; }${first ? ' else { u[i] = 0.0; }' : ''}
+  if (dg > 0.0) {
+    let gs = (f[i]${first && color === 0 ? '' : ' + nbs'}) / dg;
+    u[i] = ${w === 1 ? 'gs' : first ? `${fl(w)} * gs` : `u[i] + ${fl(w)} * (gs - u[i])`};
+  }${first ? ' else { u[i] = 0.0; }' : ''}
 }
 `;
 
@@ -1051,7 +1080,7 @@ const diagWgsl = (L) => /* wgsl */ `
   if (inv.x == 0.0 && inv.y == 0.0) { K[ci] = 0u; }
 }
 `;
-const smoothCoarseWgsl = (L, color) => /* wgsl */ `
+const smoothCoarseWgsl = (L, color, w = 1) => /* wgsl */ `
 @group(0) @binding(0) var<storage, read> C: array<vec4f>;
 @group(0) @binding(1) var<storage, read> D: array<vec4f>;
 @group(0) @binding(2) var<storage, read> f: array<f32>;
@@ -1071,13 +1100,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let o = i + VHALF * ${1 - 2 * color}; let q = c.x & 1;
   if (kd == 1u) {
     let nb = plainNb(c, o, q);
-    x[i] = (f[i] + WL * nb.y) / (WL * nb.x);
+    let gs = (f[i] + WL * nb.y) / (WL * nb.x);
+    x[i] = ${w === 1 ? 'gs' : `x[i] + ${fl(w)} * (gs - x[i])`};
     return;
   }
   let inv = D[2 * ci + 1];
   let rr = vec2f(f[VAIR + i], f[i]) + offd(c, ci, o, q);
-  x[VAIR + i] = inv.x * rr.x + inv.z * rr.y;
-  x[i] = inv.z * rr.x + inv.y * rr.y;
+  let ga = inv.x * rr.x + inv.z * rr.y; let gw = inv.z * rr.x + inv.y * rr.y;
+  x[VAIR + i] = ${w === 1 ? 'ga' : `x[VAIR + i] + ${fl(w)} * (ga - x[VAIR + i])`};
+  x[i] = ${w === 1 ? 'gw' : `x[i] + ${fl(w)} * (gw - x[i])`};
 }
 `;
 const restrictFineWgsl = (g, L) => head(g) + /* wgsl */ `
@@ -1149,12 +1180,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   ${vec(L).set('xc', 'pi', 'vec2f(0.0)')}
 }
 `;
-const prolongFineWgsl = (g, L) => head(g) + /* wgsl */ `
+// With a post sweep the cells of colour 1 are left out: that sweep comes
+// first, takes its values from the neighbours alone and overwrites them.
+const prolongFineWgsl = (g, L, half) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
 @group(0) @binding(1) var<storage, read> xc: ${vec(L).type};
 @group(0) @binding(2) var<storage, read_write> u: array<f32>;
 @group(0) @binding(3) var<storage, read> kind: array<u32>;
-` + KIND(g) + SCELL + /* wgsl */ `
+` + KIND(g) + (half ? /* wgsl */ `
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sg = vec3i(gid);
+  if (sg.x >= HX || sg.y >= IDIMS.y || sg.z >= IDIMS.z) { return; }
+  let c = vec3i(2 * sg.x + ((sg.y + sg.z) & 1), sg.y, sg.z);
+  let i = sg.x + HX * (sg.y + IDIMS.y * sg.z);
+` : SCELL) + /* wgsl */ `
   let kd = kindPre(c);
   if (kd == 0u || kd == 3u) { return; }
   var cl = 1;
@@ -1502,7 +1542,7 @@ export class Fluid {
       nx: 64, ny: 32, nz: 32, lx: 1.2, depth: 0.36,
       dt: 1 / 120, g: 9.81, rhoW: 998, rhoA: 1.2,
       thinc: 2, cycles: 2, pre: 2, post: 2, cgIters: 4, cgThreads: 64, bottomCells: 260, near: 1.1, volGain: 1, fieldCentre: 6,
-      autoThinc: false, maxThinc: 6, cfl: 2.9, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
+      autoThinc: false, maxThinc: 6, cfl: 2.9, omega: 1, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
     };
     this.device = device;
     const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx, cfl: o.cfl, near: o.near };
@@ -1525,7 +1565,7 @@ export class Fluid {
     this.subBuf = buf(16);
     this.whichBuf = Array.from({ length: o.maxThinc }, (_, m) => { const b = buf(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST); device.queue.writeBuffer(b, 0, new Float32Array([m, 0, 0, 0])); return b; });
     this.dispatched = 1;
-    this.flag = buf(n * 4);
+    this.flag = buf(n);
     const words = (g.nx / 32) * g.ny * g.nz;
     this.open = buf(words * 4); this.air = buf(words * 4);
     this.coef = buf(n * 16);
@@ -1674,8 +1714,13 @@ export class Fluid {
     // The jobs of the fine level that hold z come twice: for z in this.z, and
     // (J.alt) in this.d, where the second iteration of a step of two puts it.
     const zs = [this.z, this.d];
-    const [sf, sf2] = zs.map((z) => [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, true), 'smooth0-first-' + col), [this.coef, this.r, z, this.kind, P], half)));
-    const [s0, s02] = zs.map((z) => [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, false), 'smooth0-' + col), [this.coef, this.r, z, this.kind, P], half)));
+    // [colour 0, colour 1, colour 1 without over-relaxation]: the sweep next to
+    // the coarse grid leaves a zero residual in the cells of colour 1. With
+    // omega 1 the last two are one job.
+    const three = (make) => W === 1 ? [make(0, 1), make(1, 1)].flatMap((j, n) => n ? [j, j] : [j]) : [make(0, W), make(1, W), make(1, 1)];
+    const W = o.omega;
+    const fine = (z, first) => three((col, w) => job(this.#pipe(smoothFineWgsl(g, col, first, w), `smooth0-${first ? 'first-' : ''}${col}`), [this.coef, this.r, z, this.kind, P], half));
+    const [sf, sf2] = zs.map((z) => fine(z, true)), [s0, s02] = zs.map((z) => fine(z, false));
     J.smoothFirst = sf; J.smooth0 = s0; J.alt = { smoothFirst: sf2, smooth0: s02 };
     const cc = (L) => [Math.ceil(L.nx / 4), Math.ceil(L.ny / 4), Math.ceil(L.nz / 4)];
     lv.forEach((L, k) => {
@@ -1684,12 +1729,12 @@ export class Fluid {
         : job(this.#pipe(buildNWgsl(Lf, L), 'build' + (k + 1)), [Lf.C, L.C, Lf.K, L.K], cc(L));
       L.diag = job(this.#pipe(diagWgsl(L), 'diag' + (k + 1)), [L.C, L.D, L.K], cc(L));
       if (k === 0) [, J.alt.restrict] = zs.map((z) => job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.r, z, L.f, L.x, this.kind, P], cc(L)));
-      if (k === 0) [, J.alt.prolong] = zs.map((z) => job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, z, this.kind], cells));
+      if (k === 0) [, J.alt.prolong] = zs.map((z) => job(this.#pipe(prolongFineWgsl(g, L, o.post > 0), 'prolong0'), [this.coef, L.x, z, this.kind], o.post > 0 ? half : cells));
       L.restrict = k === 0 ? job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.r, this.z, L.f, L.x, this.kind, P], cc(L))
         : job(this.#pipe(restrictCoarseWgsl(Lf, L), 'restrict' + k), [Lf.C, Lf.D, Lf.f, Lf.x, L.f, L.x, Lf.K], cc(L));
-      L.prolong = k === 0 ? job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, this.z, this.kind], cells)
+      L.prolong = k === 0 ? job(this.#pipe(prolongFineWgsl(g, L, o.post > 0), 'prolong0'), [this.coef, L.x, this.z, this.kind], o.post > 0 ? half : cells)
         : job(this.#pipe(prolongCoarseWgsl(Lf, L), 'prolong' + k), [L.x, Lf.x, Lf.K], cc(Lf));
-      if (k < lv.length - 1) L.smooth = [0, 1].map((col) => job(this.#pipe(smoothCoarseWgsl(L, col), `smooth${k + 1}-${col}`), [L.C, L.D, L.f, L.x, L.K], [Math.ceil(L.nx / 8), Math.ceil(L.ny / 4), Math.ceil(L.nz / 4)]));
+      if (k < lv.length - 1) L.smooth = three((col, w) => job(this.#pipe(smoothCoarseWgsl(L, col, w), `smooth${k + 1}-${col}`), [L.C, L.D, L.f, L.x, L.K], [Math.ceil(L.nx / 8), Math.ceil(L.ny / 4), Math.ceil(L.nz / 4)]));
       else L.cg = job(this.#pipe(cgWgsl(L, o.cgIters, o.cgThreads), 'cg'), [L.C, L.D, L.f, L.x, L.S], [1, 1, 1]);
     });
 
@@ -1844,14 +1889,15 @@ export class Fluid {
     const next = lv[k + 1];
     // The restriction relies on the last pass before it being colour 1.
     const pre = k < 0 ? o.pre : o.preC ?? o.pre, post = k < 0 ? o.post : o.postC ?? o.post;
-    for (let s = 0; s < Math.max(1, pre); s++) {
+    const n = Math.max(1, pre);
+    for (let s = 0; s < n; s++) {
       const a = k < 0 && s === 0 ? J.smoothFirst : sm;
-      this.runJob(pass, a[0]); this.runJob(pass, a[1]);
+      this.runJob(pass, a[0]); this.runJob(pass, a[s === n - 1 ? 2 : 1]);
     }
     this.runJob(pass, k < 0 && alt ? J.restrict : next.restrict);
     if (next.cg) this.runJob(pass, next.cg); else this.vcycle(pass, k + 1);
     this.runJob(pass, k < 0 && alt ? J.prolong : next.prolong);
-    for (let s = 0; s < post; s++) { this.runJob(pass, sm[1]); this.runJob(pass, sm[0]); }
+    for (let s = 0; s < post; s++) { this.runJob(pass, sm[s === 0 ? 2 : 1]); this.runJob(pass, sm[0]); }
   }
   // Residual of the last pressure, r = b - S x.
   residual(pass) {

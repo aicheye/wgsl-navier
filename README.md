@@ -238,7 +238,7 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 | --- | --- | --- | --- |
 | low | 64×32×32 | 1.88 cm | 1.5 ms |
 | medium | 96×48×48 | 1.25 cm | 2.8 ms |
-| high | 128×64×64 | 0.94 cm | 5.6 ms |
+| high | 128×64×64 | 0.94 cm | 5.5 ms |
 | ultra | 160×80×80 | 0.75 cm | 10.1 ms |
 
 Those are steps of 1/120 s with two transport sub-steps in still water,
@@ -275,6 +275,36 @@ cells that hold exactly no water would save little: 22% of the 4×4×4
 blocks at rest and 1% after 4 s of drag, when spray has left a trace in
 nearly every block of air, and no block is exactly full
 (`tools/f-blocks.js`).
+
+A further round, again with every printed digit of `tools/f-sum.js`
+unchanged (old and new in turn, ms per step of 1/60 s):
+
+| | 128×64×64 before | after | 160×80×80 before | after |
+|---|---|---|---|---|
+| still water | 5.4 | 5.2 | 9.8 | 9.5 |
+| 3 s drag, median step | 7.1 | 6.6 | 13.5 | 12.8 |
+| 3 s drag, slowest step | 8.1 | 7.4 | 14.3 | 13.5 |
+
+The volume transport went from 0.51 to 0.43 ms per sub-step. Its passes
+address the cells along the transport direction by index instead of by
+clamped coordinates. A cell whose two neighbours along that direction, like
+itself, hold water or air alone, with both faces moving under one cell,
+takes its two fluxes as the donor's fraction times the Courant number,
+which is what the general flux function returns for it after its loops. The
+indicator of the first pass is stored as one bit per cell, four cells of a
+row to a word that one thread writes, instead of a float per cell. The
+prolongation to the fine grid writes the cells of colour 0 only (0.08 to
+0.04 ms per cycle): the sweep after it is on colour 1 and overwrites those
+cells from their neighbours.
+
+Over-relaxed red-black sweeps were measured and not taken
+(`tools/f-conv.js --VSW=1.15,1.2`, the sweep before the restriction and the
+one after the prolongation left plain so that the cycle stays symmetric and
+the residual in colour 1 stays zero). With a factor of 1.15 the residual
+after two iterations on one system is 0.0046 of its start against 0.0073
+after 3 s of drag, and 0.044 against 0.047 after 5 s, where the residual is
+largest. The sweep then reads the value it replaces, and the step takes
+0.15 ms longer.
 
 A drag fills the water with cells that hold some air: after 4 s of it half
 of the water cells are still plain, and after 6 s of rest about one in seven

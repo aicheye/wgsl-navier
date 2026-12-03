@@ -5,7 +5,7 @@
 // --NEAR=factor within which the preconditioner takes a face as water's (1: only exact ones)
 const { Fluid, QUALITY_GRIDS, device, run, print, flags } = ctx;
 const q = flags.Q || 'medium';
-const sim = new Fluid(device, { ...QUALITY_GRIDS[q], nBodies: 1, maxRadius: 0.065, dt: 1 / +(flags.DT || 120), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.NEAR ? { near: +flags.NEAR } : {}) });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[q], nBodies: 1, maxRadius: 0.065, dt: 1 / +(flags.DT || 120), ...(flags.W ? { omega: +flags.W } : {}), ...(flags.CG ? { cgIters: +flags.CG } : {}), ...(flags.BOT ? { bottomCells: +flags.BOT } : {}), ...(flags.NEAR ? { near: +flags.NEAR } : {}) });
 const [LX, , LZ] = sim.size, g = sim.grid;
 sim.setBody(0, { pos: [LX / 2, 0.46, LZ / 2], radius: 0.065, density: +(flags.DENS || 500) }); sim.setControl(0, {});
 await run(sim, 60);
@@ -32,17 +32,20 @@ const norms = (r) => {
 const K = +(flags.K || 4);
 // --VS=factor: a second solver with that NEAR takes the same system (volume
 // fraction, ball, velocity and pressure after prepare) and is measured too.
-const sims = [[sim, 'NEAR ' + sim.opts.near]];
-if (flags.VS) {
-  const B = new Fluid(device, { ...sim.opts, near: +flags.VS });
+// --VSW=a,b: the same for solvers with those over-relaxation factors.
+const sims = [[sim, `NEAR ${sim.opts.near} W ${sim.opts.omega ?? 1}`]];
+const twin = async (over) => {
+  const B = new Fluid(device, { ...sim.opts, ...over });
   B.bodies.set(sim.bodies); B.ctl.set(sim.ctl); B.volTarget = sim.volTarget; B.dispatched = sim.dispatched; B.writeParams();
   const copy = (a, b) => { const enc = device.createCommandEncoder(); enc.copyBufferToBuffer(a, 0, b, 0, a.size); device.queue.submit([enc.finish()]); };
   copy(sim.phi[sim.phiCur], B.phi[0]); copy(sim.bodyBuf, B.bodyBuf);
   await submit((pass) => { for (const j of B.jobs.flood[0]) B.runJob(pass, j); B.runJob(pass, B.jobs.coef[0]); for (const L of B.levels) B.runJob(pass, L.build); for (const L of B.levels) B.runJob(pass, L.diag); });
   for (let d = 0; d < 3; d++) copy(sim.vel[d], B.vel[d]);
   copy(sim.p, B.p); copy(sim.volBuf, B.volBuf);   // the flood passes count the volume again
-  sims.push([B, 'NEAR ' + B.opts.near]);
-}
+  sims.push([B, `NEAR ${B.opts.near} W ${B.opts.omega ?? 1}`]);
+};
+if (flags.VS) await twin({ near: +flags.VS });
+for (const w of (flags.VSW || '').split(',').filter(Boolean)) await twin({ omega: +w });
 print(q, `${g.nx}x${g.ny}x${g.nz}`, 'dt 1/' + Math.round(1 / sim.opts.dt), 'levels', sim.levels.length);
 // A schedule is pre:post, or pre:post:preC:postC with other sweep counts on the coarse levels.
 for (const [sim, name] of sims) for (const [pre, post, preC, postC] of (flags.V || '2:2,1:1,2:1,1:2').split(',').map((v) => v.split(':').map(Number))) {
