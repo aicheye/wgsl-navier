@@ -725,12 +725,115 @@ The sphere should move only vertically. It drifts sideways by less than
 1 mm in the first 3 s on the two smaller drops (2.4 mm on the largest) and
 by up to 12 mm after 6.2 s on the smallest.
 
+## The standard benchmark: a dam break
+
+The heave decay above is a record of eleven models with their computing
+effort, but it is used mostly for wave energy converters (OpenAlex lists
+34 works that cite it). The case most free-surface codes are checked on is the dam break: a
+column of water at rest behind a gate collapses on a dry floor. Three
+versions with public data, by how widely they are used:
+
+- SPHERIC Test 2 (Kleefsman et al. 2005, the MARIN tank with a box on the
+  floor; https://www.spheric-sph.org/tests/test-02). It is also the timing
+  case of GPU particle codes, and one paper tabulates error and run time
+  together (Amaro Jr et al. 2023, arXiv 2306.01959, Tables 1 and 2, 1.6
+  million particles: pressure impulse at three sensors within 5.6 to 10.7%
+  of the measured one in 2 days 14 hours on a 20-core Xeon, or within 7.5
+  to 55% in 4 hours on a Tesla K40m).
+  **This solver cannot run it: its only solids are the tank and one
+  sphere, and the case needs a fixed box.**
+- Lobovský et al. 2014 (J. Fluids Struct. 48, 407; arXiv 1308.0115; data
+  at https://canal.etsin.upm.es/papers/lobovskyetaljfs2014/). A tank of
+  1610 x 600 x 150 mm, water 300 mm deep behind a gate 600 mm from the end
+  wall, 100 repeats. It fits this solver without change.
+- Martin and Moyce 1952 (Phil. Trans. R. Soc. A 244, 312): position of the
+  front of a column twice as tall as it is long, read from the paper's
+  Figure 3 in PySPH's `db_exp_data.py`.
+
+`tools/f-dambreak.js` runs the collapse, `tools/lobovsky-score.mjs` and
+`tools/dambreak-score.mjs` score it. The page and the solver are unchanged.
+
+Lobovský, 0 < t sqrt(g/H) < 6. Levels: RMS difference from the mean of the
+experiment's two repeats at the four probes, in % of H (the two repeats
+differ by 0.9, 0.5 and 2.4 at H2, H3 and H4). Front: RMS difference of its
+position. P1: the pressure 3 mm above the floor on the end wall, RMS
+difference from the median of 100 repeats, and its peak (median peak
+2.66). The experiment's clock starts when the gate starts to move and the
+run has no gate. Wall time is for 1.45 s of flow on the Radeon 760M with a
+read-back every 0.1 s; the scores are from runs of the same settings read
+back 240 times a second.
+
+| cells | step | levels H1, H2, H3, H4 | all | front | P1 RMS, peak | wall |
+|---|---|---|---|---|---|---|
+| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.9, 3.2, 4.2 | 3.1 | 0.27 H | 0.54, 2.9 | 1.6 s |
+| | 1/480 s | 2.0, 2.2, 2.0, 5.0 | 3.1 | 0.09 H | 0.46, 3.6 | 2.4 s |
+| | 1/960 s | 2.0, 2.1, 2.0, 5.3 | 3.2 | 0.07 H | 0.36, 5.2 | 4.5 s |
+| | 1/1920 s | 2.0, 2.0, 2.1, 3.9 | 2.6 | 0.14 H | 0.59, 12.8 | |
+| 352x160x32, 4.6 mm | 1/480 s | 1.8, 2.7, 2.7, 3.7 | 2.8 | 0.21 H | 0.53, 3.1 | 14.2 s |
+| | 1/960 s | 2.0, 2.2, 1.9, 5.9 | 3.5 | 0.07 H | 0.46, 4.8 | 24.5 s |
+| | 1/1920 s | 2.0, 2.0, 2.1, 4.5 | 2.9 | 0.07 H | 0.40, 4.4 | |
+| | 1/3840 s | 1.8, 1.9, 2.0, 3.7 | 2.5 | 0.14 H | 0.27, 3.2 | |
+
+- The water levels are within 2.5 to 3.5% of H at every setting. The
+  coarsest run computes 1.45 s of flow in 1.6 s.
+- The pressure is inside the experiment's 2.5% to 97.5% band 57 to 77% of
+  the time, and its peak changes from 2.9 to 12.8 with the step.
+- No ranking against other codes follows from the record. The one table
+  of computing time for this case (Zhang, Rezavand and Hu 2019,
+  arXiv 1905.12302, Table 1: 583 s, 10 408 s and 187 314 s of CPU time on
+  a Xeon L5520 for 64 560, 269 472 and 1 290 364 particles, 20, 40 and 80
+  across H) has no error numbers, and no paper found tabulates both.
+
+Martin and Moyce: front position Z = z/a at the 25 measured times, as RMS
+and mean of (run - measured), and the water's potential plus kinetic
+energy at t sqrt(2g/a) = 9.3 over its potential energy at the start. Until
+the water meets the end wall that sum is 1 without viscosity; the kinetic
+energy is summed from face velocities and reads up to 3% high. The cells
+crossed per step were measured at 20 cells per a and 1/480 s (at 0.2 s) and
+scaled for the other rows.
+
+| cells per a | step | cells the fastest face crosses per step | front RMS, mean | energy |
+|---|---|---|---|---|
+| 10 | 1/480 s | 0.58 | 0.66, -0.25 | 0.79 |
+| 10 | 1/960 s | 0.29 | 0.32, +0.23 | 0.96 |
+| 10 | 1/1920 s | 0.15 | 0.56, +0.50 | 1.01 |
+| 20 | 1/480 s | 1.16 | 1.40, -0.85 | 0.62 |
+| 20 | 1/960 s | 0.58 | 0.59, -0.20 | 0.81 |
+| 20 | 1/1920 s | 0.29 | 0.33, +0.26 | 0.95 |
+| 20 | 1/3840 s | 0.15 | 0.62, +0.55 | 1.03 |
+| 40 | 1/1920 s | 0.58 | 0.44, -0.07 | 0.84 |
+| 40 | 1/7680 s | 0.15 | 0.66, +0.59 | |
+
+- With small steps the front runs 0.5 to 0.6 a ahead of the measurement at
+  all three cell sizes. Computations without viscosity are known to lead
+  this experiment, so the smallest RMS, at a middle step, is two errors
+  cancelling and not the solver's accuracy.
+- The energy lost depends on how many cells the water crosses in a step and
+  not on the cell size: 16 to 21% at 0.58 cells, 4 to 5% at 0.29, none at
+  0.15, and 38% at 1.16. At 1.16 cells a step the front is a vertical wall
+  six cells tall whose velocity falls towards it (1.5 to 1.1 m/s), and the
+  faces more than one cell ahead of it hold no velocity. At 0.15 it is a
+  wedge whose velocity rises to the tip (1.56 to 1.76 m/s). Open air is not
+  in the pressure solve, and each of its faces takes the mean of its six
+  neighbours once a step, so the water's velocity reaches one cell further
+  into the air per step. Water that crosses more than a cell in a step
+  enters faces that hold none of it. This was observed, not yet confirmed
+  by changing it. It is the same dependence on the step as in the bob
+  check and in the largest heave drop.
+
 ## Limits
 
 - Features smaller than two cells (3.8 cm on the low grid) are not drawn, so
   small bubbles and spray are missing on low and appear on high.
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
+- Water that enters open air faster than one cell per step loses energy
+  (see the dam break above): 38% of it by the time a collapsing column has
+  run 10 column lengths at 1.16 cells per step. On 128×64×64 at 1/60 s one
+  cell per step is 0.56 m/s, so a fast splash on the page is damped by the
+  time step.
+- The solver has no fixed solid other than the tank, so the most used
+  dam-break case (SPHERIC Test 2, with a box) cannot be run.
 - A sphere of exactly the water's density sinks at 0.004 m/s² on the low
   grid, 0.002 on medium and 0.001 on high: the sphere's volume as its cut
   cells sum it is 0.06% below the exact one at 3.5 cells radius and 0.01% at
