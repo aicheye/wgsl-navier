@@ -181,39 +181,56 @@ fn q16(x: vec3f) -> vec3f { let fr = frexp(x); return ldexp(round(fr.fract * 204
 // density-weighted interpolation and adds the correction (CARRIED). The
 // corrected value is kept within the eight values the first look-up was
 // interpolated from, so no new extremum appears.
-const LOOKUP = /* wgsl */ `
+// Momentum and density of a face are read together and always as a pair, so
+// the two textures hold them side by side: pairA (x momentum, x density, y
+// momentum, y density) and pairB (z momentum, z density). A look-up of one
+// component is then one sample, where a texture of momentum and one of
+// density took two.
+const PAIRS = /* wgsl */ `
+// (momentum, density) of component d interpolated at texture coordinate tc.
+fn pairAt(tc: vec3f, d: i32) -> vec2f {
+  if (d == 2) { return textureSampleLevel(pairB, lin, tc, 0.0).xy; }
+  let s = textureSampleLevel(pairA, lin, tc, 0.0);
+  return select(s.xy, s.zw, d == 1);
+}
+// The same of texel t.
+fn pairOf(t: vec3i, d: i32) -> vec2f {
+  if (d == 2) { return textureLoad(pairB, t, 0).xy; }
+  let s = textureLoad(pairA, t, 0);
+  return select(s.xy, s.zw, d == 1);
+}
+`;
+const LOOKUP = PAIRS + /* wgsl */ `
 fn coord(q: vec3f, d: i32) -> vec3f { var off = vec3f(0.0); off[d] = 0.5; return (q + off) / DIMS; }
 // The face at the far wall is not stored: velocity falls to zero towards it.
 fn far(q: vec3f, d: i32) -> f32 { return clamp(DIMS[d] - q[d], 0.0, 1.0); }
 // Velocity component d at position q (in cells): momentum over density, both
 // interpolated on the staggered lattice of that component.
 fn comp(q: vec3f, d: i32) -> f32 {
-  let tc = coord(q, d);
-  let m = textureSampleLevel(momTex, lin, tc, 0.0)[d];
-  let r = textureSampleLevel(rhoTex, lin, tc, 0.0)[d];
-  return m / max(r, 1e-3) * far(q, d);
+  let s = pairAt(coord(q, d), d);
+  return s.x / max(s.y, 1e-3) * far(q, d);
 }
 fn velAt(q: vec3f) -> vec3f { return vec3f(comp(q, 0), comp(q, 1), comp(q, 2)); }
 `;
-// The first look-up, written to momHat and rhoHat for CARRIED.
+// The first look-up, written to hatA and hatB for CARRIED.
 const advectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var momTex: texture_3d<f32>;
-@group(0) @binding(2) var rhoTex: texture_3d<f32>;
+@group(0) @binding(1) var pairA: texture_3d<f32>;
+@group(0) @binding(2) var pairB: texture_3d<f32>;
 @group(0) @binding(3) var lin: sampler;
 @group(0) @binding(4) var<storage, read> kind: array<u32>;
 @group(0) @binding(5) var<storage, read> velX: array<f32>;
 @group(0) @binding(6) var<storage, read> velY: array<f32>;
 @group(0) @binding(7) var<storage, read> velZ: array<f32>;
-@group(0) @binding(8) var momHat: texture_storage_3d<rgba16float, write>;
-@group(0) @binding(9) var rhoHat: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(8) var hatA: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(9) var hatB: texture_storage_3d<rgba16float, write>;
 fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) { return velY[i]; } return velZ[i]; }
 ${KIND(g)}${Q16}${LOOKUP}
 ` + CELL + /* wgsl */ `
   let k = P.dt * INV_DX;
   // Momentum and density of the three faces. given: bit d is set when the
   // value of face d is not a look-up and gets no correction.
-  var mo = vec3f(0.0); var ro = textureLoad(rhoTex, c, 0).xyz; var given = 0u;
+  var mo = vec3f(0.0); var ro = vec3f(textureLoad(pairA, c, 0).yw, textureLoad(pairB, c, 0).y); var given = 0u;
   let pinned = kindOf(c) == 0u;
   for (var d = 0; d < 3; d++) {
     if (c[d] == 0) { given |= 1u << u32(d); continue; }
@@ -232,21 +249,30 @@ ${KIND(g)}${Q16}${LOOKUP}
     let v1 = velAt(q0);
     let v2 = velAt(clamp(q0 - 0.5 * k * v1, vec3f(0.0), DIMS));
     let qd = clamp(q0 - k * v2, vec3f(0.0), DIMS);
-    let tc = coord(qd, d);
-    mo[d] = textureSampleLevel(momTex, lin, tc, 0.0)[d] * far(qd, d);
-    ro[d] = textureSampleLevel(rhoTex, lin, tc, 0.0)[d];
+    let s = pairAt(coord(qd, d), d);
+    mo[d] = s.x * far(qd, d);
+    ro[d] = s.y;
   }
-  textureStore(momHat, c, vec4f(q16(mo), 0.0));
-  textureStore(rhoHat, c, vec4f(q16(ro), f32(given)));
+  // The same layout as pairA and pairB, with given beside the z pair.
+  let mq = q16(mo); let rq = q16(ro);
+  textureStore(hatA, c, vec4f(mq.x, rq.x, mq.y, rq.y));
+  textureStore(hatB, c, vec4f(mq.z, rq.z, f32(given), 0.0));
 }
 `;
 // The transported velocity at the faces of cell c with the correction.
-// The including shader declares P, momTex, rhoTex, momHat, rhoHat and lin.
+// The including shader declares P, pairA, pairB, hatA, hatB and lin.
 const CARRIED = LOOKUP + /* wgsl */ `
+fn hatAt(tc: vec3f, d: i32) -> vec2f {
+  if (d == 2) { return textureSampleLevel(hatB, lin, tc, 0.0).xy; }
+  let s = textureSampleLevel(hatA, lin, tc, 0.0);
+  return select(s.xy, s.zw, d == 1);
+}
 fn carried(c: vec3i) -> vec4f {
   let k = P.dt * INV_DX;
-  let mh = textureLoad(momHat, c, 0).xyz; let rg = textureLoad(rhoHat, c, 0); let given = u32(rg.w);
-  let m0 = textureLoad(momTex, c, 0).xyz; let r0 = textureLoad(rhoTex, c, 0).xyz;
+  let ha = textureLoad(hatA, c, 0); let hb = textureLoad(hatB, c, 0); let given = u32(hb.z);
+  let mh = vec3f(ha.xz, hb.x); let rg = vec3f(ha.yw, hb.y);
+  let a0 = textureLoad(pairA, c, 0); let b0 = textureLoad(pairB, c, 0);
+  let m0 = vec3f(a0.xz, b0.x); let r0 = vec3f(a0.yw, b0.y);
   var o = vec4f(0.0);
   for (var d = 0; d < 3; d++) {
     let first = mh[d] / max(rg[d], 1e-3);
@@ -257,15 +283,16 @@ fn carried(c: vec3i) -> vec4f {
     // when it is carried back from there.
     let w2 = velAt(clamp(q0 + 0.5 * k * v1, vec3f(0.0), DIMS));
     let qa = clamp(q0 + k * w2, vec3f(0.0), DIMS);
-    let ta = coord(qa, d);
-    let back = textureSampleLevel(momHat, lin, ta, 0.0)[d] / max(textureSampleLevel(rhoHat, lin, ta, 0.0)[d], 1e-3) * far(qa, d);
+    let hs = hatAt(coord(qa, d), d);
+    let back = hs.x / max(hs.y, 1e-3) * far(qa, d);
     // The eight values the first look-up was interpolated from.
     let v2 = velAt(clamp(q0 - 0.5 * k * v1, vec3f(0.0), DIMS));
     let base = vec3i(floor(coord(clamp(q0 - k * v2, vec3f(0.0), DIMS), d) * DIMS - 0.5));
     var lo = first; var hi = first;
     for (var e = 0; e < 8; e++) {
       let t = clamp(base + vec3i(e & 1, (e >> 1) & 1, e >> 2), vec3i(0), IDIMS - 1);
-      let v = textureLoad(momTex, t, 0)[d] / max(textureLoad(rhoTex, t, 0)[d], 1e-3);
+      let s = pairOf(t, d);
+      let v = s.x / max(s.y, 1e-3);
       lo = min(lo, v); hi = max(hi, v);
     }
     o[d] = clamp(first + 0.5 * (m0[d] / max(r0[d], 1e-3) - back), lo, hi);
@@ -473,10 +500,10 @@ const coefWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(8) var<storage, read_write> velZ: array<f32>;
 @group(0) @binding(9) var<storage, read_write> p: array<f32>;
 @group(0) @binding(10) var<storage, read_write> kind: array<atomic<u32>>;
-@group(0) @binding(11) var momTex: texture_3d<f32>;
-@group(0) @binding(12) var rhoTex: texture_3d<f32>;
-@group(0) @binding(13) var momHat: texture_3d<f32>;
-@group(0) @binding(14) var rhoHat: texture_3d<f32>;
+@group(0) @binding(11) var pairA: texture_3d<f32>;
+@group(0) @binding(12) var pairB: texture_3d<f32>;
+@group(0) @binding(13) var hatA: texture_3d<f32>;
+@group(0) @binding(14) var hatB: texture_3d<f32>;
 ${CARRIED}
 fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + ${g.ny} * c.z)] >> u32(c.x & 31)) & 1u) == 1u; }
 ` + NEARW(g) + BODY_AT + CELL + /* wgsl */ `
@@ -622,8 +649,8 @@ const projectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> p: array<f32>;
 @group(0) @binding(2) var<storage, read> phi: array<f32>;
 @group(0) @binding(3) var<storage, read_write> velX: array<f32>;
-@group(0) @binding(4) var momTex: texture_storage_3d<rgba16float, write>;
-@group(0) @binding(5) var rhoTex: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(4) var pairA: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(5) var pairB: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(6) var<storage, read_write> fastest: atomic<u32>;
 @group(0) @binding(7) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
 @group(0) @binding(8) var<storage, read_write> velY: array<f32>;
@@ -657,9 +684,9 @@ ${Q16}` + BODY_AT + CELL + /* wgsl */ `
   // 2.4e-4 of itself per step on average and the density of water (998 stored
   // as 997.5) by 5e-4. Both are rounded to nearest here, and the momentum is
   // made from the rounded density, so the ratio has no bias.
-  let rq = q16(rho);
-  textureStore(momTex, c, vec4f(q16(rq * uf), 0.0));
-  textureStore(rhoTex, c, vec4f(rq, 0.0));
+  let rq = q16(rho); let mq = q16(rq * uf);
+  textureStore(pairA, c, vec4f(mq.x, rq.x, mq.y, rq.y));
+  textureStore(pairB, c, vec4f(mq.z, rq.z, 0.0, 0.0));
 }
 `;
 
@@ -697,17 +724,13 @@ fn main(@builtin(local_invocation_index) t: u32) {
 
 // t = S z, and per workgroup the sums of r z, z t and z s (s = S d of the
 // last iteration), which give the step length and the next direction.
-const matvecWgsl = (g, wg) => head(g) + /* wgsl */ `
-@group(0) @binding(0) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(1) var<storage, read> z: array<f32>;
-@group(0) @binding(2) var<storage, read> r: array<f32>;
-@group(0) @binding(3) var<storage, read> s: array<f32>;
-@group(0) @binding(4) var<storage, read_write> t: array<f32>;
-@group(0) @binding(5) var<storage, read_write> part: array<vec4f>;
-@group(0) @binding(6) var<uniform> cgs: array<vec4f, 4>;
-@group(0) @binding(7) var<uniform> P: Params;
-@group(0) @binding(8) var<uniform> bodies: array<Body, ${MAX_BODIES}>;
-@group(0) @binding(9) var<storage, read> kind: array<u32>;
+// first: the first iteration of a step has no last direction, and s is not
+// read. keep: false when nothing reads t afterwards (the last iteration of
+// a step), and t is not stored.
+const matvecWgsl = (g, wg, first, keep = true) => head(g) + ['var<storage, read> coef: array<vec4f>', 'var<storage, read> z: array<f32>', 'var<storage, read> r: array<f32>',
+  'var<storage, read_write> part: array<vec4f>', 'var<uniform> cgs: array<vec4f, 4>', 'var<uniform> P: Params', `var<uniform> bodies: array<Body, ${MAX_BODIES}>`,
+  'var<storage, read> kind: array<u32>', ...(keep ? ['var<storage, read_write> t: array<f32>'] : []), ...(first ? [] : ['var<storage, read> s: array<f32>'])]
+  .map((v, k) => `@group(0) @binding(${k}) ${v};\n`).join('') + /* wgsl */ `
 var<workgroup> ws: array<vec3f, 64>;
 ` + KIND(g) + BODY_AT + GK + /* wgsl */ `
 @compute @workgroup_size(4, 4, 4)
@@ -717,11 +740,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_ind
   if (inside(c)) {
     let i = sidx(c);
     let kd = kindOf(c);
-    if (kd == 0u || kd == 3u) { t[i] = 0.0; } else {
+    if (kd == 0u || kd == 3u) { ${keep ? 't[i] = 0.0;' : ''} } else {
 ` + applyS('z') + /* wgsl */ `
       let zi = z[i];
-      t[i] = sv;
-      acc = vec3f(r[i] * zi, zi * sv, zi * s[i]);
+      ${keep ? 't[i] = sv;' : ''}
+      acc = vec3f(r[i] * zi, zi * sv, ${first ? '0.0' : 'zi * s[i]'});
     }
   }
   ws[li] = acc;
@@ -759,27 +782,29 @@ fn main(@builtin(local_invocation_index) t: u32) {
   cgs[1] = vec4f(alpha, beta, delta, a.x);
 }
 `;
-// d = z + beta d, s = t + beta s, x += alpha d, r -= alpha s. The last
-// iteration of a step only needs x.
-const updateWgsl = (g, last) => head(g) + /* wgsl */ `
-@group(0) @binding(0) var<uniform> cgs: array<vec4f, 4>;
-@group(0) @binding(1) var<storage, read> z: array<f32>;
-${last ? `@group(0) @binding(2) var<storage, read> d: array<f32>;
-@group(0) @binding(3) var<storage, read_write> x: array<f32>;` : `@group(0) @binding(2) var<storage, read> t: array<f32>;
-@group(0) @binding(3) var<storage, read_write> d: array<f32>;
-@group(0) @binding(4) var<storage, read_write> s: array<f32>;
-@group(0) @binding(5) var<storage, read_write> x: array<f32>;
-@group(0) @binding(6) var<storage, read_write> r: array<f32>;`}
-` + SCELL + /* wgsl */ `
+// d = z + beta d, s = t + beta s, x += alpha d, r -= alpha s, in the cells of
+// the system. Outside it z and t are zero and nothing reads d or s, so those
+// cells are left alone, which is 40% of the tank at rest. mode:
+//   'first'  beta is zero in the first iteration of a step: d = z, s = t
+//   'mid'    the general update
+//   'last'   the last iteration of a step only needs x
+//   'two'    the first iteration of a step of two. The second V cycle writes
+//            its z into another array, so this one's z and t stay as d and s
+//            and are not copied: x += alpha z, r -= alpha t.
+const updateWgsl = (g, mode) => {
+  const first = mode === 'first', last = mode === 'last', two = mode === 'two';
+  const vars = ['var<uniform> cgs: array<vec4f, 4>', 'var<storage, read> z: array<f32>', 'var<storage, read> kind: array<u32>', 'var<storage, read_write> x: array<f32>',
+    ...(two ? [] : [`var<storage, ${last ? 'read' : 'read_write'}> d: array<f32>`]),
+    ...(last ? [] : ['var<storage, read> t: array<f32>', 'var<storage, read_write> r: array<f32>']), ...(first || mode === 'mid' ? ['var<storage, read_write> s: array<f32>'] : [])];
+  return head(g) + vars.map((v, k) => `@group(0) @binding(${k}) ${v};\n`).join('') + KIND(g) + SCELL + /* wgsl */ `
+  let kd = kindOf(c);
+  if (kd == 0u || kd == 3u) { return; }
   let k = cgs[1];
-  let dn = z[i] + k.y * d[i];
-  ${last ? 'x[i] += k.x * dn;' : 'let sn = t[i] + k.y * s[i]; d[i] = dn; s[i] = sn; x[i] += k.x * dn; r[i] -= k.x * sn;'}
+  let dn = ${first || two ? 'z[i]' : 'z[i] + k.y * d[i]'};
+  ${last ? 'x[i] += k.x * dn;' : `let sn = ${first || two ? 't[i]' : 't[i] + k.y * s[i]'}; ${two ? '' : 'd[i] = dn; s[i] = sn; '}x[i] += k.x * dn; r[i] -= k.x * sn;`}
 }
 `;
-
-// ---- multigrid on A, the preconditioner ---------------------------------------
-// Red-black Gauss-Seidel on u for A u = f. A cycle starts from u = 0, so its
-// first two sweeps (first = true) do not read what the last cycle left in u.
+};
 const smoothFineWgsl = (g, color, first) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
 @group(0) @binding(1) var<storage, read> f: array<f32>;
@@ -1352,13 +1377,13 @@ fn partOf(u: vec3i, a: vec3f, b: vec3f) -> f32 {
 }
 `;
 const adoptVelWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
-@group(0) @binding(0) var momTex: texture_3d<f32>;
-@group(0) @binding(1) var rhoTex: texture_3d<f32>;
+@group(0) @binding(0) var pairA: texture_3d<f32>;
+@group(0) @binding(1) var pairB: texture_3d<f32>;
 @group(0) @binding(2) var lin: sampler;
 @group(0) @binding(3) var<storage, read_write> velX: array<f32>;
 @group(0) @binding(4) var<storage, read_write> velY: array<f32>;
 @group(0) @binding(5) var<storage, read_write> velZ: array<f32>;
-` + CELL + /* wgsl */ `
+` + PAIRS + CELL + /* wgsl */ `
   var o = vec3f(0.0);
   for (var d = 0; d < 3; d++) {
     if (c[d] == 0) { continue; }
@@ -1366,7 +1391,8 @@ const adoptVelWgsl = (g, s) => adoptHead(g, s) + /* wgsl */ `
     // source's texel for that face sits.
     var q = vec3f(c) + 0.5; q[d] -= 0.5;
     var tc = q / DIMS; tc[d] += 0.5 / f32(SN[d]);
-    o[d] = textureSampleLevel(momTex, lin, tc, 0.0)[d] / max(textureSampleLevel(rhoTex, lin, tc, 0.0)[d], 1e-3);
+    let s = pairAt(tc, d);
+    o[d] = s.x / max(s.y, 1e-3);
   }
   velX[i] = o.x; velY[i] = o.y; velZ[i] = o.z;
 }
@@ -1454,8 +1480,8 @@ export class Fluid {
       });
       res.push(t); return t;
     };
-    this.momTex = tex(); this.rhoTex = tex(); this.fieldTex = tex();
-    this.momHat = tex(); this.rhoHat = tex();
+    this.pairA = tex(); this.pairB = tex(); this.fieldTex = tex();
+    this.hatA = tex(); this.hatB = tex();
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
     // Coarse levels.
@@ -1526,14 +1552,14 @@ export class Fluid {
 
   #build() {
     const g = this.grid, o = this.opts, lv = this.levels;
-    const mom = this.momTex.createView(), rho = this.rhoTex.createView();
+    const pairs = [this.pairA.createView(), this.pairB.createView()];
     const P = this.paramBuf;
     const cells = this.groups;
     const job = (pipeline, entries, count) => ({ pipeline, group: this.#bind(pipeline, entries), count });
     const J = this.jobs = {};
 
-    const hats = [this.momHat.createView(), this.rhoHat.createView()];
-    J.advect = job(this.#pipe(advectWgsl(g), 'advect'), [P, mom, rho, this.sampler, this.kind, ...this.vel, ...hats], cells);
+    const hats = [this.hatA.createView(), this.hatB.createView()];
+    J.advect = job(this.#pipe(advectWgsl(g), 'advect'), [P, ...pairs, this.sampler, this.kind, ...this.vel, ...hats], cells);
 
     // THINC: order x y z on even steps and z y x on odd ones.
     const th = {};
@@ -1564,20 +1590,26 @@ export class Fluid {
 
     const pc = this.#pipe(coefWgsl(g), 'coef');
     const half = this.half;
-    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, mom, rho, ...hats], cells));
+    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, ...pairs, ...hats], cells));
     J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs, this.kind, this.vel[1], this.vel[2]], cells);
     const pp = this.#pipe(projectWgsl(g), 'project');
-    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], mom, rho, this.fastBuf, this.bodyBuf, this.vel[1], this.vel[2]], cells));
+    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], ...pairs, this.fastBuf, this.bodyBuf, this.vel[1], this.vel[2]], cells));
 
     // The multigrid cycle works on z with right-hand side r.
-    J.smoothFirst = [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, true), 'smooth0-first-' + col), [this.coef, this.r, this.z, this.kind, P], half));
-    J.smooth0 = [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, false), 'smooth0-' + col), [this.coef, this.r, this.z, this.kind, P], half));
+    // The jobs of the fine level that hold z come twice: for z in this.z, and
+    // (J.alt) in this.d, where the second iteration of a step of two puts it.
+    const zs = [this.z, this.d];
+    const [sf, sf2] = zs.map((z) => [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, true), 'smooth0-first-' + col), [this.coef, this.r, z, this.kind, P], half)));
+    const [s0, s02] = zs.map((z) => [0, 1].map((col) => job(this.#pipe(smoothFineWgsl(g, col, false), 'smooth0-' + col), [this.coef, this.r, z, this.kind, P], half)));
+    J.smoothFirst = sf; J.smooth0 = s0; J.alt = { smoothFirst: sf2, smooth0: s02 };
     const cc = (L) => [Math.ceil(L.nx / 4), Math.ceil(L.ny / 4), Math.ceil(L.nz / 4)];
     lv.forEach((L, k) => {
       const Lf = k === 0 ? null : lv[k - 1];
       L.build = k === 0 ? job(this.#pipe(build1Wgsl(g, L), 'build1'), [this.coef, L.C, this.kind, L.K], cc(L))
         : job(this.#pipe(buildNWgsl(Lf, L), 'build' + (k + 1)), [Lf.C, L.C, Lf.K, L.K], cc(L));
       L.diag = job(this.#pipe(diagWgsl(L), 'diag' + (k + 1)), [L.C, L.D, L.K], cc(L));
+      if (k === 0) [, J.alt.restrict] = zs.map((z) => job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.r, z, L.f, L.x, this.kind, P], cc(L)));
+      if (k === 0) [, J.alt.prolong] = zs.map((z) => job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, z, this.kind], cells));
       L.restrict = k === 0 ? job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.r, this.z, L.f, L.x, this.kind, P], cc(L))
         : job(this.#pipe(restrictCoarseWgsl(Lf, L), 'restrict' + k), [Lf.C, Lf.D, Lf.f, Lf.x, L.f, L.x, Lf.K], cc(L));
       L.prolong = k === 0 ? job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, this.z, this.kind], cells)
@@ -1592,10 +1624,24 @@ export class Fluid {
     const pd = this.#pipe(bodyDotWgsl(g, span), 'body-dot');
     J.bodyDotX = job(pd, [P, this.p, this.bodyBuf, this.cgs], [1, 1, 1]);
     J.bodyDotZ = job(pd, [P, this.z, this.bodyBuf, this.cgs], [1, 1, 1]);
-    J.matvec = job(this.#pipe(matvecWgsl(g, cells), 'matvec'), [this.coef, this.z, this.r, this.s, this.t, this.part, this.cgs, P, this.bodyBuf, this.kind], cells);
+    J.alt.bodyDotZ = job(pd, [P, this.d, this.bodyBuf, this.cgs], [1, 1, 1]);
+    const mv = (z) => [this.coef, z, this.r, this.part, this.cgs, P, this.bodyBuf, this.kind];
+    J.matvecFirst = job(this.#pipe(matvecWgsl(g, cells, true), 'matvec-first'), [...mv(this.z), this.t], cells);
     J.reduce = [true, false].map((first) => job(this.#pipe(reduceWgsl(cells[0] * cells[1] * cells[2], first), 'reduce'), [this.part, this.cgs], [1, 1, 1]));
-    J.update = job(this.#pipe(updateWgsl(g, false), 'update'), [this.cgs, this.z, this.t, this.d, this.s, this.p, this.r], cells);
-    J.updateLast = job(this.#pipe(updateWgsl(g, true), 'update-last'), [this.cgs, this.z, this.d, this.p], cells);
+    J.updateLast = job(this.#pipe(updateWgsl(g, 'last'), 'update-last'), [this.cgs, this.z, this.kind, this.p, this.d], cells);
+    // A step of two iterations: the first leaves d in this.z and s in this.t,
+    // the second has its z in this.d.
+    J.updateTwo = job(this.#pipe(updateWgsl(g, 'two'), 'update-two'), [this.cgs, this.z, this.kind, this.p, this.t, this.r], cells);
+    J.alt.matvec = job(this.#pipe(matvecWgsl(g, cells, false, false), 'matvec-last'), [...mv(this.d), this.t], cells);
+    J.alt.updateLast = job(this.#pipe(updateWgsl(g, 'last'), 'update-last'), [this.cgs, this.d, this.kind, this.p, this.z], cells);
+    // The jobs that only a solve of another length runs are built when one is
+    // first asked for.
+    const sync = (code, label) => this.device.createComputePipeline(this.#module(code, label));
+    this.lateJobs = {
+      matvec: () => job(sync(matvecWgsl(g, cells, false), 'matvec'), [...mv(this.z), this.t, this.s], cells),
+      updateFirst: () => job(sync(updateWgsl(g, 'first'), 'update-first'), [this.cgs, this.z, this.kind, this.p, this.d, this.t, this.r, this.s], cells),
+      update: () => job(sync(updateWgsl(g, 'mid'), 'update-mid'), [this.cgs, this.z, this.kind, this.p, this.d, this.t, this.r, this.s], cells),
+    };
     const pf = this.#pipe(fieldWgsl(g, o.fieldCentre), 'field');
     J.field = [0, 1].map((k) => job(pf, [P, this.phi[k], this.bodyBuf, this.fieldTex.createView()], cells));
   }
@@ -1654,7 +1700,7 @@ export class Fluid {
     const job = (pipeline, entries) => ({ pipeline, group: this.#bind(pipeline, entries), count: this.groups });
     this.adoptJobs.set(src, {
       phi: [0, 1].map((k) => job(pPhi, [src.phi[k], this.phi[0]])),
-      vel: job(pVel, [src.momTex.createView(), src.rhoTex.createView(), this.sampler, ...this.vel]),
+      vel: job(pVel, [src.pairA.createView(), src.pairB.createView(), this.sampler, ...this.vel]),
       p: job(pP, [src.p, this.p]),
     });
   }
@@ -1716,8 +1762,9 @@ export class Fluid {
   // One V cycle on A starting at level k (-1 is the fine grid, where it
   // computes z from r). Sweeps before the coarse grid run colour 0 then 1,
   // sweeps after it 1 then 0, which makes the cycle a symmetric operator.
-  vcycle(pass, k = -1) {
-    const o = this.opts, lv = this.levels, J = this.jobs;
+  // alt: z is in this.d.
+  vcycle(pass, k = -1, alt = false) {
+    const o = this.opts, lv = this.levels, J = alt ? this.jobs.alt : this.jobs;
     const sm = k < 0 ? J.smooth0 : lv[k].smooth;
     const next = lv[k + 1];
     // The restriction relies on the last pass before it being colour 1.
@@ -1725,9 +1772,9 @@ export class Fluid {
       const a = k < 0 && s === 0 ? J.smoothFirst : sm;
       this.runJob(pass, a[0]); this.runJob(pass, a[1]);
     }
-    this.runJob(pass, next.restrict);
+    this.runJob(pass, k < 0 && alt ? J.restrict : next.restrict);
     if (next.cg) this.runJob(pass, next.cg); else this.vcycle(pass, k + 1);
-    this.runJob(pass, next.prolong);
+    this.runJob(pass, k < 0 && alt ? J.prolong : next.prolong);
     for (let s = 0; s < o.post; s++) { this.runJob(pass, sm[1]); this.runJob(pass, sm[0]); }
   }
   // Residual of the last pressure, r = b - S x.
@@ -1737,12 +1784,21 @@ export class Fluid {
   }
   // One iteration of preconditioned conjugate gradients.
   iterate(pass, first, last) {
-    const J = this.jobs;
+    const J = this.jobs, late = (name) => J[name] ??= this.lateJobs[name]();
     this.vcycle(pass);
     this.runJob(pass, J.bodyDotZ);
-    this.runJob(pass, J.matvec);
+    this.runJob(pass, first ? J.matvecFirst : late('matvec'));
     this.runJob(pass, J.reduce[first ? 0 : 1]);
-    this.runJob(pass, last ? J.updateLast : J.update);
+    this.runJob(pass, last ? J.updateLast : late(first ? 'updateFirst' : 'update'));
+  }
+  // The two iterations of a step, which are iterate(first) and iterate(last)
+  // without the copies of z and t and without storing the last t.
+  solveTwo(pass) {
+    const J = this.jobs, A = J.alt;
+    this.vcycle(pass);
+    this.runJob(pass, J.bodyDotZ); this.runJob(pass, J.matvecFirst); this.runJob(pass, J.reduce[0]); this.runJob(pass, J.updateTwo);
+    this.vcycle(pass, -1, true);
+    this.runJob(pass, A.bodyDotZ); this.runJob(pass, A.matvec); this.runJob(pass, J.reduce[1]); this.runJob(pass, A.updateLast);
   }
   // Everything of a step before the pressure solve, and everything after.
   prepare(pass) {
@@ -1776,7 +1832,7 @@ export class Fluid {
     for (let s = 0; s < n; s++) {
       this.prepare(pass);
       this.residual(pass);
-      for (let c = 0; c < o.cycles; c++) this.iterate(pass, c === 0, c === o.cycles - 1);
+      if (o.cycles === 2) this.solveTwo(pass); else for (let c = 0; c < o.cycles; c++) this.iterate(pass, c === 0, c === o.cycles - 1);
       this.finish(pass);
     }
     this.runJob(pass, this.jobs.field[this.phiCur]);
