@@ -847,16 +847,6 @@ const WL = ${fl(L.w)};
 fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
 const NCC = ${L.nx * L.ny * L.nz};
 `;
-// For a plain cell c (index ci) and the field X: (number of neighbours, sum
-// of their water values).
-const plainFn = (X, off = '0') => /* wgsl */ `
-fn plainNb(c: vec3i, ci: i32) -> vec2f {
-  let lo = vec3f(c > vec3i(0)); let hi = vec3f(c < CN - 1);
-  let m = vec3f(${X}[${off} + max(ci - 1, 0)].y, ${X}[${off} + max(ci - CSTR.y, 0)].y, ${X}[${off} + max(ci - CSTR.z, 0)].y);
-  let p = vec3f(${X}[${off} + min(ci + 1, NCC - 1)].y, ${X}[${off} + min(ci + CSTR.y, NCC - 1)].y, ${X}[${off} + min(ci + CSTR.z, NCC - 1)].y);
-  return vec2f(lo.x + lo.y + lo.z + hi.x + hi.y + hi.z, dot(lo, m) + dot(hi, p));
-}
-`;
 // Sum of coupling times neighbour value, reading values from array X (offset OFF).
 // A neighbour's value is loaded only if something couples to it: cells in
 // open air hold nothing.
@@ -872,6 +862,64 @@ ${[0, 1, 2].map((e) => { const a = 'xyz'[e]; return `
   if (c.${a} < CN.${a} - 1) {
     let k = ${name}[4 * (ci + CSTR.${a}) + ${1 + e}];
     if (any(k != vec4f(0.0))) { let v = ${X}[${off} + ci + CSTR.${a}]; t += vec2f(k.x * v.x + k.z * v.y, k.y * v.x + k.w * v.y); }
+  }`; }).join('')}
+  return t;
+}
+`;
+// Vectors of a coarse level (right side f, unknown x) hold an air and a water
+// value per cell. On the bottom level, which one workgroup solves, they are
+// one vec2 per cell in x, y, z order. On a level with a smoother (L.packed)
+// they are stored as the fine level's fields are: all water values, then all
+// air values, each with the cells of even x + y + z first and x halved. A
+// sweep over one colour then reads one half of the water values and writes
+// the other half densely, and a plain cell, which has no air unknown, moves
+// 4 bytes per value where a vec2 moved 8. The air value of a plain cell
+// stays zero.
+// vec(L): the WGSL type, the index of cell c (an identifier), and reading
+// and writing the pair (air, water) at an index.
+const vec = (L) => {
+  const n = L.nx * L.ny * L.nz;
+  if (!L.packed) return {
+    type: 'array<vec2f>', at: (c) => `(${c}.x + ${L.nx} * (${c}.y + ${L.ny} * ${c}.z))`,
+    get: (X, i) => `${X}[${i}]`, water: (X, i) => `${X}[${i}].y`, air: (X, i) => `${X}[${i}].x`, set: (X, i, v) => `${X}[${i}] = ${v};`,
+  };
+  return {
+    type: 'array<f32>', at: (c) => `(((${c}.x + ${c}.y + ${c}.z) & 1) * ${n / 2} + (${c}.x >> 1u) + ${L.nx / 2} * (${c}.y + ${L.ny} * ${c}.z))`,
+    get: (X, i) => `vec2f(${X}[${n} + ${i}], ${X}[${i}])`, water: (X, i) => `${X}[${i}]`, air: (X, i) => `${X}[${n} + ${i}]`,
+    set: (X, i, v) => `{ let sv = ${v}; ${X}[${i}] = sv.y; ${X}[${n} + ${i}] = sv.x; }`,
+  };
+};
+// For a packed level, with coarseHead(L). A cell c of packed index i has its
+// neighbours in the other colour's half: o is i moved to that half and q is
+// c.x & 1, and the neighbours across the lower and upper faces are at
+// o - 1 + q, o - VHX, o - VHXY and o + q, o + VHX, o + VHXY.
+const packedHead = (L) => /* wgsl */ `
+const VHX = ${L.nx / 2};
+const VHXY = ${(L.nx / 2) * L.ny};
+const VHALF = ${(L.nx * L.ny * L.nz) / 2};
+const VAIR = ${L.nx * L.ny * L.nz};   // the air values follow the water values
+`;
+// plainNb: for a plain cell and the field X, (number of neighbours, sum of
+// their water values). offd: the sum of coupling times neighbour value.
+const plainPacked = (X) => /* wgsl */ `
+fn plainNb(c: vec3i, o: i32, q: i32) -> vec2f {
+  let lo = vec3f(c > vec3i(0)); let hi = vec3f(c < CN - 1);
+  let m = vec3f(${X}[max(o - 1 + q, 0)], ${X}[max(o - VHX, 0)], ${X}[max(o - VHXY, 0)]);
+  let p = vec3f(${X}[min(o + q, NCC - 1)], ${X}[min(o + VHX, NCC - 1)], ${X}[min(o + VHXY, NCC - 1)]);
+  return vec2f(lo.x + lo.y + lo.z + hi.x + hi.y + hi.z, dot(lo, m) + dot(hi, p));
+}
+`;
+const offdPacked = (X, name = 'C') => /* wgsl */ `
+fn offd(c: vec3i, ci: i32, o: i32, q: i32) -> vec2f {
+  var t = vec2f(0.0);
+${[0, 1, 2].map((e) => { const a = 'xyz'[e], lo = ['o - 1 + q', 'o - VHX', 'o - VHXY'][e], hi = ['o + q', 'o + VHX', 'o + VHXY'][e]; return `
+  if (c.${a} > 0) {
+    let k = ${name}[4 * ci + ${1 + e}];
+    if (any(k != vec4f(0.0))) { let j = ${lo}; let v = vec2f(${X}[VAIR + j], ${X}[j]); t += vec2f(k.x * v.x + k.y * v.y, k.z * v.x + k.w * v.y); }
+  }
+  if (c.${a} < CN.${a} - 1) {
+    let k = ${name}[4 * (ci + CSTR.${a}) + ${1 + e}];
+    if (any(k != vec4f(0.0))) { let j = ${hi}; let v = vec2f(${X}[VAIR + j], ${X}[j]); t += vec2f(k.x * v.x + k.z * v.y, k.y * v.x + k.w * v.y); }
   }`; }).join('')}
   return t;
 }
@@ -908,6 +956,10 @@ fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
   for (var o = 0; o < 8; o++) {
     let off = vec3i(o & 1, (o >> 1) & 1, o >> 2);
     let f = 2 * c + off; let i = idx(f);
+    // A cell held at p = 0 or inside a body has no unknown, and its kind
+    // says so without loading its coefficients.
+    let kf = kindOf(f);
+    if (kf == 0u || kf == 3u) { continue; }
     let me = vec4f(nearW(coef[i].xyz, CW), coef[i].w); let cl = i32(me.w + 0.5);
     if (cl > 1) { continue; }
     for (var d = 0; d < 3; d++) {
@@ -1002,36 +1054,38 @@ const diagWgsl = (L) => /* wgsl */ `
 const smoothCoarseWgsl = (L, color) => /* wgsl */ `
 @group(0) @binding(0) var<storage, read> C: array<vec4f>;
 @group(0) @binding(1) var<storage, read> D: array<vec4f>;
-@group(0) @binding(2) var<storage, read> f: array<vec2f>;
-@group(0) @binding(3) var<storage, read_write> x: array<vec2f>;
+@group(0) @binding(2) var<storage, read> f: array<f32>;
+@group(0) @binding(3) var<storage, read_write> x: array<f32>;
 @group(0) @binding(4) var<storage, read> K: array<u32>;
-` + coarseHead(L) + offdFn('x') + plainFn('x') + /* wgsl */ `
-// One thread per cell; the threads of the other colour stop at once. (One
-// thread per cell of the colour took 2.3 times as long.)
+` + coarseHead(L) + packedHead(L) + offdPacked('x') + plainPacked('x') + /* wgsl */ `
+// One thread per cell of this colour.
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let sg = vec3i(gid);
-  let c = sg;
-  if (any(c >= CN) || ((c.x + c.y + c.z) & 1) != ${color}) { return; }
+  if (sg.x >= VHX || sg.y >= CN.y || sg.z >= CN.z) { return; }
+  let c = vec3i(2 * sg.x + ((sg.y + sg.z + ${color}) & 1), sg.y, sg.z);
+  let i = ${color} * VHALF + sg.x + VHX * (sg.y + CN.y * sg.z);
   let ci = cix(c);
   let kd = K[ci];
   if (kd == 0u) { return; }
+  let o = i + VHALF * ${1 - 2 * color}; let q = c.x & 1;
   if (kd == 1u) {
-    let nb = plainNb(c, ci);
-    x[ci] = vec2f(0.0, (f[ci].y + WL * nb.y) / (WL * nb.x));
+    let nb = plainNb(c, o, q);
+    x[i] = (f[i] + WL * nb.y) / (WL * nb.x);
     return;
   }
   let inv = D[2 * ci + 1];
-  let rr = f[ci] + offd(c);
-  x[ci] = vec2f(inv.x * rr.x + inv.z * rr.y, inv.z * rr.x + inv.y * rr.y);
+  let rr = vec2f(f[VAIR + i], f[i]) + offd(c, ci, o, q);
+  x[VAIR + i] = inv.x * rr.x + inv.z * rr.y;
+  x[i] = inv.z * rr.x + inv.y * rr.y;
 }
 `;
 const restrictFineWgsl = (g, L) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
 @group(0) @binding(1) var<storage, read> f: array<f32>;
 @group(0) @binding(2) var<storage, read> u: array<f32>;
-@group(0) @binding(3) var<storage, read_write> fc: array<vec2f>;
-@group(0) @binding(4) var<storage, read_write> xc: array<vec2f>;
+@group(0) @binding(3) var<storage, read_write> fc: ${vec(L).type};
+@group(0) @binding(4) var<storage, read_write> xc: ${vec(L).type};
 @group(0) @binding(5) var<storage, read> kind: array<u32>;
 @group(0) @binding(6) var<uniform> P: Params;
 const CN = vec3i(${L.nx}, ${L.ny}, ${L.nz});
@@ -1041,7 +1095,7 @@ fn cix(c: vec3i) -> i32 { return c.x + ${L.nx} * (c.y + ${L.ny} * c.z); }
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let cc = vec3i(gid);
   if (any(cc >= CN)) { return; }
-  let ci = cix(cc);
+  let ci = ${vec(L).at('cc')};
   var acc = vec2f(0.0);
   for (var k8 = 0; k8 < 8; k8++) {
     let c = 2 * cc + vec3i(k8 & 1, (k8 >> 1) & 1, k8 >> 2);
@@ -1055,47 +1109,49 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (cl > 1) { continue; }
     acc[cl] += f[i] - (dg * u[i] - nbs);
   }
-  fc[ci] = acc;
-  xc[ci] = vec2f(0.0);
+  ${vec(L).set('fc', 'ci', 'acc')}
+  ${vec(L).set('xc', 'ci', 'vec2f(0.0)')}
 }
 `;
 const restrictCoarseWgsl = (Lf, L) => /* wgsl */ `
 @group(0) @binding(0) var<storage, read> Cf: array<vec4f>;
 @group(0) @binding(1) var<storage, read> Df: array<vec4f>;
-@group(0) @binding(2) var<storage, read> ff: array<vec2f>;
-@group(0) @binding(3) var<storage, read> xf: array<vec2f>;
-@group(0) @binding(4) var<storage, read_write> fc: array<vec2f>;
-@group(0) @binding(5) var<storage, read_write> xc: array<vec2f>;
+@group(0) @binding(2) var<storage, read> ff: array<f32>;
+@group(0) @binding(3) var<storage, read> xf: array<f32>;
+@group(0) @binding(4) var<storage, read_write> fc: ${vec(L).type};
+@group(0) @binding(5) var<storage, read_write> xc: ${vec(L).type};
 @group(0) @binding(6) var<storage, read> Kf: array<u32>;
-` + coarseHead(Lf) + offdFn('xf', '0', 'Cf') + plainFn('xf') + /* wgsl */ `
+` + coarseHead(Lf) + packedHead(Lf) + offdPacked('xf', 'Cf') + plainPacked('xf') + /* wgsl */ `
 const PN = vec3i(${L.nx}, ${L.ny}, ${L.nz});
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let pc = vec3i(gid);
   if (any(pc >= PN)) { return; }
   var acc = vec2f(0.0);
-  for (var o = 0; o < 8; o++) {
-    let c = 2 * pc + vec3i(o & 1, (o >> 1) & 1, o >> 2); let ci = cix(c);
+  for (var k8 = 0; k8 < 8; k8++) {
+    let c = 2 * pc + vec3i(k8 & 1, (k8 >> 1) & 1, k8 >> 2); let ci = cix(c);
+    // The last smoothing pass solved the odd cells, so their residual is zero.
     if (((c.x + c.y + c.z) & 1) == 1) { continue; }
     let kd = Kf[ci];
     if (kd == 0u) { continue; }
+    let i = (c.x >> 1u) + VHX * (c.y + CN.y * c.z); let o = i + VHALF; let q = c.x & 1;
     if (kd == 1u) {
-      let nb = plainNb(c, ci);
-      acc.y += ff[ci].y - WL * (nb.x * xf[ci].y - nb.y);
+      let nb = plainNb(c, o, q);
+      acc.y += ff[i] - WL * (nb.x * xf[i] - nb.y);
       continue;
     }
     let d = Df[2 * ci];
-    let v = xf[ci]; let t = offd(c);
-    acc += ff[ci] - vec2f(d.x * v.x - d.z * v.y - t.x, d.y * v.y - d.z * v.x - t.y);
+    let v = vec2f(xf[VAIR + i], xf[i]); let t = offd(c, ci, o, q);
+    acc += vec2f(ff[VAIR + i], ff[i]) - vec2f(d.x * v.x - d.z * v.y - t.x, d.y * v.y - d.z * v.x - t.y);
   }
-  let pi = pc.x + ${L.nx} * (pc.y + ${L.ny} * pc.z);
-  fc[pi] = acc;
-  xc[pi] = vec2f(0.0);
+  let pi = ${vec(L).at('pc')};
+  ${vec(L).set('fc', 'pi', 'acc')}
+  ${vec(L).set('xc', 'pi', 'vec2f(0.0)')}
 }
 `;
 const prolongFineWgsl = (g, L) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> coef: array<vec4f>;
-@group(0) @binding(1) var<storage, read> xc: array<vec2f>;
+@group(0) @binding(1) var<storage, read> xc: ${vec(L).type};
 @group(0) @binding(2) var<storage, read_write> u: array<f32>;
 @group(0) @binding(3) var<storage, read> kind: array<u32>;
 ` + KIND(g) + SCELL + /* wgsl */ `
@@ -1104,18 +1160,23 @@ const prolongFineWgsl = (g, L) => head(g) + /* wgsl */ `
   var cl = 1;
   if (kd == 2u) { cl = i32(coef[idx(c)].w + 0.5); }
   if (cl > 1) { return; }
-  let h = c / 2;
-  u[i] += xc[h.x + ${L.nx} * (h.y + ${L.ny} * h.z)][cl];
+  let h = c / 2; let hi = ${vec(L).at('h')};
+  if (cl == 1) { u[i] += ${vec(L).water('xc', 'hi')}; } else { u[i] += ${vec(L).air('xc', 'hi')}; }
 }
 `;
+// A plain cell takes the water value only.
 const prolongCoarseWgsl = (Lf, L) => /* wgsl */ `
-@group(0) @binding(0) var<storage, read> xc: array<vec2f>;
-@group(0) @binding(1) var<storage, read_write> xf: array<vec2f>;
+@group(0) @binding(0) var<storage, read> xc: ${vec(L).type};
+@group(0) @binding(1) var<storage, read_write> xf: array<f32>;
+@group(0) @binding(2) var<storage, read> Kf: array<u32>;
 const CN = vec3i(${Lf.nx}, ${Lf.ny}, ${Lf.nz});
 fn cix(c: vec3i) -> i32 { return c.x + ${Lf.nx} * (c.y + ${Lf.ny} * c.z); }
-` + COARSE_CELL + /* wgsl */ `
-  let h = c / 2;
-  xf[ci] += xc[h.x + ${L.nx} * (h.y + ${L.ny} * h.z)];
+` + packedHead(Lf) + COARSE_CELL + /* wgsl */ `
+  let i = ${vec(Lf).at('c')};
+  let h = c / 2; let hi = ${vec(L).at('h')};
+  let v = ${vec(L).get('xc', 'hi')};
+  xf[i] += v.y;
+  if (Kf[ci] != 1u) { xf[VAIR + i] += v.x; }
 }
 `;
 // Conjugate gradients on the coarsest level, in one workgroup of 64 threads
@@ -1307,11 +1368,19 @@ fn phiAt(c0: vec3i) -> f32 {
   return phi[idx(q)];
 }
 ` + CELL + /* wgsl */ `
+  // The 27 cells are within 1.74 dx of this one, so none of them is within
+  // dx of a body that is 3 dx or more from here, and phiAt is a plain load.
+  var clear = true;
+  for (var b = 0u; b < P.nBodies; b++) {
+    if (length((vec3f(c) + 0.5) * DX - bodies[b].pos) - bodies[b].radius < 3.0 * DX) { clear = false; }
+  }
   var s = 0.0;
   for (var dz = -1; dz <= 1; dz++) { for (var dy = -1; dy <= 1; dy++) { for (var dx = -1; dx <= 1; dx++) {
     let o = vec3i(dx, dy, dz);
     let w = select(vec3f(1.0), vec3f(WC), o == vec3i(0));
-    s += w.x * w.y * w.z * phiAt(c + o);
+    var v: f32;
+    if (clear) { v = phi[idx(clamp(c + o, vec3i(0), IDIMS - 1))]; } else { v = phiAt(c + o); }
+    s += w.x * w.y * w.z * v;
   } } }
   let norm = (WC + 2.0) * (WC + 2.0) * (WC + 2.0);
   textureStore(fieldTex, c, vec4f(s / norm, 0.0, 0.0, 0.0));
@@ -1494,6 +1563,8 @@ export class Fluid {
       L.w = 2 ** (this.levels.length + 1) / o.rhoW;
       this.levels.push(L);
     }
+    // Every level but the last has a smoother, and was halved, so its sides are even.
+    this.levels.forEach((L, k) => { L.packed = k < this.levels.length - 1; });
     const bottom = this.levels.at(-1);
     bottom.S = buf(bottom.nx * bottom.ny * bottom.nz * 3 * 8);
 
@@ -1613,8 +1684,8 @@ export class Fluid {
       L.restrict = k === 0 ? job(this.#pipe(restrictFineWgsl(g, L), 'restrict0'), [this.coef, this.r, this.z, L.f, L.x, this.kind, P], cc(L))
         : job(this.#pipe(restrictCoarseWgsl(Lf, L), 'restrict' + k), [Lf.C, Lf.D, Lf.f, Lf.x, L.f, L.x, Lf.K], cc(L));
       L.prolong = k === 0 ? job(this.#pipe(prolongFineWgsl(g, L), 'prolong0'), [this.coef, L.x, this.z, this.kind], cells)
-        : job(this.#pipe(prolongCoarseWgsl(Lf, L), 'prolong' + k), [L.x, Lf.x], cc(Lf));
-      if (k < lv.length - 1) L.smooth = [0, 1].map((col) => job(this.#pipe(smoothCoarseWgsl(L, col), `smooth${k + 1}-${col}`), [L.C, L.D, L.f, L.x, L.K], cc(L)));
+        : job(this.#pipe(prolongCoarseWgsl(Lf, L), 'prolong' + k), [L.x, Lf.x, Lf.K], cc(Lf));
+      if (k < lv.length - 1) L.smooth = [0, 1].map((col) => job(this.#pipe(smoothCoarseWgsl(L, col), `smooth${k + 1}-${col}`), [L.C, L.D, L.f, L.x, L.K], [Math.ceil(L.nx / 8), Math.ceil(L.ny / 4), Math.ceil(L.nz / 4)]));
       else L.cg = job(this.#pipe(cgWgsl(L, o.cgIters, o.cgThreads), 'cg'), [L.C, L.D, L.f, L.x, L.S], [1, 1, 1]);
     });
 
@@ -1768,14 +1839,15 @@ export class Fluid {
     const sm = k < 0 ? J.smooth0 : lv[k].smooth;
     const next = lv[k + 1];
     // The restriction relies on the last pass before it being colour 1.
-    for (let s = 0; s < Math.max(1, o.pre); s++) {
+    const pre = k < 0 ? o.pre : o.preC ?? o.pre, post = k < 0 ? o.post : o.postC ?? o.post;
+    for (let s = 0; s < Math.max(1, pre); s++) {
       const a = k < 0 && s === 0 ? J.smoothFirst : sm;
       this.runJob(pass, a[0]); this.runJob(pass, a[1]);
     }
     this.runJob(pass, k < 0 && alt ? J.restrict : next.restrict);
     if (next.cg) this.runJob(pass, next.cg); else this.vcycle(pass, k + 1);
     this.runJob(pass, k < 0 && alt ? J.prolong : next.prolong);
-    for (let s = 0; s < o.post; s++) { this.runJob(pass, sm[1]); this.runJob(pass, sm[0]); }
+    for (let s = 0; s < post; s++) { this.runJob(pass, sm[1]); this.runJob(pass, sm[0]); }
   }
   // Residual of the last pressure, r = b - S x.
   residual(pass) {
