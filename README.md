@@ -227,9 +227,22 @@ not come from the equations.
   the table.
 - The four corners of the tank are solid glass. The room, the tiles, the
   ball's paint, the lamp's strength and the exposure are a description of
-  the scene. The tone curve is the ACES fit, a display transform. The
-  surface is the 0.5 level of the volume fraction. The glass absorption
-  values were not checked against their source (Rubin 1985) in this work.
+  the scene. The tone curve is the ACES fit, a display transform. The glass
+  absorption values were not checked against their source (Rubin 1985) in
+  this work.
+- The drawn surface is the 0.5 level of the volume fraction after a filter
+  with the weights 1, 6, 1 along each axis, interpolated linearly between
+  cell centres. The 6 is a chosen number (`?fc=` sets it). For a flat
+  interface with the transport's own profile, computed in closed form: the
+  drawn height is off by up to 0.047 cells and the drawn slope by up to 50%
+  of the true slope, varying with the position of the interface in its
+  cell. With the weights 1, 1, 1 those are 0.001 cells and 2%, because the
+  mean over three cells of a step is linear in its position, but a drop
+  must then hold 13.5 cells of water to be drawn, against 1.2 to 3 now.
+  With no filter they are 0.061 cells and 70%, and a drop of half a cell is
+  drawn. In pictures of calm and of splashing water the three differ
+  little: the box is smoother and loses the small drops, no filter shows
+  more of them and more creases.
 
 ## Measured
 
