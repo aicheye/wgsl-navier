@@ -1,6 +1,6 @@
 // Draws a Fluid: coarse occupancy blocks, light rays from the lamp, the floor
 // irradiance they produce, the ray-marched view, and tone mapping.
-import { coarseWgsl, gradWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
+import { volumeWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
 
 export const RENDER_PRESETS = {
   low: { photons: [256, 128], caustic: [256, 128] },
@@ -48,8 +48,7 @@ const pipelineDescs = (device, format, sim, o) => {
   const render = (code, label, target, primitive) => ['render', () => { const module = mod(code, label); return { layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [target] }, ...(primitive ? { primitive } : {}) }; }];
   const add = { srcFactor: 'one', dstFactor: 'one' };
   return {
-    grad: compute(gradWgsl(sim, o), 'grad'),
-    coarse: compute(coarseWgsl(sim, o), 'coarse'),
+    volume: compute(volumeWgsl(sim, o), 'volume'),
     photon: compute(photonWgsl(sim, o), 'photon'),
     ballPhoton: compute(ballPhotonWgsl(sim, o), 'ballPhoton'),
     ballCaustic: render(ballCausticWgsl(sim, o), 'ballCaustic', { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
@@ -85,7 +84,8 @@ export class Renderer {
       size: [g.nx / 4, g.ny / 4, g.nz / 4], dimension: '3d', format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
-    this.gradTex = device.createTexture({
+    // The gradient of the field and the field, which the solver hands over as a buffer.
+    this.volTex = device.createTexture({
       size: [g.nx, g.ny, g.nz], dimension: '3d', format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
     });
@@ -117,15 +117,13 @@ export class Renderer {
       layout: pipeline.getBindGroupLayout(0),
       entries: entries.map((r, i) => ({ binding: i, resource: r instanceof GPUBuffer ? { buffer: r } : r })),
     });
-    const field = sim.fieldTex.createView(), coarse = this.coarseTex.createView(), grad = this.gradTex.createView();
-    this.gradPipe = pipes.grad;
-    this.gradGroup = bind(this.gradPipe, [field, grad]);
-    this.coarsePipe = pipes.coarse;
-    this.coarseGroup = bind(this.coarsePipe, [field, coarse]);
+    const field = this.volTex.createView(), coarse = this.coarseTex.createView();
+    this.volumePipe = pipes.volume;
+    this.volumeGroup = bind(this.volumePipe, [sim.fieldBuf, field, coarse]);
     this.photonPipe = pipes.photon;
-    this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, grad, this.boxBuf]);
+    this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, this.boxBuf]);
     this.ballPhotonPipe = pipes.ballPhoton;
-    this.ballPhotonGroup = bind(this.ballPhotonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.ballPhotonBuf, grad, this.boxBuf, this.ballDirBuf]);
+    this.ballPhotonGroup = bind(this.ballPhotonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.ballPhotonBuf, this.boxBuf, this.ballDirBuf]);
     this.ballCausticPipe = pipes.ballCaustic;
     this.ballCausticGroup = bind(this.ballCausticPipe, [this.sceneBuf, this.ballPhotonBuf, this.boxBuf, sim.bodyBuf, this.ballDirBuf]);
     this.ballVerts = (Math.floor(o.ballPhotons[0] / 2) - 1) * (Math.floor(o.ballPhotons[1] / 2) - 1) * 6;
@@ -138,9 +136,9 @@ export class Renderer {
     // The same blur on the balls' maps, each with its own width: [2 b] across, [2 b + 1] down.
     this.ballBlurGroup = this.ballBlurBuf.map((buf, i) => bind(this.blurPipe, [(i % 2 ? this.ballTmp : this.ballRaw).createView(), this.lin, buf]));
     this.scenePipe = pipes.scene;
-    this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), grad, this.ballTex.createView()]);
+    this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), this.ballTex.createView()]);
     this.postPipe = pipes.post;
-    this.resources = [this.coarseTex, this.gradTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf,
+    this.resources = [this.coarseTex, this.volTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf,
       this.ballPhotonBuf, this.ballDirBuf, this.boxBuf, this.ballRaw, this.ballTmp, this.ballTex, ...this.ballBlurBuf];
     this.hdr = null;
   }
@@ -194,9 +192,7 @@ export class Renderer {
 
     const g = this.sim.grid;
     const cp = encoder.beginComputePass(timing ? { timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: timing.first } } : undefined);
-    cp.setPipeline(this.coarsePipe); cp.setBindGroup(0, this.coarseGroup);
-    cp.dispatchWorkgroups(Math.ceil(g.nx / 16), Math.ceil(g.ny / 16), Math.ceil(g.nz / 16));
-    cp.setPipeline(this.gradPipe); cp.setBindGroup(0, this.gradGroup);
+    cp.setPipeline(this.volumePipe); cp.setBindGroup(0, this.volumeGroup);
     cp.dispatchWorkgroups(Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4));
     cp.setPipeline(this.photonPipe); cp.setBindGroup(0, this.photonGroup);
     cp.dispatchWorkgroups(Math.ceil(o.photons[0] / 8), Math.ceil(o.photons[1] / 8));

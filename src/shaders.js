@@ -58,13 +58,13 @@ struct Scene {
 `;
 };
 
-// Ray marching through the field. The including shader declares fieldTex,
-// gradTex, coarseTex and lin.
+// Ray marching through the field. The including shader declares volTex (the
+// gradient of the field in xyz and the field in w), coarseTex and lin.
 const MARCH = /* wgsl */ `
 fn safe(d: vec3f) -> vec3f { return select(d, vec3f(1e-6), abs(d) < vec3f(1e-6)); }
-fn fieldAt(p: vec3f) -> f32 { return textureSampleLevel(fieldTex, lin, p * INV_SIZE, 0.0).x; }
+fn fieldAt(p: vec3f) -> f32 { return textureSampleLevel(volTex, lin, p * INV_SIZE, 0.0).w; }
 // Gradient of the volume fraction: points into the water.
-fn gradAt(p: vec3f) -> vec3f { return textureSampleLevel(gradTex, lin, p * INV_SIZE, 0.0).xyz; }
+fn gradAt(p: vec3f) -> vec3f { return textureSampleLevel(volTex, lin, p * INV_SIZE, 0.0).xyz; }
 // Fraction of unpolarised light reflected at a boundary. eta = n1 / n2.
 fn fresnel(cosi: f32, eta: f32) -> f32 {
   let s2 = eta * eta * (1.0 - cosi * cosi);
@@ -218,45 +218,42 @@ fn paneMirror(d: vec3f, n: vec3f, wet: bool) -> vec3f {
 }
 `;
 
-// ---- smallest and largest field value in each 4x4x4 block -------------------
-// The range includes one cell around the block, which is every value that
-// trilinear sampling inside the block can read.
-export const coarseWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
-@group(0) @binding(0) var fieldTex: texture_3d<f32>;
-@group(0) @binding(1) var coarse: texture_storage_3d<rgba16float, write>;
+// ---- the field with its gradient, and its range in each 4x4x4 block ----------
+// One pass with one workgroup per block. A thread loads the 27 cells around
+// its own once. From them it writes the gradient beside the field value, so
+// a ray reads both from the same texels: central differences, averaged with
+// (1 2 1)/4 weights across the other two axes, which interpolate to surface
+// normals without creases at cell boundaries. The cells the 64 threads of a
+// workgroup load are the block and one cell around it, which is every value
+// that trilinear sampling inside the block can read, so their smallest and
+// largest value is the range the ray march skips blocks by.
+export const volumeWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> field: array<f32>;
+@group(0) @binding(1) var vol: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(2) var coarse: texture_storage_3d<rgba16float, write>;
+var<workgroup> lows: array<f32, 64>;
+var<workgroup> highs: array<f32, 64>;
+fn at(c: vec3i) -> f32 { let q = clamp(c, vec3i(0), IDIMS - 1); return field[q.x + IDIMS.x * (q.y + IDIMS.y * q.z)]; }
 @compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: vec3u) {
   let c = vec3i(gid);
-  if (any(c >= CDIMS)) { return; }
-  var lo = 1e9; var hi = -1e9;
-  for (var z = -1; z <= 4; z++) { for (var y = -1; y <= 4; y++) { for (var x = -1; x <= 4; x++) {
-    let v = textureLoad(fieldTex, clamp(c * 4 + vec3i(x, y, z), vec3i(0), IDIMS - 1), 0).x;
-    lo = min(lo, v); hi = max(hi, v);
+  var lo = 1e9; var hi = -1e9; var g = vec3f(0.0); var own = 0.0;
+  for (var z = -1; z <= 1; z++) { for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    let o = vec3i(x, y, z);
+    let f = at(c + o);
+    lo = min(lo, f); hi = max(hi, f);
+    if (x == 0 && y == 0 && z == 0) { own = f; }
+    // The difference along one axis with the weights 2 - |offset| of the other two.
+    let w = vec3f(2 - abs(o));
+    g += vec3f(o) * w.yzx * w.zxy * f;
   } } }
-  textureStore(coarse, c, vec4f(lo, hi, 0.0, 0.0));
-}
-`;
-
-// ---- gradient of the field ---------------------------------------------------
-// Central differences, averaged with (1 2 1)/4 weights across the other two
-// axes. Interpolating this texture gives surface normals without creases at
-// cell boundaries.
-export const gradWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
-@group(0) @binding(0) var fieldTex: texture_3d<f32>;
-@group(0) @binding(1) var grad: texture_storage_3d<rgba16float, write>;
-fn at(c: vec3i) -> f32 { return textureLoad(fieldTex, clamp(c, vec3i(0), IDIMS - 1), 0).x; }
-@compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let c = vec3i(gid);
-  if (any(c >= IDIMS)) { return; }
-  var g = vec3f(0.0);
-  for (var a = -1; a <= 1; a++) { for (var b = -1; b <= 1; b++) {
-    let w = f32((2 - abs(a)) * (2 - abs(b)));
-    g.x += w * (at(c + vec3i(1, a, b)) - at(c + vec3i(-1, a, b)));
-    g.y += w * (at(c + vec3i(a, 1, b)) - at(c + vec3i(a, -1, b)));
-    g.z += w * (at(c + vec3i(a, b, 1)) - at(c + vec3i(a, b, -1)));
-  } }
-  textureStore(grad, c, vec4f(g / 32.0, 0.0));
+  textureStore(vol, c, vec4f(g / 32.0, own));
+  lows[li] = lo; highs[li] = hi;
+  workgroupBarrier();
+  if (li == 0u) {
+    for (var k = 1; k < 64; k++) { lo = min(lo, lows[k]); hi = max(hi, highs[k]); }
+    textureStore(coarse, vec3i(wid), vec4f(lo, hi, 0.0, 0.0));
+  }
 }
 `;
 
@@ -314,14 +311,13 @@ const FRESNEL = MARCH.match(/fn fresnel[\s\S]*?\n}\n/)[0];
 //     the same for the point where it came closest to the ball.
 const photonSrc = (sim, o, ball) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
-@group(0) @binding(1) var fieldTex: texture_3d<f32>;
+@group(0) @binding(1) var volTex: texture_3d<f32>;
 @group(0) @binding(2) var coarseTex: texture_3d<f32>;
 @group(0) @binding(3) var lin: sampler;
 @group(0) @binding(4) var<storage, read> bodies: array<Body, 2>;
 @group(0) @binding(5) var<storage, read_write> photons: array<vec4f>;
-@group(0) @binding(6) var gradTex: texture_3d<f32>;
-@group(0) @binding(7) var<storage, ${ball ? 'read' : 'read_write'}> box: array<${ball ? 'u32' : 'atomic<u32>'}, ${4 * Math.max(sim.nBodies, 1)}>;
-${ball ? '@group(0) @binding(8) var<storage, read_write> dirs: array<vec4f>;' : ''}
+@group(0) @binding(6) var<storage, ${ball ? 'read' : 'read_write'}> box: array<${ball ? 'u32' : 'atomic<u32>'}, ${4 * Math.max(sim.nBodies, 1)}>;
+${ball ? '@group(0) @binding(7) var<storage, read_write> dirs: array<vec4f>;' : ''}
 ` + MARCH + BALL_CHART + /* wgsl */ `
 fn trace(o: vec3f, aim: vec3f, ${ball ? 'bi: i32, at: i32' : 'c: vec2i'}) -> vec4f {
   let dead = vec4f(0.0, 0.0, 0.0, -1.0);
@@ -720,13 +716,12 @@ export const sceneWgsl = (sim, o) => {
   const R = roomLight(), v3 = (a) => `vec3f(${a.map(fl).join(', ')})`;
   return renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
-@group(0) @binding(1) var fieldTex: texture_3d<f32>;
+@group(0) @binding(1) var volTex: texture_3d<f32>;
 @group(0) @binding(2) var coarseTex: texture_3d<f32>;
 @group(0) @binding(3) var lin: sampler;
 @group(0) @binding(4) var<storage, read> bodies: array<Body, 2>;
 @group(0) @binding(5) var causticTex: texture_2d<f32>;
-@group(0) @binding(6) var gradTex: texture_3d<f32>;
-@group(0) @binding(7) var ballTex: texture_2d<f32>;
+@group(0) @binding(6) var ballTex: texture_2d<f32>;
 const MAX_EVENTS = ${o.maxEvents};
 ${BALL_CHART}
 const LAMP_TINT = vec3f(1.0, 0.93, 0.84);

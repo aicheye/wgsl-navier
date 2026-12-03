@@ -78,6 +78,11 @@ Simulation (`src/fluid.js`), all in compute shaders:
   other, or inside the ball. A plain water cell has six equal coefficients,
   so it loads none. The coarse levels have the same map: a coarse cell made
   only of plain cells has one unknown and the coefficient 2^level / rhoW.
+  Their vectors are stored by colour too, with the water values apart from
+  the air values, so a plain cell moves 4 bytes per value. Momentum and
+  density of a face sit in one texel, so a velocity look-up is one sample
+  per component. In a step of two iterations the second V cycle writes into
+  the array the search direction used, and no vector is copied.
 - After violent motion most water cells hold a trace of air (a fraction of
   1e-5 to 1e-2, left by bubbles smaller than a cell) and are not plain. The
   preconditioner has a second map in which a face whose coefficient is
@@ -232,15 +237,44 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 | grid | cells | cell size | one simulation step |
 | --- | --- | --- | --- |
 | low | 64×32×32 | 1.88 cm | 1.5 ms |
-| medium | 96×48×48 | 1.25 cm | 3.0 ms |
-| high | 128×64×64 | 0.94 cm | 6.5 ms |
-| ultra | 160×80×80 | 0.75 cm | 12.4 ms |
+| medium | 96×48×48 | 1.25 cm | 2.8 ms |
+| high | 128×64×64 | 0.94 cm | 5.6 ms |
+| ultra | 160×80×80 | 0.75 cm | 10.1 ms |
 
 Those are steps of 1/120 s with two transport sub-steps in still water,
 where every water cell is plain, in the first seconds of load
-(`tools/f-perf.js`). The commit before took 1.9, 4.4, 9.5 and 17.2 ms. With
-the sub-steps the solver chooses, a step on the high grid takes 6.2 ms in
-still water (one sub-step, at 1/60 s or 1/120 s).
+(`tools/f-perf.js`). Two rounds of work before they took 1.9, 4.4, 9.5 and
+17.2 ms, one round before 1.5, 3.0, 6.5 and 12.4 ms.
+
+The last round changed where values are stored and which pass reads them,
+and no arithmetic: the volume fraction, velocity and pressure after a
+90 frame drag are the same to every printed digit as before it, on all four
+grids (`tools/f-sum.js`). With the sub-steps the solver chooses, at 1/60 s
+(`tools/f-step.js`, old and new run in turn on the same GPU):
+
+| | 128×64×64 before | after | 160×80×80 before | after |
+|---|---|---|---|---|
+| still water | 6.0 ms | 5.1 ms | 11.5 ms | 9.6 ms |
+| 3 s drag, median step | 8.0 ms | 6.9 ms | 15.4 ms | 13.2 ms |
+| 3 s drag, slowest step | 9.0 ms | 7.8 ms | 16.7 ms | 14.0 ms |
+
+What it was (128×64×64, ms per step, `tools/f-prof.js --DRAG=3 --DT=60`):
+momentum and density in one texel, first velocity look-up 0.58 to 0.42 and
+coefficients with the velocity correction 1.29 to 1.00; the two-iteration
+solve without copies, with updates that leave cells outside the system
+alone, matvecs and updates 0.90 to 0.64; coarse vectors by colour, one V
+cycle 1.04 to 0.93; level 1 built without loading the coefficients of
+cells that have no unknown, 0.38 to 0.31; the field pass testing the ball
+once per cell, 0.36 to 0.24 per frame. The volume transport is the largest
+part that is left: 0.53 per sub-step, two or three of them in a drag at
+1/60 s. One sweep instead of two on the coarse levels was measured and not
+taken: 35% more residual after two iterations for 8% of an iteration's time
+(`tools/f-conv.js --V=2:2,2:2:1:1`). The fastest face is always one that
+carries water, so no sub-step is spent on air alone. Leaving out blocks of
+cells that hold exactly no water would save little: 22% of the 4×4×4
+blocks at rest and 1% after 4 s of drag, when spray has left a trace in
+nearly every block of air, and no block is exactly full
+(`tools/f-blocks.js`).
 
 A drag fills the water with cells that hold some air: after 4 s of it half
 of the water cells are still plain, and after 6 s of rest about one in seven
@@ -266,10 +300,11 @@ residual of the pressure system falls to 0.15, 0.064 and 0.018 of its start
 after one, two and three iterations on the high grid (measured before the
 corrected velocity transport).
 
-Where the step went on the high grid (ms, one pass group repeated,
-`tools/f-prof.js`): first velocity look-up 0.53, volume transport 0.47 per
-sub-step, coefficients with the velocity correction 1.07, projection 0.43.
-The correction costs 0.5 ms a step. One velocity buffer per component took
+Where the step went on the high grid one round earlier (ms, one pass group
+repeated, `tools/f-prof.js`): first velocity look-up 0.53, volume transport
+0.47 per sub-step, coefficients with the velocity correction 1.07,
+projection 0.43. The correction cost 0.5 ms a step (0.42 now). One velocity
+buffer per component took
 0.26 ms off each transport sub-step.
 
 Tried and measured without gain (`tools/f-guess.js`, `tools/f-conv.js`): one
@@ -324,6 +359,11 @@ the resolution goes down by a tenth and does not pass the failed value for
   adds 0.10 to 0.13 ms to the part that does not depend on the resolution
   (1.27 to 1.34 ms at the full clock) and takes 0.05 ms off the part per
   pixel.
+  One pass now writes the field beside its gradient and the range of each
+  block of cells, which two passes did with 4 times the loads: the part
+  that does not depend on the resolution went from 1.28 to 1.19 ms in still
+  water and from 1.53 to 1.41 ms after a drag (headless Chromium, 64×64
+  target).
 - Chromium with `?free` (loop not paced by the display): 112 loops a second
   on 128×64×64, a step 6.4 ms.
 - Firefox 161 in a visible 2880×1750 window on a 120 Hz compositor without a

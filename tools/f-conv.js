@@ -44,8 +44,9 @@ if (flags.VS) {
   sims.push([B, 'NEAR ' + B.opts.near]);
 }
 print(q, `${g.nx}x${g.ny}x${g.nz}`, 'dt 1/' + Math.round(1 / sim.opts.dt), 'levels', sim.levels.length);
-for (const [sim, name] of sims) for (const [pre, post] of (flags.V || '2:2,1:1,2:1,1:2').split(',').map((v) => v.split(':').map(Number))) {
-  sim.opts.pre = pre; sim.opts.post = post;
+// A schedule is pre:post, or pre:post:preC:postC with other sweep counts on the coarse levels.
+for (const [sim, name] of sims) for (const [pre, post, preC, postC] of (flags.V || '2:2,1:1,2:1,1:2').split(',').map((v) => v.split(':').map(Number))) {
+  sim.opts.pre = pre; sim.opts.post = post; sim.opts.preC = preC; sim.opts.postC = postC;
   device.queue.writeBuffer(sim.p, 0, p0);
   await submit((pass) => sim.residual(pass));
   const n0 = norms(await sim.read(sim.r));
@@ -60,6 +61,6 @@ for (const [sim, name] of sims) for (const [pre, post] of (flags.V || '2:2,1:1,2
   const time = async (reps) => { const t0 = performance.now(); await submit((pass) => { for (let r = 0; r < reps; r++) sim.iterate(pass, r === 0, false); }); return performance.now() - t0; };
   await time(4); const ms = ((await time(44)) - (await time(4))) / 40;
   const f = (h, j) => (h[j] / n0[j]).toExponential(1);
-  print(name, `V(${pre},${post})`, 'L2:', hist.map((h) => f(h, 0)).join(' '), ' max:', hist.map((h) => f(h, 1)).join(' '), ' near body:', hist.map((h) => f(h, 2)).join(' '),
+  print(name, `V(${pre},${post})` + (preC === undefined ? '' : ` coarse (${preC},${postC})`), 'L2:', hist.map((h) => f(h, 0)).join(' '), ' max:', hist.map((h) => f(h, 1)).join(' '), ' near body:', hist.map((h) => f(h, 2)).join(' '),
     ` fresh/recurrence ${(fresh[0] / hist[K - 1][0]).toFixed(3)}`, ` ${ms.toFixed(2)} ms/iteration`, 'digits/ms after 2:', (-Math.log10(hist[1][0] / n0[0]) / (2 * ms)).toFixed(3), 'after 3:', (-Math.log10(hist[2][0] / n0[0]) / (3 * ms)).toFixed(3));
 }
