@@ -1,9 +1,9 @@
 // Drive the live page with real pointer events and save screenshots.
-// usage: node tools/play.mjs [--q=low --w=1280 --h=720 --name=play]
+// usage: node tools/play.mjs [--q=low --tank=0.9 --w=1280 --h=720 --name=play]
 import { open } from './browser.mjs';
 const flags = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith('--')).map((a) => a.slice(2).split('=')));
 const W = Number(flags.w || 1280), H = Number(flags.h || 720), name = flags.name || 'play';
-const { page, close } = await open(`/index.html${flags.q ? '?q=' + flags.q : ''}`, { width: W, height: H });
+const { page, close } = await open(`/index.html?${[flags.q && 'q=' + flags.q, flags.tank && 'tank=' + flags.tank].filter(Boolean).join('&')}`, { width: W, height: H });
 await page.waitForFunction(() => window.app, null, { timeout: 30000 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ballXY = () => page.evaluate(() => {
@@ -38,6 +38,6 @@ await sleep(1500); await snap('settle');
 await page.mouse.move(100, 100); await page.mouse.down(); await page.mouse.move(400, 260, { steps: 10 }); await page.mouse.up();
 await sleep(300); await snap('orbit');
 console.log('hud:', await hud());
-const st = await page.evaluate(async () => { const s = window.app.sim; const phi = await s.read(s.phiBuf); let v = 0, bad = 0; for (const f of phi) { v += f; if (!Number.isFinite(f)) bad++; } return [v * s.grid.dx ** 3 * 1000, bad]; });
+const st = await page.evaluate(async () => { const s = window.app.sim; const phi = await s.read(s.phiBuf); let v = 0, bad = 0; for (const f of phi) { v += f; if (!Number.isFinite(f)) bad++; } return [s.water(phi, v, await s.read(s.bodyBuf)) * s.grid.dx ** 3 * 1000, bad]; });
 console.log('water litres', st[0].toFixed(3), 'non-finite cells', st[1]);
 await close();

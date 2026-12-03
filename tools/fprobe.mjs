@@ -8,7 +8,8 @@ const { page, close } = await open();
 const out = await page.evaluate(async ({ src, flags }) => {
   const { Fluid, QUALITY_GRIDS } = await import('/src/fluid.js');
   const adapter = await navigator.gpu.requestAdapter();
-  const device = await adapter.requestDevice();
+  // Grids above 8 million cells have buffers past the default limit of 128 MB.
+  const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize } });
   const errors = [];
   device.addEventListener('uncapturederror', (e) => { if (errors.length < 6) errors.push(e.error.message.slice(0, 600)); });
   const log = [];
@@ -38,6 +39,8 @@ const out = await page.evaluate(async ({ src, flags }) => {
     let hmin = 1e9, hmax = -1e9;
     for (let k = 0; k < g.nz; k++) for (let i = 0; i < g.nx; i++) { let h = 0; for (let j = 0; j < g.ny; j++) h += phi[i + g.nx * (j + g.ny * k)]; hmin = Math.min(hmin, h); hmax = Math.max(hmax, h); }
     const r = (v, d = 4) => +v.toPrecision(d);
+    // phi is the water fraction of the fluid: cells the ball cuts count the share it leaves them.
+    if (sim.opts.nBodies > 0) vol = sim.water(phi, vol, await sim.read(sim.bodyBuf));
     return { vol: r(vol * g.dx ** 3 * 1000, 7), vmaxW: r(vmaxW), vmaxA: r(vmaxA), div: r(dmax), colMin: r(hmin * g.dx), colMax: r(hmax * g.dx), nan, over, phi, vel: [vx, vy, vz], coef, p };
   };
   // Text picture of the volume fraction in the plane z = zc (cell index), y up.

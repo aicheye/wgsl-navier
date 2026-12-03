@@ -77,7 +77,9 @@ fn fresnel(cosi: f32, eta: f32) -> f32 {
 // Distance along the ray (o, d) to the next water/air interface, or -1 when
 // there is none before tMax. *water is the medium the ray is in. It is
 // corrected when the field disagrees for more than three samples.
-// Blocks of 4x4x4 cells that hold no interface are crossed in one step.
+// Blocks of 4x4x4 cells that hold no interface are crossed in one step, and
+// so are the blocks of 16x16x16 cells that hold none: a texel of coarseTex
+// has the range of its own block in xy and of the larger block in zw.
 fn march(o: vec3f, d: vec3f, tMax: f32, water: ptr<function, bool>) -> f32 {
   let inv = 1.0 / safe(d);
   var t = 0.0; var tPrev = 0.0; var fPrev = 0.5;
@@ -86,11 +88,13 @@ fn march(o: vec3f, d: vec3f, tMax: f32, water: ptr<function, bool>) -> f32 {
     if (t >= tMax) { break; }
     let p = o + d * t;
     let bc = clamp(vec3i(p * INV_BLOCK), vec3i(0), CDIMS - 1);
-    let mm = textureLoad(coarseTex, bc, 0).xy;
+    let m4 = textureLoad(coarseTex, bc, 0);
+    let big = m4.z > 0.5 || m4.w < 0.5;
+    let mm = select(m4.xy, m4.zw, big);
     if (mm.x > 0.5 || mm.y < 0.5) {
       *water = mm.x > 0.5;
       armed = true;
-      let nb = (vec3f(bc) + step(vec3f(0.0), d)) * BLOCK;
+      let nb = select((vec3f(bc) + step(vec3f(0.0), d)) * BLOCK, (vec3f(bc >> vec3u(2u)) + step(vec3f(0.0), d)) * (4.0 * BLOCK), big);
       let tb = (nb - p) * inv;
       t += max(min(tb.x, min(tb.y, tb.z)), 0.0) + 0.05 * DX;
       tPrev = t; fPrev = select(0.0, 1.0, *water);
@@ -276,6 +280,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_ind
 // no light, which gives the shadow an edge one ray spacing wide. A ray
 // mirrored by a pane stores its landing point mirrored back through that pane,
 // so that the landing points of neighbouring rays stay next to each other.
+// The range of each block of 16x16x16 cells, beside the range of each of its
+// 64 blocks of 4x4x4.
+export const rangesWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+@group(0) @binding(0) var raw: texture_3d<f32>;
+@group(0) @binding(1) var coarse: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = vec3i(gid);
+  if (any(c >= CDIMS)) { return; }
+  let base = (c >> vec3u(2u)) << vec3u(2u);
+  var lo = 1e9; var hi = -1e9;
+  for (var k = 0; k < 64; k++) {
+    let m = textureLoad(raw, base + vec3i(k & 3, (k >> 2) & 3, k >> 4), 0).xy;
+    lo = min(lo, m.x); hi = max(hi, m.y);
+  }
+  textureStore(coarse, c, vec4f(textureLoad(raw, c, 0).xy, lo, hi));
+}
+`;
 export const LAMP_POINT = Math.SQRT1_2 / 2;    // a / LAMP_R
 // A ball's map: the whole sphere on a disc of radius 2, by Lambert's
 // equal-area projection about the direction to the lamp. An area on the map
@@ -561,34 +583,65 @@ fn fs(v: VOut) -> @location(0) vec4f {
 // image of the tank beside the tank. A triangle is drawn once for each image
 // its three corners lie in, folded back by that image's reflections and cut
 // off at the edge of the map, so each of the four meshes is drawn three times.
+// The light rays' landing points as a mesh: the triangles between the nodes
+// of one lamp point. A triangle whose nodes landed in different mirror
+// images of the tank is drawn once for each image, and the edge of the map
+// cuts each copy at the wall. Few triangles are like that, so the pass
+// foldsWgsl lists them and the first draw takes every triangle in the image
+// of its first node only.
+const TRIS = (o) => /* wgsl */ `
+const HN = vec2u(${Math.floor(o.photons[0] / 2)}u, ${Math.floor(o.photons[1] / 2)}u);   // nodes of one lamp point
+fn node(c: vec2u) -> vec4f { return photons[c.x + u32(PN.x) * c.y]; }
+// The nodes of corner 0, 1, 2 of triangle t (0 or 1) of a quad, for lamp point sub.
+fn corners(quad: u32, sub: u32, t: u32) -> array<vec2u, 3> {
+  let w = HN.x - 1u;
+  let base = 2u * vec2u(quad % w, quad / w) + vec2u(sub & 1u, sub >> 1u);
+  if (t == 1u) { return array<vec2u, 3>(base + vec2u(2u, 0u), base + vec2u(2u, 2u), base + vec2u(0u, 2u)); }
+  return array<vec2u, 3>(base, base + vec2u(2u, 0u), base + vec2u(0u, 2u));
+}
+`;
+export const foldsWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+@group(0) @binding(0) var<storage, read> photons: array<vec4f>;
+@group(0) @binding(1) var<storage, read_write> args: array<atomic<u32>, 4>;   // the indirect draw: [0] is its vertex count
+@group(0) @binding(2) var<storage, read_write> list: array<u32>;
+` + TRIS(o) + /* wgsl */ `
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= HN.x - 1u || gid.y >= HN.y - 1u) { return; }
+  let quad = gid.x + (HN.x - 1u) * gid.y;
+  for (var t = 0u; t < 2u; t++) {
+    let c = corners(quad, gid.z, t);
+    let pa = node(c[0]); let pb = node(c[1]); let pc = node(c[2]);
+    if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { continue; }
+    let ia = floor(pa.xy * INV_SIZE.xz); let ib = floor(pb.xy * INV_SIZE.xz); let ic = floor(pc.xy * INV_SIZE.xz);
+    let id = quad | (gid.z << 20u) | (t << 22u);
+    if (!all(ib == ia)) { list[atomicAdd(&args[0], 3u) / 3u] = id | (1u << 23u); }
+    if (!(all(ic == ia) || all(ic == ib))) { list[atomicAdd(&args[0], 3u) / 3u] = id | (2u << 23u); }
+  }
+}
+`;
 export const causticWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
 @group(0) @binding(1) var<storage, read> photons: array<vec4f>;
+@group(0) @binding(2) var<storage, read> list: array<u32>;
 struct VOut { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) e: vec3f, @location(1) w: f32 };
-const HN = vec2u(${Math.floor(o.photons[0] / 2)}u, ${Math.floor(o.photons[1] / 2)}u);   // nodes of one lamp point
 const TEXEL = ${fl((sim.size[0] / o.caustic[0]) * (sim.size[2] / o.caustic[1]))};       // area of a texel of the map
-fn node(c: vec2u) -> vec4f { return photons[c.x + u32(PN.x) * c.y]; }
 fn aimOf(c: vec2u) -> vec2f {
   let g = vec2f(c) / vec2f(PN - 1);
   return -MARGIN * SIZE.xz + g * SIZE.xz * (1.0 + 2.0 * MARGIN);
 }
-@vertex
-fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOut {
-  let quad = vi / 6u; let k = vi % 6u;
-  let w = HN.x - 1u;
-  let sub = inst / 3u; let which = inst % 3u;
-  let base = 2u * vec2u(quad % w, quad / w) + vec2u(sub & 1u, sub >> 1u);
-  var ca = base; var cb = base + vec2u(2u, 0u); var cc = base + vec2u(0u, 2u);
-  if (k >= 3u) { ca = base + vec2u(2u, 0u); cb = base + vec2u(2u, 2u); }
+` + TRIS(o) + /* wgsl */ `
+// Corner k of a triangle, in the image of its node number which.
+fn corner(quad: u32, sub: u32, t: u32, k: u32, which: u32) -> VOut {
+  let c = corners(quad, sub, t);
+  let ca = c[0]; let cb = c[1]; let cc = c[2];
   let pa = node(ca); let pb = node(cb); let pc = node(cc);
   var out: VOut;
   out.pos = vec4f(2.0, 2.0, 2.0, 1.0); out.e = vec3f(0.0); out.w = 0.0;
   if (pa.w < 0.0 || pb.w < 0.0 || pc.w < 0.0) { return out; }
-  // The image of the tank each node landed in, and the one this instance draws.
+  // The image of the tank each node landed in, and the one this copy draws.
   let ia = floor(pa.xy * INV_SIZE.xz); let ib = floor(pb.xy * INV_SIZE.xz); let ic = floor(pc.xy * INV_SIZE.xz);
-  var image = ia;
-  if (which == 1u) { if (all(ib == ia)) { return out; } image = ib; }
-  if (which == 2u) { if (all(ic == ia) || all(ic == ib)) { return out; } image = ic; }
+  let image = select(select(ic, ib, which == 1u), ia, which == 0u);
   let area = 0.5 * abs((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x));
   let cell = 2.0 * SIZE.xz * (1.0 + 2.0 * MARGIN) / vec2f(PN - 1);
   let area0 = 0.5 * cell.x * cell.y;
@@ -600,13 +653,25 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOu
   let len = (pa.z + pb.z + pc.z) / 3.0;
   let glen = 2.0 * (fract(pa.w) + fract(pb.w) + fract(pc.w)) / 3.0;
   out.e = e0 * ratio * exp(-SIGMA * len - SIGMA_G * glen);
-  let me = select(select(pc, pb, k % 3u == 1u), pa, k % 3u == 0u);
+  let me = select(select(pc, pb, k == 1u), pa, k == 0u);
   out.w = floor(me.w) / 1023.0;
   // Folded back into the tank: an odd image is a mirror image.
   let r = me.xy * INV_SIZE.xz - image;
   let uv = select(r, 1.0 - r, fract(0.5 * image) != vec2f(0.0));
   out.pos = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
   return out;
+}
+// Every triangle of lamp point inst, in the image of its first node.
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VOut {
+  let k = vi % 6u;
+  return corner(vi / 6u, inst, k / 3u, k % 3u, 0u);
+}
+// The listed copies in the other images.
+@vertex
+fn vsFold(@builtin(vertex_index) vi: u32) -> VOut {
+  let id = list[vi / 3u];
+  return corner(id & 0xfffffu, (id >> 20u) & 3u, (id >> 22u) & 1u, vi % 3u, id >> 23u);
 }
 @fragment
 fn fs(v: VOut) -> @location(0) vec4f { return vec4f(v.e * v.w, 1.0); }
@@ -712,7 +777,22 @@ const roomLight = () => {
 };
 
 // ---- the view ---------------------------------------------------------------
-export const sceneWgsl = (sim, o) => {
+// What the display shows for the radiance c at pixel fc: the tone curve, the
+// display's encoding (IEC 61966-2-1) and half a level of noise against bands.
+const DISPLAY = /* wgsl */ `
+fn aces(x: vec3f) -> vec3f {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+}
+fn display(c: vec3f, fc: vec2f) -> vec4f {
+  let t = aces(c);
+  let m = select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, 12.92 * t, t <= vec3f(0.0031308));
+  let n = fract(sin(dot(fc, vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
+  return vec4f(m + n / 255.0, 1.0);
+}
+`;
+// direct: the pass writes what the display shows, for a frame drawn at the
+// size of the screen, which then needs no image in between.
+export const sceneWgsl = (sim, o, direct = false) => {
   const R = roomLight(), v3 = (a) => `vec3f(${a.map(fl).join(', ')})`;
   return renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
@@ -1143,9 +1223,10 @@ fn trace(o0: vec3f, d0: vec3f) -> vec3f {
 fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   let uv = fc.xy / U.res * 2.0 - 1.0;
   let d = normalize(U.fwd + U.right * (uv.x * U.tanX) - U.up * (uv.y * U.tanY));
-  return vec4f(trace(U.camPos, d) * U.exposure, 1.0);
+  let c = trace(U.camPos, d) * U.exposure;
+  return ${direct ? 'display(c, fc.xy)' : 'vec4f(c, 1.0)'};
 }
-`;
+` + (direct ? DISPLAY : '');
 };
 
 // ---- tone mapping to the screen ---------------------------------------------
@@ -1157,16 +1238,8 @@ export const POST_WGSL = /* wgsl */ `
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
 }
-fn aces(x: vec3f) -> vec3f {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
-}
 @fragment
 fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
-  let c = textureSampleLevel(hdr, lin, fc.xy / R.xy, 0.0).rgb;
-  // The display's encoding (IEC 61966-2-1).
-  let t = aces(c);
-  let m = select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, 12.92 * t, t <= vec3f(0.0031308));
-  let n = fract(sin(dot(fc.xy, vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
-  return vec4f(m + n / 255.0, 1.0);
+  return display(textureSampleLevel(hdr, lin, fc.xy / R.xy, 0.0).rgb, fc.xy);
 }
-`;
+` + DISPLAY;

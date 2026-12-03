@@ -1,13 +1,18 @@
 // Two-phase incompressible Navier-Stokes on a staggered grid, on WebGPU.
 //
 // One velocity field and one pressure field cover water, air and the space
-// taken by rigid bodies. The volume fraction of water phi is carried by a
-// conservative volume-of-fluid scheme (THINC). Each step:
+// taken by rigid bodies. phi is the water fraction of the fluid in a cell,
+// carried by a conservative volume-of-fluid scheme (THINC). A body leaves the
+// fluid a share of each cell it cuts, and the water in a cell is that share
+// times phi. Each step:
 //
 //   1. the rigid body moves with the velocity of the last solve
 //   2. velocity: semi-Lagrangian transport, interpolating momentum and density
 //      so that water momentum is not mixed into the 830 times lighter air
-//   3. phi: directionally split flux-form transport with a tanh reconstruction
+//   3. phi: directionally split flux-form transport with a tanh reconstruction.
+//      The velocity on a face is the flux through the whole face,
+//      a u + (1 - a) V; water crosses with the fluid's part a u alone, and a
+//      cell's share changes by the body's part
 //   4. open air (air connected to the top of the domain) is found by a flood
 //      fill and held at atmospheric pressure
 //   5. pressure and body velocity, as one linear system:
@@ -16,14 +21,18 @@
 //      with the real density of each phase and face area fractions a at the
 //      body. Closed air pockets stay in the system, which is what keeps a
 //      bubble's volume constant.
-//   6. velocity is made divergence free.
+//   6. velocity is made divergence free. Faces inside the body then take
+//      the fluid's velocity mirrored in the surface, so that the transport of
+//      the next step reads a field that slides along the body.
 //
 // In step 5 the body's velocity is eliminated: the pressure force on the body
 // is G^T p, where G holds the closed face areas, so the system for p alone is
 //   (A + (dx^3 / M) G G^T) p = b,
 // symmetric and positive definite like A. Buoyancy, added mass, wave radiation
-// damping and the pull of a cavity all come out of this one solve. It is
-// solved by conjugate gradients with one multigrid cycle on A as the
+// damping and the pull of a cavity all come out of this one solve. The solve
+// takes each cell's pressure at the cell's centre; gravity's part of the
+// pressure change from there to the hull is added to F_ext (bodyHullWgsl). It
+// is solved by conjugate gradients with one multigrid cycle on A as the
 // preconditioner. Every field of the solve is one f32 per cell: the passes are
 // limited by memory traffic, not by arithmetic.
 //
@@ -42,6 +51,9 @@ const DT_REF = 1 / 120;
 export const BODY_FLOATS = 16;
 
 const fl = (x) => { const s = String(+x); return /[.e]/.test(s) ? s : s + '.0'; };
+// Side of the box of cells around the ball that the cut table covers: the
+// largest radius plus the five cells the transport near the ball reaches.
+const cutReach = (dx, maxRadius) => 2 * Math.ceil(maxRadius / dx + 5) + 2;
 
 const head = (g) => /* wgsl */ `
 const DX = ${fl(g.dx)};
@@ -60,7 +72,7 @@ struct Params {
 struct Body {
   pos: vec3f, radius: f32,
   vel: vec3f, mass: f32,
-  force: vec3f, pad0: f32,   // force: pressure force of the last solve, N
+  force: vec3f, lift: f32,   // force: the fluid's force of the last solve, N; lift: see bodyHullWgsl
   dv: vec3f, pad: f32,       // dv: change of velocity by that force
 };
 fn idx(c: vec3i) -> i32 { return c.x + ${g.nx} * (c.y + ${g.ny} * c.z); }
@@ -72,13 +84,12 @@ const HALF = ${(g.nx * g.ny * g.nz) / 2};
 fn sidx(c: vec3i) -> i32 { return ((c.x + c.y + c.z) & 1) * HALF + (c.x >> 1u) + HX * (c.y + ${g.ny} * c.z); }
 fn inside(c: vec3i) -> bool { return all(c >= vec3i(0)) && all(c < IDIMS); }
 fn unit(d: i32) -> vec3i { var e = vec3i(0); e[d] = 1; return e; }
-// Water fraction of the face between two cells with fractions a and b. The
-// transport leaves rounding errors of about 1e-7 in cells full of water. A
-// face within FULL_EPS of full counts as full, so that the density there is
-// exactly rhoW and the cell can be of kind 1 (see KIND). FULL_EPS is the
-// fraction below which the transport treats a cell as holding no interface.
+// The transport leaves rounding errors of about 1e-7 in cells full of water. A
+// face within FULL_EPS of full counts as full (see faceFluid), so that the
+// density there is exactly rhoW and the cell can be of kind 1 (see KIND).
+// FULL_EPS is the fraction below which the transport treats a cell as holding
+// no interface.
 const FULL_EPS = 1e-4;
-fn faceWater(a: f32, b: f32) -> f32 { let m = clamp(0.5 * (a + b), 0.0, 1.0); return select(m, 1.0, m > 1.0 - FULL_EPS); }
 `;
 
 const CELL = /* wgsl */ `
@@ -302,24 +313,151 @@ fn carried(c: vec3i) -> vec4f {
 `;
 
 // ---- volume fraction transport (THINC, one direction per pass) -------------
-const thincWgsl = (g, dir, first, last, clampPhi = true) => head(g) + /* wgsl */ `
+// The cut of every cell of the box around the ball, once a step: the open
+// areas of the cell's three lower faces and the share of the cell that the
+// ball leaves to the fluid. It is written after the ball has moved and the
+// volume transport has run. The pressure solve of the step reads it, and so
+// does the transport of the next step, which needs the ball as that solve
+// saw it. A face has one entry, so the two cells it joins use the same area.
+const cutTableWgsl = (g) => head(g) + /* wgsl */ `
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<uniform> bodies: array<Body, ${MAX_BODIES}>;
+@group(0) @binding(2) var cutT: texture_storage_3d<rgba32float, write>;
+` + geom() + /* wgsl */ `
+fn lowerFace(u: vec3i, d: i32) -> f32 {
+  var x = (vec3f(u) + 0.5) * DX - bodies[0].pos; x[d] -= 0.5 * DX;
+  return faceOpen(x, bodies[0].radius, d);
+}
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (P.nBodies == 0u || any(gid >= vec3u(${g.reach}u))) { return; }
+  let u = vec3i(floor(bodies[0].pos * INV_DX)) - ${g.reach / 2} + vec3i(gid);
+  var am = vec3f(0.0); var gk = vec3f(0.0); var sum = 0.0;
+  for (var d = 0; d < 3; d++) {
+    var e = vec3i(0); e[d] = 1;
+    am[d] = lowerFace(u, d); let ap = lowerFace(u + e, d);
+    gk[d] = am[d] - ap; sum += am[d] + ap;
+  }
+  let rel = ((vec3f(u) + 0.5) * DX - bodies[0].pos) * INV_DX;
+  textureStore(cutT, vec3i(gid), vec4f(am, shareOf(sum, gk, rel, bodies[0].radius * INV_DX)));
+}
+`;
+
+// ball: the pass for the cells within reach of the ball, which the main pass
+// leaves out. It is a separate, small dispatch so that the main shader stays
+// short.
+const thincWgsl = (g, dir, first, last, clampPhi = true, ball = 0) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> vel: array<f32>;   // the component along DIR
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, ${first ? 'read_write' : 'read'}> flag: array<u32>;   // one bit per cell, 4 cells along x per word
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(4) var<storage, read> sub: array<f32>;   // [0]: cells per unit of velocity in one sub-step, [1]: sub-steps
-@group(0) @binding(5) var<uniform> which: vec4f;            // x: the index of this sub-step
-${first ? '@group(0) @binding(6) var<storage, read> kind: array<u32>;' + KIND(g) : ''}
+@group(0) @binding(5) var<uniform> which: vec4f;            // x: the index of this sub-step, y: 1 when the passes run z y x
+${first && !ball ? '@group(0) @binding(7) var<storage, read> kind: array<u32>;' + KIND(g) : ''}
+// The ball as it was when the velocities were made: centre and radius,
+// velocity and mass. The mass is zero when they were made without a ball.
+struct Ball { pos: vec3f, radius: f32, vel: vec3f, mass: f32 };
+@group(0) @binding(6) var<uniform> B0: Ball;
+fn nearBall(c: vec3i) -> bool {
+  let rb = (vec3f(c) + 0.5) * DX - B0.pos; let reach = B0.radius + 5.0 * DX;
+  return B0.mass > 0.0 && dot(rb, rb) < reach * reach;
+}
 const DIR = ${dir};
 const E = vec3i(${dir === 0 ? 1 : 0}, ${dir === 1 ? 1 : 0}, ${dir === 2 ? 1 : 0});
 const EPS = 1e-4;
+// A cell with a smaller share of fluid than this has no water fraction to divide by.
+const NO_FLUID = 1e-3;
 
-${first ? 'fn on(c: vec3i, f: f32) -> bool { let kd = kindOf(c); return f >= 0.5 && (kd == 1u || kd == 2u); }' : ''}
+${first && !ball ? 'fn on(c: vec3i, f: f32) -> bool { let kd = kindOf(c); return f >= 0.5 && (kd == 1u || kd == 2u); }' : ''}
 const ST = ${[1, g.nx, g.nx * g.ny][dir]};   // index step along DIR
 const ND = ${[g.nx, g.ny, g.nz][dir]};       // cells along DIR
 fn phiC(c: vec3i) -> f32 { return src[idx(clamp(c, vec3i(0), IDIMS - 1))]; }
 fn pure(f: f32) -> bool { return f < EPS || f > 1.0 - EPS; }
 fn lncosh(z: f32) -> f32 { let a = abs(z); return a + log(1.0 + exp(-2.0 * a)) - 0.6931472; }
+${ball ? /* wgsl */ `
+// ---- cells near the ball ----
+@group(0) @binding(7) var cutT: texture_3d<f32>;
+// The open areas of the lower faces of cell u and its fluid share. Outside
+// the table's box every face is open and the cell is all fluid.
+fn cutAt(u: vec3i) -> vec4f {
+  let t = u - (vec3i(floor(B0.pos * INV_DX)) - ${ball / 2});
+  if (any(t < vec3i(0)) || any(t >= vec3i(${ball}))) { return vec4f(1.0); }
+  return textureLoad(cutT, t, 0);
+}
+// phi is the water fraction of the fluid, and the ball leaves the fluid a
+// share of each cell. The velocity on a face is the flux through the whole
+// face, a u + (1 - a) V. Water crosses only with the fluid, a u. Moving the
+// water with the whole flux carried it along with the ball where the surface
+// slides past a cell, which lifted the water at the waterline of a rising
+// ball without any force doing the work.
+fn bpos() -> vec3f { return B0.pos; }
+fn bvel() -> vec3f { return B0.vel; }
+// Per axis, the number of passes along it that are complete in this step.
+fn passes() -> vec3f {
+  ${first ? 'return vec3f(which.x);' : last ? 'return vec3f(which.x) + 1.0 - vec3f(E);' : 'var n = vec3f(which.x); if (which.y > 0.5) { n.z += 1.0; } else { n.x += 1.0; } return n;'}
+}
+// x: the fluid's share of cell u at this point of the step, which is its
+// share at the start plus what the ball's flux through the closed parts of
+// the faces has changed in the passes done so far. y: what this pass adds.
+fn shareNow(u: vec3i) -> vec2f {
+  let ct = cutAt(u);
+  // The open area of each lower face minus that of the upper face: the area
+  // of the cut as a vector pointing into the ball.
+  let gk = ct.xyz - vec3f(cutAt(u + vec3i(1, 0, 0)).x, cutAt(u + vec3i(0, 1, 0)).y, cutAt(u + vec3i(0, 0, 1)).z);
+  let v = sub[0] * gk * bvel();
+  return vec2f(ct.w + dot(passes(), v), v[DIR]);
+}
+// The fluid's water fraction in a neighbour u of a swept cell, for the
+// reconstruction. A neighbour without fluid takes the swept cell's value.
+fn fluidOf(u: vec3i, other: f32) -> f32 {
+  let v = clamp(u, vec3i(0), IDIMS - 1);
+  if (shareNow(v).x < NO_FLUID) { return other; }
+  return src[idx(v)];
+}
+// part() and flux() for cells near the ball. cu is the cell the face belongs
+// to and q the position along DIR of the cell that is swept.
+fn partB(q: i32, cu: vec3i, s: f32, plus: bool) -> f32 {
+  if (s <= 0.0 || q < 0 || q >= ND) { return 0.0; }
+  var u = cu; u[DIR] = q;
+  // The swept cell's own fraction is used whatever its share: the fluid that
+  // leaves it carries it, and where all is water every flux then carries
+  // water alone, which keeps the fraction at exactly 1.
+  let f = src[idx(u)];
+  let fm = fluidOf(u - E, f); let fp = fluidOf(u + E, f);
+  if (f < EPS || f > 1.0 - EPS || (fp - f) * (f - fm) <= 0.0) { return f * s; }
+  let n = vec3f(fluidOf(u + vec3i(1, 0, 0), f) - fluidOf(u - vec3i(1, 0, 0), f), fluidOf(u + vec3i(0, 1, 0), f) - fluidOf(u - vec3i(0, 1, 0), f), fluidOf(u + vec3i(0, 0, 1), f) - fluidOf(u - vec3i(0, 0, 1), f));
+  let bt = 2.3 * abs(n[DIR]) / max(length(n), 1e-12) + 0.01;
+  let gam = sign(fp - fm);
+  let K = bt * (2.0 * f - 1.0) / gam;
+  let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
+  var v: f32;
+  if (plus) { v = 0.5 * (s + gam / bt * (lncosh(bt * (1.0 - xt)) - lncosh(bt * (1.0 - s - xt)))); }
+  else { v = 0.5 * (s + gam / bt * (lncosh(bt * (s - xt)) - lncosh(bt * xt))); }
+  return clamp(v, max(0.0, f - (1.0 - s)), min(s, f));
+}
+fn fluxB(q0: i32, cu: vec3i, cn: f32) -> f32 {
+  var acc = 0.0; var u = cu;
+  if (cn > 0.0) {
+    let n = i32(floor(cn)); var q = q0 - 1;
+    for (var m = 0; m < n; m++) { if (q >= 0) { u[DIR] = q; acc += src[idx(u)]; } q--; }
+    return acc + partB(q, cu, cn - f32(n), true);
+  }
+  let a = -cn; let n = i32(floor(a)); var q = q0;
+  for (var m = 0; m < n; m++) { if (q < ND) { u[DIR] = q; acc += src[idx(u)]; } q++; }
+  return -(acc + partB(q, cu, a - f32(n), false));
+}
+// Signed water volume crossing the lower face of the cell at u, in cell
+// volumes: the open area times the flux of the fluid's water fraction at the
+// fluid's own Courant number.
+fn waterB(u: vec3i) -> f32 {
+  let q = u[DIR];
+  if (q <= 0 || q >= ND) { return 0.0; }
+  let a = cutAt(u)[DIR];
+  if (a <= 0.0) { return 0.0; }
+  let cf = (vel[idx(u)] - (1.0 - a) * bvel()[DIR]) * sub[0];
+  return a * fluxB(q, u, clamp(cf / a, -2.9, 2.9));
+}
+` : ''}
 
 // The cells along DIR are addressed by index j and position q along DIR; cu
 // is a cell on the same line (its position along DIR is not used).
@@ -359,7 +497,13 @@ fn flux(j0: i32, q0: i32, cu: vec3i, cn: f32) -> f32 {
   for (var m = 0; m < n; m++) { if (q < ND) { acc += src[j]; } j += ST; q++; }
   return -(acc + part(j, q, cu, a - f32(n), false));
 }
-` + CELL + /* wgsl */ `
+` + (ball ? /* wgsl */ `
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = vec3i(floor(B0.pos * INV_DX)) - ${ball / 2} + vec3i(gid);
+  if (!inside(c) || !nearBall(c)) { return; }
+  let i = idx(c);
+` : CELL) + /* wgsl */ `
   // A sub-step this step does not need does nothing: the volume fraction is
   // in the same buffer before and after a sub-step.
   if (which.x >= sub[1]) { return; }
@@ -372,7 +516,7 @@ fn flux(j0: i32, q0: i32, cu: vec3i, cn: f32) -> f32 {
   // thread of the row writes it whole, so no atomic operation is needed.
   let wi = (c.x >> 2u) + ${g.nx / 4} * (c.y + ${g.ny} * c.z);
   var ind: f32;
-  ${first ? `ind = f32(on(c, f0));
+  ${first && !ball ? `ind = f32(on(c, f0));
   if ((c.x & 3) == 0) {
     var bits = u32(ind);
     for (var k = 1; k < 4; k++) { let q = c + vec3i(k, 0, 0); if (q.x < IDIMS.x && on(q, src[i + k])) { bits |= 1u << u32(k); } }
@@ -384,13 +528,27 @@ fn flux(j0: i32, q0: i32, cu: vec3i, cn: f32) -> f32 {
   // fluxes are then the donor's fraction times the Courant number, the same
   // numbers flux() returns, without its loops and calls.
   let fm = src[select(i, i - ST, q > 0)]; let fp = src[select(i, i + ST, q < ND - 1)];
+  ${ball ? `{
+    // The water in the cell is its fluid share times the fraction. The share
+    // changes with the pass, and the new fraction is the new water over the
+    // new share. Where the fluid is all water the two change by the same
+    // amount and the fraction stays 1.
+    let sh = shareNow(c); let after = sh.x + sh.y;
+    var fb = f0;
+    if (after >= NO_FLUID) { fb = (sh.x * f0 + waterB(c) - waterB(c + E) + ind * (ch - cl)) / after; }
+    ${last && clampPhi ? 'fb = clamp(fb, 0.0, 1.0);' : ''}
+    dst[i] = fb;
+  }` : `// The cells within reach of the ball (its radius, the three cells a face
+  // can sweep and the neighbours the reconstruction reads) belong to the
+  // pass that follows this one.
+  if (nearBall(c)) { return; }
   var fl = 0.0; var fh = 0.0;
   if (abs(cl) < 1.0 && abs(ch) < 1.0 && pure(fm) && pure(f0) && pure(fp)) {
     fl = select(f0, fm, cl > 0.0) * cl; fh = select(fp, f0, ch > 0.0) * ch;
   } else { fl = flux(i, q, c, cl); fh = flux(i + ST, q + 1, c, ch); }
   var f = f0 + fl - fh + ind * (ch - cl);
   ${last && clampPhi ? 'f = clamp(f, 0.0, 1.0);' : ''}
-  dst[i] = f;
+  dst[i] = f;`}
 }
 `;
 
@@ -408,23 +566,42 @@ const NY = ${g.ny};
 const NZ = ${g.nz};
 fn widx(w: i32, y: i32, z: i32) -> i32 { return w + WX * (y + NY * z); }
 `;
-const floodPackWgsl = (g) => floodHead(g) + /* wgsl */ `
+const floodPackWgsl = (g) => head(g) + floodHead(g) + /* wgsl */ `
 @group(0) @binding(0) var<storage, read> phi: array<f32>;
 @group(0) @binding(1) var<storage, read_write> air: array<u32>;
 @group(0) @binding(2) var<storage, read_write> vol: array<atomic<u32>, 2>;
+@group(0) @binding(3) var<uniform> P: Params;
+@group(0) @binding(4) var<uniform> bodies: array<Body, ${MAX_BODIES}>;
+${bodyAt(g, 5)}
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let c = vec3i(gid);
   if (c.x >= WX || c.y >= NY || c.z >= NZ) { return; }
   let base = 32 * c.x + ${g.nx} * (c.y + NY * c.z);
   var m = 0u; var sum = 0.0;
-  for (var b = 0; b < 32; b++) { let f = phi[base + b]; sum += f; m |= u32(f < 0.5) << u32(b); }
+  // Near the ball a cell counts the water in the share the ball leaves it,
+  // and a cell the ball fills holds no fluid and is not air.
+  var near = false;
+  if (P.nBodies > 0u) {
+    let x0 = vec3f(32.0 * f32(c.x) + 0.5, f32(c.y) + 0.5, f32(c.z) + 0.5) * DX;
+    var rel = bodies[0].pos - x0; rel.x -= clamp(rel.x, 0.0, 31.0 * DX);
+    let reach = bodies[0].radius + DX;
+    near = dot(rel, rel) < reach * reach;
+  }
+  if (near) {
+    for (var b = 0; b < 32; b++) { let f = phi[base + b]; let t = share(vec3i(32 * c.x + b, c.y, c.z)); sum += f * t; m |= u32(f < 0.5 && t > 0.0) << u32(b); }
+  } else { for (var b = 0; b < 32; b++) { let f = phi[base + b]; sum += f; m |= u32(f < 0.5) << u32(b); } }
   air[widx(c.x, c.y, c.z)] = m;
   // Total water volume: vol[0] counts 1/64 of a cell and vol[1] what is left
   // of each sum in units of 2^-22 cell, so the total is known to about 1e-10
   // of itself. A 32-bit float would hold it to 1e-7.
   let q = max(sum, 0.0) * 64.0; let whole = floor(q);
-  atomicAdd(&vol[0], u32(whole)); atomicAdd(&vol[1], u32((q - whole) * 65536.0 + 0.5));
+  // vol[1] wraps at 2^32 units, which are 1024 cells or 65536 units of
+  // vol[0]: on a grid of more than 65536 words the thread that sees the wrap
+  // carries it over.
+  let part = u32((q - whole) * 65536.0 + 0.5);
+  let before = atomicAdd(&vol[1], part);
+  atomicAdd(&vol[0], u32(whole) + select(0u, 65536u, before + part < before));
 }
 `;
 const floodInitWgsl = (g) => floodHead(g) + /* wgsl */ `
@@ -501,17 +678,139 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // ---- face coefficients, gravity, body faces --------------------------------
 // Cell classes: 0 air (closed), 1 water, 2 open air that holds some water,
 // 3 open air held at p = 0, 4 no open face (inside a body).
-const BODY_AT = /* wgsl */ `
-// Open area fraction of a face centred at world position x, and the velocity
-// of the body that covers the rest of it.
-fn solid(x: vec3f) -> vec4f {
-  var a = 1.0; var v = vec3f(0.0);
-  for (var b = 0u; b < P.nBodies; b++) {
-    var s = clamp(0.5 + (length(x - bodies[b].pos) - bodies[b].radius) * INV_DX, 0.0, 1.0);
-    if (s < 0.05) { s = 0.0; }
-    if (s < a) { a = s; v = bodies[b].vel; }
+// Geometry of a cell cut by a sphere. rel is a position relative to the
+// sphere's centre in metres and R its radius.
+const geom = () => /* wgsl */ `
+// Area of the part of the disc of squared radius r2 about the origin that
+// lies in the triangle (origin, p, q), signed by the triangle's orientation.
+// Summed over the edges of a polygon it is the area the disc and the polygon
+// share. sectorOf is only called with points on or outside the circle.
+fn sectorOf(u: vec2f, v: vec2f, r2: f32) -> f32 { return 0.5 * r2 * atan2(u.x * v.y - u.y * v.x, dot(u, v)); }
+fn discTri(p: vec2f, q: vec2f, r2: f32) -> f32 {
+  // The edge p + t (q - p) meets the circle where a t^2 + 2 b t + c = 0.
+  let e = q - p; let a = dot(e, e); let b = dot(p, e); let c = dot(p, p) - r2;
+  let disc = b * b - a * c;
+  if (disc <= 0.0) { return sectorOf(p, q, r2); }
+  let s = sqrt(disc); let t1 = (-b - s) / a; let t2 = (-b + s) / a;
+  if (t1 >= 1.0 || t2 <= 0.0) { return sectorOf(p, q, r2); }
+  let pa = p + max(t1, 0.0) * e; let pb = p + min(t2, 1.0) * e;
+  var area = 0.5 * (pa.x * pb.y - pa.y * pb.x);
+  if (t1 > 0.0) { area += sectorOf(p, pa, r2); }
+  if (t2 < 1.0) { area += sectorOf(pb, q, r2); }
+  return area;
+}
+// Open area fraction of the face centred at rel with its normal along axis d:
+// the face is a square, the sphere cuts its plane in a disc, and the open
+// part is the square without the disc. The areas of a cell's faces then
+// belong to one cut of the cell by the sphere itself, which is what makes the
+// flux condition say that the fluid slides along the surface, and the closed
+// areas of the faces across the sphere add up to its cross-section.
+fn faceOpen(rel: vec3f, R: f32, d: i32) -> f32 {
+  let sc = (length(rel) - R) * INV_DX;
+  // The corners are 0.71 cells from the centre of the face.
+  if (sc >= 0.71) { return 1.0; }
+  if (sc <= -0.71) { return 0.0; }
+  let x = rel * INV_DX; let rc = R * INV_DX;
+  let r2 = rc * rc - x[d] * x[d];
+  if (r2 <= 0.0) { return 1.0; }
+  let o = vec2f(x[(d + 1) % 3], x[(d + 2) % 3]);
+  let P = array<vec2f, 4>(o + vec2f(-0.5, -0.5), o + vec2f(0.5, -0.5), o + vec2f(0.5, 0.5), o + vec2f(-0.5, 0.5));
+  // A square with its four corners in the disc is closed exactly.
+  if (max(max(dot(P[0], P[0]), dot(P[1], P[1])), max(dot(P[2], P[2]), dot(P[3], P[3]))) <= r2) { return 0.0; }
+  var area = 0.0;
+  for (var k = 0; k < 4; k++) { area += discTri(P[k], P[(k + 1) & 3], r2); }
+  return clamp(1.0 - area, 0.0, 1.0);
+}
+// The share of a cell that the sphere leaves to the fluid, from the open
+// areas of its faces: sum, the six areas added up; gk, the area of each lower
+// face minus that of the upper face, which is the integral of the fluid's
+// outward normal over the piece of the sphere in the cell; rel, the cell
+// centre from the sphere's centre in cells; rc, the radius in cells. By the
+// divergence theorem the volume is a third of the integral of
+// (x - cell centre) . n over the boundary: half a cell times the area on
+// each face, and on the sphere (centre - cell centre) . gk - R S, where S is
+// the area of the piece. S is that of the spherical cap whose integral of
+// the normal has the size of gk.
+fn shareOf(sum: f32, gk: vec3f, rel: vec3f, rc: f32) -> f32 {
+  let n = length(gk);
+  let piece = 2.0 * n / (1.0 + sqrt(max(1.0 - n / (${fl(Math.PI)} * rc * rc), 0.0)));
+  return clamp(sum / 6.0 + (-dot(rel, gk) - rc * piece) / 3.0, 0.0, 1.0);
+}
+`;
+// The body as the passes of the pressure solve see it, read from the cut
+// table (see cutTableWgsl). binding: where the shader binds the table, or
+// null if it declares cutT itself.
+const bodyAt = (g, binding) => (binding === null ? '' : `@group(0) @binding(${binding}) var cutT: texture_3d<f32>;\n`) + /* wgsl */ `
+// The open areas of the lower faces of cell u and its fluid share. Outside
+// the table's box every face is open and the cell is all fluid.
+fn cutAt(u: vec3i) -> vec4f {
+  let t = u - (vec3i(floor(bodies[0].pos * INV_DX)) - ${g.reach / 2});
+  if (any(t < vec3i(0)) || any(t >= vec3i(${g.reach}))) { return vec4f(1.0); }
+  return textureLoad(cutT, t, 0);
+}
+// Open area fraction of the face centred at world position x with its normal
+// along axis d, and the velocity of the body that covers the rest of it.
+fn solid(x: vec3f, d: i32) -> vec4f {
+  if (P.nBodies == 0u) { return vec4f(1.0, 0.0, 0.0, 0.0); }
+  // The face is the lower one along d of the cell half a cell above x.
+  var q = x * INV_DX; q[d] += 0.5;
+  let a = cutAt(vec3i(floor(q)))[d];
+  return vec4f(a, select(vec3f(0.0), bodies[0].vel, a < 1.0));
+}
+// Whether cell c or one of its neighbours can be cut by the body.
+fn nearCut(c: vec3i) -> bool {
+  if (P.nBodies == 0u) { return false; }
+  let rel = (vec3f(c) + 0.5) * DX - bodies[0].pos; let reach = bodies[0].radius + 2.0 * DX;
+  return dot(rel, rel) < reach * reach;
+}
+// Share of cell c that the body leaves to the fluid.
+fn share(c: vec3i) -> f32 {
+  if (P.nBodies == 0u) { return 1.0; }
+  return cutAt(c).w;
+}
+`;
+// The density on a face is the mass in the face's control volume, which is
+// the half of each of its two cells next to it. The water in a half cell
+// comes from the reconstruction that the transport uses (part() there), so a
+// water surface inside a cell puts its water in the half it is in. The plain
+// mean of the two cells' fractions does not: under a surface 0.3 of a cell
+// above a cell boundary it gives the face below 0.65 of water's density where
+// the column holds 0.8, and the pressure below then answers a change of the
+// surface with half the weight of the water added.
+const faceCv = () => /* wgsl */ `
+fn lncosh(z: f32) -> f32 { let a = abs(z); return a + log(1.0 + exp(-2.0 * a)) - 0.6931472; }
+fn phiCl(c: vec3i) -> f32 { return phi[idx(clamp(c, vec3i(0), IDIMS - 1))]; }
+// Water fraction of the half of cell c below (plus = false) or above its
+// centre along axis d. f is the cell's fraction, with an interface in it.
+fn halfWater(c: vec3i, d: i32, plus: bool, f: f32) -> f32 {
+  let e = unit(d);
+  let fm = phiCl(c - e); let fp = phiCl(c + e);
+  if ((fp - f) * (f - fm) <= 0.0) { return f; }
+  let n = vec3f(phiCl(c + vec3i(1, 0, 0)) - phiCl(c - vec3i(1, 0, 0)), phiCl(c + vec3i(0, 1, 0)) - phiCl(c - vec3i(0, 1, 0)), phiCl(c + vec3i(0, 0, 1)) - phiCl(c - vec3i(0, 0, 1)));
+  let bt = 2.3 * abs(n[d]) / max(length(n), 1e-12) + 0.01;
+  let gam = sign(fp - fm);
+  let K = bt * (2.0 * f - 1.0) / gam;
+  let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
+  var v: f32;
+  if (plus) { v = 0.5 * (0.5 + gam / bt * (lncosh(bt * (1.0 - xt)) - lncosh(bt * (0.5 - xt)))); }
+  else { v = 0.5 * (0.5 + gam / bt * (lncosh(bt * (0.5 - xt)) - lncosh(bt * xt))); }
+  return 2.0 * clamp(v, max(0.0, f - 0.5), min(0.5, f));
+}
+// Water fraction of the fluid in the control volume of the face between cell
+// up and the cell below it along d, whose fractions are fUp and fLow. phi is
+// the water fraction of the fluid, so near the ball (cut) each half counts
+// with the share of its cell that the ball leaves to the fluid.
+fn faceFluid(up: vec3i, d: i32, fUp: f32, fLow: f32, cut: bool) -> f32 {
+  var hu = clamp(fUp, 0.0, 1.0); var hl = clamp(fLow, 0.0, 1.0);
+  if (hu >= FULL_EPS && hu <= 1.0 - FULL_EPS) { hu = halfWater(up, d, false, hu); }
+  if (hl >= FULL_EPS && hl <= 1.0 - FULL_EPS) { hl = halfWater(up - unit(d), d, true, hl); }
+  var m = 0.5 * (hu + hl);
+  if (cut && nearCut(up)) {
+    let t0 = share(up); let t1 = share(up - unit(d));
+    if (t0 + t1 >= 1e-6) { m = (t0 * hu + t1 * hl) / (t0 + t1); }
   }
-  return vec4f(a, v);
+  m = clamp(m, 0.0, 1.0);
+  return select(m, 1.0, m > 1.0 - FULL_EPS);
 }
 `;
 const coefWgsl = (g) => head(g) + /* wgsl */ `
@@ -532,7 +831,7 @@ const coefWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(14) var hatB: texture_3d<f32>;
 ${CARRIED}
 fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + ${g.ny} * c.z)] >> u32(c.x & 31)) & 1u) == 1u; }
-` + NEARW(g) + BODY_AT + CELL + /* wgsl */ `
+` + NEARW(g) + bodyAt(g, 15) + faceCv() + CELL + /* wgsl */ `
   let f0 = phi[i];
   let open0 = isOpen(c);
   let pin0 = open0 && f0 < PIN_EPS;
@@ -545,16 +844,16 @@ fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + 
   for (var d = 0; d < 3; d++) {
     var xf = (vec3f(c) + 0.5) * DX;
     if (c[d] < IDIMS[d] - 1) {
-      var xp = xf; xp[d] += 0.5 * DX; let sp = solid(xp).x; sumOpen += sp;
-      let fu = faceWater(f0, phi[i + STR[d]]);
+      var xp = xf; xp[d] += 0.5 * DX; let sp = solid(xp, d).x; sumOpen += sp;
+      let fu = faceFluid(c + unit(d), d, phi[i + STR[d]], f0, true);
       if (sp < 1.0 || fu < 1.0) { plain = false; near = near && isNear(sp / mix(P.rhoA, P.rhoW, fu), P.cw); }
     }
     if (c[d] == 0) { w[d] = 0.0; continue; }
     xf[d] -= 0.5 * DX;
     let nb = i - STR[d];
     let fn_ = phi[nb];
-    let s = solid(xf);
-    let fw = faceWater(f0, fn_);
+    let s = solid(xf, d);
+    let fw = faceFluid(c, d, f0, fn_, true);
     o[d] = s.x / mix(P.rhoA, P.rhoW, fw);
     if (s.x < 1.0 || fw < 1.0) { plain = false; near = near && isNear(o[d], P.cw); }
     sumOpen += s.x;
@@ -600,8 +899,8 @@ fn gkAt(c: vec3i) -> vec3f {
   let xc = (vec3f(c) + 0.5) * DX;
   for (var d = 0; d < 3; d++) {
     var am = 1.0; var ap = 1.0;
-    if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; am = solid(x).x; }
-    if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; ap = solid(x).x; }
+    if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; am = solid(x, d).x; }
+    if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; ap = solid(x, d).x; }
     gk[d] = am - ap;
   }
   return gk;
@@ -636,12 +935,15 @@ const residWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(9) var<storage, read> velY: array<f32>;
 @group(0) @binding(10) var<storage, read> velZ: array<f32>;
 fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) { return velY[i]; } return velZ[i]; }
-` + KIND(g) + BODY_AT + GK + SCELL + /* wgsl */ `
+` + KIND(g) + bodyAt(g, 11) + GK + SCELL + /* wgsl */ `
   let kd = kindOf(c);
   if (kd == 0u || kd == 3u) { r[i] = 0.0; return; }
   let n = idx(c);
   // Missing volume in cells, and the expansion rate that returns it in one step.
-  let missing = f32(i32(P.volA - atomicLoad(&vol[0]))) / 64.0 + f32(i32(P.volB - atomicLoad(&vol[1]))) / 4194304.0;
+  // The whole units that vol[1] holds (see the pack pass) go to vol[0]
+  // first, so both differences are small integers.
+  let low = atomicLoad(&vol[1]);
+  let missing = f32(i32(P.volA - (atomicLoad(&vol[0]) + (low >> 16u)))) / 64.0 + f32(i32(P.volB - (low & 0xffffu))) / 4194304.0;
   let rate = P.volGain * missing / (max(P.volTarget, 1.0) * P.dt);
   // Flux through a face: the fluid through its open part and the body through
   // the rest.
@@ -650,8 +952,8 @@ fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) 
   if (nearBody(c)) {
     let xc = (vec3f(c) + 0.5) * DX;
     for (var d = 0; d < 3; d++) {
-      if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; let s = solid(x); div -= s.x * v[d] + (1.0 - s.x) * s.yzw[d]; }
-      if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; let s = solid(x); div += s.x * velComp(n + STR[d], d) + (1.0 - s.x) * s.yzw[d]; }
+      if (c[d] > 0) { var x = xc; x[d] -= 0.5 * DX; let s = solid(x, d); div -= s.x * v[d] + (1.0 - s.x) * s.yzw[d]; }
+      if (c[d] < IDIMS[d] - 1) { var x = xc; x[d] += 0.5 * DX; let s = solid(x, d); div += s.x * velComp(n + STR[d], d) + (1.0 - s.x) * s.yzw[d]; }
     }
   } else {
     div = -(v.x + v.y + v.z);
@@ -681,7 +983,7 @@ const projectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(7) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
 @group(0) @binding(8) var<storage, read_write> velY: array<f32>;
 @group(0) @binding(9) var<storage, read_write> velZ: array<f32>;
-${Q16}` + BODY_AT + CELL + /* wgsl */ `
+${Q16}` + bodyAt(g, 10) + faceCv() + CELL + /* wgsl */ `
   var w = vec3f(velX[i], velY[i], velZ[i]);
   let f0 = phi[i];
   let pi = p[sidx(c)];
@@ -691,9 +993,9 @@ ${Q16}` + BODY_AT + CELL + /* wgsl */ `
     if (c[d] == 0) { w[d] = 0.0; continue; }
     let nb = i - STR[d];
     var xf = (vec3f(c) + 0.5) * DX; xf[d] -= 0.5 * DX;
-    rho[d] = mix(P.rhoA, P.rhoW, faceWater(f0, phi[nb]));
+    rho[d] = mix(P.rhoA, P.rhoW, faceFluid(c, d, f0, phi[nb], true));
     // solid() returns the body's new velocity here.
-    let s = solid(xf);
+    let s = solid(xf, d);
     var u = s.yzw[d];
     if (s.x > 0.0) { u = clamp(w[d] - (pi - p[sidx(c - unit(d))]) / (P.pk * rho[d]), -P.vmax, P.vmax); }
     uf[d] = u;
@@ -716,6 +1018,150 @@ ${Q16}` + BODY_AT + CELL + /* wgsl */ `
 }
 `;
 
+// Free slip at the ball, for the velocity transport. The transport reads the
+// fluid's velocity at points next to the surface and at faces the surface has
+// just uncovered, so the field has to continue into the ball. The wall says
+// how: the normal velocity is the ball's, and a fluid without viscosity gains
+// no vorticity at the wall, so the tangential velocity relative to the ball
+// times the distance r from the centre has no gradient along the normal. Each
+// closed face therefore takes the fluid's velocity at its mirror image in the
+// surface (at 2R - r), with the normal part reversed and the tangential part
+// times (2R - r) / r, and the density found there. Faces deeper than half the
+// radius take the ball's velocity. This pass rewrites the texels of the cells
+// around the ball that have a closed face.
+const bodySlipWgsl = (g, span) => head(g) + /* wgsl */ `
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
+@group(0) @binding(2) var<storage, read> phi: array<f32>;
+@group(0) @binding(3) var<storage, read> velX: array<f32>;
+@group(0) @binding(4) var<storage, read> velY: array<f32>;
+@group(0) @binding(5) var<storage, read> velZ: array<f32>;
+@group(0) @binding(6) var pairA: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(7) var pairB: texture_storage_3d<rgba16float, write>;
+const SPAN = ${span};
+fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) { return velY[i]; } return velZ[i]; }
+${Q16}` + bodyAt(g, 8) + faceCv() + /* wgsl */ `
+// The fluid's velocity and density on the lower face of cell c along d, and
+// 1 if the face has an open part. The velocity buffers hold the flux through
+// the whole face, a u + (1 - a) V.
+fn faceOf(c: vec3i, d: i32, own: bool) -> vec3f {
+  if (!inside(c) || c[d] == 0) { return vec3f(0.0); }
+  var xf = (vec3f(c) + 0.5) * DX; xf[d] -= 0.5 * DX;
+  let s = solid(xf, d);
+  if (s.x == 0.0) { return vec3f(0.0); }
+  let i = idx(c);
+  // A cell's own face gets the density the projection wrote. A face read for
+  // an image is outside the ball, where the shares matter only if the water
+  // surface crosses a cut cell.
+  let fw = faceFluid(c, d, phi[i], phi[i - STR[d]], own);
+  return vec3f((velComp(i, d) - (1.0 - s.x) * s.yzw[d]) / s.x, mix(P.rhoA, P.rhoW, fw), 1.0);
+}
+// Momentum, density and weight of component d at position q (in cells),
+// interpolated from the faces with an open part.
+fn openAt(q: vec3f, d: i32) -> vec3f {
+  var t = q - 0.5; t[d] += 0.5;
+  let base = vec3i(floor(t)); let fr = t - vec3f(base);
+  var sum = vec3f(0.0);
+  for (var e = 0; e < 8; e++) {
+    let o = vec3i(e & 1, (e >> 1) & 1, e >> 2);
+    let f = faceOf(base + o, d, false);
+    let w3 = mix(1.0 - fr, fr, vec3f(o));
+    sum += w3.x * w3.y * w3.z * f.z * vec3f(f.x * f.y, f.y, 1.0);
+  }
+  return sum;
+}
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  if (P.nBodies == 0u || any(gid >= vec3u(u32(SPAN)))) { return; }
+  let B = bodies[0];
+  let c = vec3i(floor((B.pos - B.radius) * INV_DX)) - 1 + vec3i(gid);
+  // A cell whose centre is more than 1.21 cells outside the surface has no
+  // closed face: its faces are half a cell from it and a face is open when
+  // its centre is 0.71 cells outside.
+  if (!inside(c) || length((vec3f(c) + 0.5) * DX - B.pos) - B.radius > 1.21 * DX) { return; }
+  {
+    var uf = vec3f(0.0); var rho = vec3f(mix(P.rhoA, P.rhoW, clamp(phi[idx(c)], 0.0, 1.0)));
+    var closed = false;
+    for (var d = 0; d < 3; d++) {
+      if (c[d] == 0) { continue; }
+      let own = faceOf(c, d, true);
+      if (own.z > 0.0) { uf[d] = own.x; rho[d] = own.y; continue; }
+      closed = true;
+      var xf = (vec3f(c) + 0.5) * DX; xf[d] -= 0.5 * DX;
+      let rel = xf - B.pos; let r = length(rel);
+      uf[d] = B.vel[d]; rho[d] = P.rhoA;
+      if (r < 0.5 * B.radius) { continue; }
+      let nrm = rel / r;
+      let qm = clamp((B.pos + (2.0 * B.radius - r) * nrm) * INV_DX, vec3f(0.0), DIMS);
+      var um = B.vel;
+      for (var e = 0; e < 3; e++) {
+        let s = openAt(qm, e);
+        if (s.z > 0.0 && s.y > 0.0) { um[e] = s.x / s.y; if (e == d) { rho[d] = s.y / s.z; } }
+      }
+      let ur = um - B.vel; let un = dot(ur, nrm) * nrm;
+      uf[d] = (B.vel - un + (ur - un) * ((2.0 * B.radius - r) / r))[d];
+    }
+    if (!closed) { return; }
+    let rq = q16(rho); let mq = q16(rq * uf);
+    textureStore(pairA, c, vec4f(mq.x, rq.x, mq.y, rq.y));
+    textureStore(pairB, c, vec4f(mq.z, rq.z, 0.0, 0.0));
+  }
+}
+`;
+
+// The pressure of a cell belongs to the cell's centre, and the solve sums it
+// over the closed face areas (G) as the force on the ball. The piece of the
+// hull in the cell is not at the centre. Between the two the pressure changes
+// by rho (g - Du/Dt) times the distance, and gravity's part of that is known.
+// Integrated over the piece it is, by the divergence theorem, g times (the
+// mass of fluid the ball's part of the cell displaces - the weight the closed
+// parts of the cell's upper and lower faces already carry in the solve, which
+// is half a cell of fluid on each). The cell's two halves, below and above
+// its centre, have the densities the face densities are made from (faceCv),
+// and the ball's volume is divided between them as a cross-section that is
+// quadratic in height divides it: half each, plus or minus an eighth of the
+// difference of the two closed areas. Without this term the lift on a
+// floating ball is rho g times the ball's volume as the face areas sample
+// it, whose change with height is wrong by up to dx / radius. The part from
+// the fluid's acceleration is not known before the solve and is left out.
+// The pass runs after the ball has moved and the cut table and the water are
+// those of the solve, and adds the force to the ball's velocity as the weight
+// was added.
+const bodyHullWgsl = (g, span) => head(g) + /* wgsl */ `
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> bodies: array<Body, ${MAX_BODIES}>;
+@group(0) @binding(2) var<storage, read> phi: array<f32>;
+const SPAN = ${span};
+var<workgroup> part: array<f32, 256>;
+` + bodyAt(g, 3) + faceCv() + /* wgsl */ `
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_index) t: u32) {
+  let B = bodies[0];
+  let lo = vec3i(floor((B.pos - B.radius) * INV_DX)) - 1;
+  var w = 0.0;
+  for (var n = i32(t); n < SPAN * SPAN * SPAN; n += 256) {
+    let c = lo + vec3i(n % SPAN, (n / SPAN) % SPAN, n / (SPAN * SPAN));
+    if (!inside(c)) { continue; }
+    let ct = cutAt(c);
+    let below = 1.0 - ct.y; let above = 1.0 - cutAt(c + vec3i(0, 1, 0)).y;
+    if (ct.w >= 1.0 && below + above == 0.0) { continue; }
+    let f = clamp(phi[idx(c)], 0.0, 1.0);
+    var fl = f; var fu = f;
+    if (f >= FULL_EPS && f <= 1.0 - FULL_EPS) { fl = halfWater(c, 1, false, f); fu = halfWater(c, 1, true, f); }
+    let rl = mix(P.rhoA, P.rhoW, fl); let ru = mix(P.rhoA, P.rhoW, fu);
+    let half = 0.5 * (1.0 - ct.w); let tilt = 0.125 * (below - above);
+    w += rl * (half + tilt - 0.5 * below) + ru * (half - tilt - 0.5 * above);
+  }
+  part[t] = w;
+  workgroupBarrier();
+  if (t != 0u || P.nBodies == 0u) { return; }
+  var sum = 0.0;
+  for (var k = 0; k < 256; k++) { sum += part[k]; }
+  let lift = P.g * DX * DX * DX * sum;
+  bodies[0].vel.y = B.vel.y + P.dt * lift / B.mass;
+  bodies[0].lift = lift;
+}
+`;
 // (dx^3 / M) G^T v into cgs[0], summed over the cells around the body by 256
 // threads.
 const bodyDotWgsl = (g, span) => head(g) + /* wgsl */ `
@@ -725,7 +1171,7 @@ const bodyDotWgsl = (g, span) => head(g) + /* wgsl */ `
 @group(0) @binding(3) var<storage, read_write> cgs: array<vec4f, 4>;
 const SPAN = ${span};
 var<workgroup> pF: array<vec3f, 256>;
-` + BODY_AT + GK + /* wgsl */ `
+` + bodyAt(g, 4) + GK + /* wgsl */ `
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) t: u32) {
   let B = bodies[0];
@@ -755,10 +1201,10 @@ fn main(@builtin(local_invocation_index) t: u32) {
 // a step), and t is not stored.
 const matvecWgsl = (g, wg, first, keep = true) => head(g) + ['var<storage, read> coef: array<vec4f>', 'var<storage, read> z: array<f32>', 'var<storage, read> r: array<f32>',
   'var<storage, read_write> part: array<vec4f>', 'var<uniform> cgs: array<vec4f, 4>', 'var<uniform> P: Params', `var<uniform> bodies: array<Body, ${MAX_BODIES}>`,
-  'var<storage, read> kind: array<u32>', ...(keep ? ['var<storage, read_write> t: array<f32>'] : []), ...(first ? [] : ['var<storage, read> s: array<f32>'])]
+  'var<storage, read> kind: array<u32>', 'var cutT: texture_3d<f32>', ...(keep ? ['var<storage, read_write> t: array<f32>'] : []), ...(first ? [] : ['var<storage, read> s: array<f32>'])]
   .map((v, k) => `@group(0) @binding(${k}) ${v};\n`).join('') + /* wgsl */ `
 var<workgroup> ws: array<vec3f, 64>;
-` + KIND(g) + BODY_AT + GK + /* wgsl */ `
+` + KIND(g) + bodyAt(g, null) + GK + /* wgsl */ `
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wid: vec3u) {
   let c = vec3i(gid);
@@ -1343,9 +1789,10 @@ const bodySolveWgsl = (g, span) => head(g) + CONTROL + /* wgsl */ `
 @group(0) @binding(1) var<storage, read> p: array<f32>;
 @group(0) @binding(2) var<uniform> ctl: array<Control, ${MAX_BODIES}>;
 @group(0) @binding(3) var<storage, read_write> bodies: array<Body, ${MAX_BODIES}>;
+@group(0) @binding(4) var<storage, read_write> ball0: array<vec4f, 2>;
 const SPAN = ${span};
 var<workgroup> pF: array<vec3f, 256>;
-` + BODY_AT + GK + /* wgsl */ `
+` + bodyAt(g, 5) + GK + /* wgsl */ `
 @compute @workgroup_size(256)
 fn main(@builtin(local_invocation_index) t: u32) {
   let B = bodies[0];
@@ -1377,17 +1824,21 @@ fn main(@builtin(local_invocation_index) t: u32) {
   }
   nb.dv = v - B.vel;
   nb.vel = v;
-  nb.force = impulse / P.dt;
+  nb.force = impulse / P.dt + vec3f(0.0, B.lift, 0.0);
   bodies[0] = nb;
+  // The ball as the projection that follows sees it. The next step's volume
+  // transport splits the flux on each face into the fluid's part and the
+  // ball's with it. The mass is zero while there is no such record.
+  ball0[0] = vec4f(nb.pos, nb.radius); ball0[1] = vec4f(nb.vel, nb.mass);
 }
 `;
 
 // ---- field for rendering ----------------------------------------------------
 // Volume fraction smoothed with a (1 c 1)/(c + 2) kernel per axis. A larger c
 // keeps smaller bubbles and drops above the 0.5 level: with c = 6 a pocket two
-// cells wide survives, with c = 2 it needs three. The inside of a body holds
-// placeholder air in the solver, so cells inside or cut by a body take the
-// value found 1.5 cells outside its surface instead.
+// cells wide survives, with c = 2 it needs three. A cell inside a body holds no
+// fluid and the fraction stored there has no meaning, so cells inside or cut
+// by a body take the value found 1.5 cells outside its surface instead.
 const fieldWgsl = (g, centre) => head(g) + /* wgsl */ `
 const WC = ${fl(centre)};
 @group(0) @binding(0) var<uniform> P: Params;
@@ -1545,7 +1996,7 @@ export class Fluid {
       autoThinc: false, maxThinc: 6, cfl: 2.9, omega: 1, handSpeed: 5, nBodies: 1, maxRadius: 0.08, ...opts,
     };
     this.device = device;
-    const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx, cfl: o.cfl, near: o.near };
+    const g = this.grid = { nx: o.nx, ny: o.ny, nz: o.nz, dx: o.lx / o.nx, cfl: o.cfl, near: o.near, reach: cutReach(o.lx / o.nx, o.maxRadius) };
     this.size = [g.nx * g.dx, g.ny * g.dx, g.nz * g.dx];
     this.n = g.nx * g.ny * g.nz;
     // The coupled solve has one body.
@@ -1563,7 +2014,9 @@ export class Fluid {
     // The volume fraction is in phi[0]. A transport sub-step goes 0 -> 1 -> 2 -> 0.
     this.phi = [buf(n * 4), buf(n * 4), buf(n * 4)];
     this.subBuf = buf(16);
-    this.whichBuf = Array.from({ length: o.maxThinc }, (_, m) => { const b = buf(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST); device.queue.writeBuffer(b, 0, new Float32Array([m, 0, 0, 0])); return b; });
+    this.ballBuf = buf(32, S | GPUBufferUsage.UNIFORM);
+    // x: the sub-step, y: 1 when the passes run z y x.
+    this.whichBuf = Array.from({ length: o.maxThinc }, (_, m) => [0, 1].map((order) => { const b = buf(16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST); device.queue.writeBuffer(b, 0, new Float32Array([m, order, 0, 0])); return b; }));
     this.dispatched = 1;
     this.flag = buf(n);
     const words = (g.nx / 32) * g.ny * g.nz;
@@ -1594,6 +2047,8 @@ export class Fluid {
       res.push(t); return t;
     };
     this.pairA = tex(); this.pairB = tex();
+    this.cutTex = device.createTexture({ size: [g.reach, g.reach, g.reach], dimension: '3d', format: 'rgba32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+    res.push(this.cutTex); this.cutView = this.cutTex.createView();
     this.hatA = tex(); this.hatB = tex();
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
@@ -1680,16 +2135,22 @@ export class Fluid {
     const th = {};
     for (const [key, dir, first, last] of [['fx', 0, true, false], ['fz', 2, true, false], ['my', 1, false, false], ['lz', 2, false, true], ['lx', 0, false, true]]) {
       th[key] = this.#pipe(thincWgsl(g, dir, first, last, o.clampPhi !== false), 'thinc-' + key);
+      th['b' + key] = this.#pipe(thincWgsl(g, dir, first, last, o.clampPhi !== false, g.reach), 'thinc-ball-' + key);
     }
+    const reachCount = Array(3).fill(Math.ceil(g.reach / 4));
+    J.cut = job(this.#pipe(cutTableWgsl(g), 'cut-table'), [P, this.bodyBuf, this.cutView], reachCount);
     {
       const [a, b, c] = this.phi;
       // J.thinc[sub-step][order]: the three passes.
       J.thinc = this.whichBuf.map((w) => {
         // The passes whose name starts with f are the first of a sub-step.
-        const mk = (key, s, d) => job(th[key], [this.vel['xyz'.indexOf(key[1])], s, this.flag, d, this.subBuf, w, ...(key[0] === 'f' ? [this.kind] : [])], cells);
+        const mk = (key, s, d, order) => [
+          job(th[key], [this.vel['xyz'.indexOf(key[1])], s, this.flag, d, this.subBuf, w[order], this.ballBuf, ...(key[0] === 'f' ? [this.kind] : [])], cells),
+          job(th['b' + key], [this.vel['xyz'.indexOf(key[1])], s, this.flag, d, this.subBuf, w[order], this.ballBuf, this.cutView], reachCount),
+        ];
         return [
-          [mk('fx', a, b), mk('my', b, c), mk('lz', c, a)],
-          [mk('fz', a, b), mk('my', b, c), mk('lx', c, a)],
+          [...mk('fx', a, b, 0), ...mk('my', b, c, 0), ...mk('lz', c, a, 0)],
+          [...mk('fz', a, b, 1), ...mk('my', b, c, 1), ...mk('lx', c, a, 1)],
         ];
       });
     }
@@ -1701,14 +2162,14 @@ export class Fluid {
     const fX = job(this.#pipe(floodXWgsl(g), 'flood-x'), [this.air, this.open], c8(g.ny, g.nz));
     const fY = job(this.#pipe(floodScanWgsl(g, 1), 'flood-y'), [this.air, this.open], c8(WX, g.nz));
     const fZ = job(this.#pipe(floodScanWgsl(g, 2), 'flood-z'), [this.air, this.open], c8(WX, g.ny));
-    J.flood = [0, 1].map((k) => [job(pPack, [this.phi[k], this.air, this.volBuf], [Math.ceil(WX / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)]), fInit, fX, fZ, fY, fX, fZ]);
+    J.flood = [0, 1].map((k) => [job(pPack, [this.phi[k], this.air, this.volBuf, P, this.bodyBuf, this.cutView], [Math.ceil(WX / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)]), fInit, fX, fZ, fY, fX, fZ]);
 
     const pc = this.#pipe(coefWgsl(g), 'coef');
     const half = this.half;
-    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, ...pairs, ...hats], cells));
-    J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs, this.kind, this.vel[1], this.vel[2]], cells);
+    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, ...pairs, ...hats, this.cutView], cells));
+    J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs, this.kind, this.vel[1], this.vel[2], this.cutView], cells);
     const pp = this.#pipe(projectWgsl(g), 'project');
-    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], ...pairs, this.fastBuf, this.bodyBuf, this.vel[1], this.vel[2]], cells));
+    J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], ...pairs, this.fastBuf, this.bodyBuf, this.vel[1], this.vel[2], this.cutView], cells));
 
     // The multigrid cycle works on z with right-hand side r.
     // The jobs of the fine level that hold z come twice: for z in this.z, and
@@ -1740,12 +2201,15 @@ export class Fluid {
 
     const span = Math.ceil(2 * o.maxRadius / g.dx) + 3;
     J.bodyMove = job(this.#pipe(bodyMoveWgsl(g), 'body-move'), [P, this.ctlBuf, this.bodyBuf, this.volBuf, this.fastBuf, this.subBuf], [1, 1, 1]);
-    J.bodySolve = job(this.#pipe(bodySolveWgsl(g, span), 'body-solve'), [P, this.p, this.ctlBuf, this.bodyBuf], [1, 1, 1]);
+    J.bodySlip = [0, 1].map((k) => job(this.#pipe(bodySlipWgsl(g, span), 'body-slip'), [P, this.bodyBuf, this.phi[k], ...this.vel, ...pairs, this.cutView], [Math.ceil(span / 4), Math.ceil(span / 4), Math.ceil(span / 4)]));
+    J.bodySolve = job(this.#pipe(bodySolveWgsl(g, span), 'body-solve'), [P, this.p, this.ctlBuf, this.bodyBuf, this.ballBuf, this.cutView], [1, 1, 1]);
+    const ph = this.#pipe(bodyHullWgsl(g, span), 'body-hull');
+    J.bodyHull = [0, 1].map((k) => job(ph, [P, this.bodyBuf, this.phi[k], this.cutView], [1, 1, 1]));
     const pd = this.#pipe(bodyDotWgsl(g, span), 'body-dot');
-    J.bodyDotX = job(pd, [P, this.p, this.bodyBuf, this.cgs], [1, 1, 1]);
-    J.bodyDotZ = job(pd, [P, this.z, this.bodyBuf, this.cgs], [1, 1, 1]);
-    J.alt.bodyDotZ = job(pd, [P, this.d, this.bodyBuf, this.cgs], [1, 1, 1]);
-    const mv = (z) => [this.coef, z, this.r, this.part, this.cgs, P, this.bodyBuf, this.kind];
+    J.bodyDotX = job(pd, [P, this.p, this.bodyBuf, this.cgs, this.cutView], [1, 1, 1]);
+    J.bodyDotZ = job(pd, [P, this.z, this.bodyBuf, this.cgs, this.cutView], [1, 1, 1]);
+    J.alt.bodyDotZ = job(pd, [P, this.d, this.bodyBuf, this.cgs, this.cutView], [1, 1, 1]);
+    const mv = (z) => [this.coef, z, this.r, this.part, this.cgs, P, this.bodyBuf, this.kind, this.cutView];
     J.matvecFirst = job(this.#pipe(matvecWgsl(g, cells, true), 'matvec-first'), [...mv(this.z), this.t], cells);
     J.reduce = [true, false].map((first) => job(this.#pipe(reduceWgsl(cells[0] * cells[1] * cells[2], first), 'reduce'), [this.part, this.cgs], [1, 1, 1]));
     J.updateLast = job(this.#pipe(updateWgsl(g, 'last'), 'update-last'), [this.cgs, this.z, this.kind, this.p, this.d], cells);
@@ -1793,7 +2257,11 @@ export class Fluid {
       p[this.sidx(i, j, k)] = o.rhoW * o.g * Math.max(0, o.depth - (j + 0.5) * g.dx) * DT_REF / g.dx;
     }
     const q = this.device.queue;
-    this.volTarget = total; this.writeParams();
+    // Kept until the first step: a ball placed in the water takes the place
+    // of some of it, and setBody recounts.
+    this.phi0 = phi; this.total0 = total;
+    q.writeBuffer(this.ballBuf, 0, new Float32Array(8));
+    this.volTarget = total; this.#retarget();
     this.phiCur = 0;
     q.writeBuffer(this.phi[0], 0, phi);
     q.writeBuffer(this.p, 0, new Float32Array(n));
@@ -1804,7 +2272,9 @@ export class Fluid {
     const pass = enc.beginComputePass();
     // With zero pressure this pass only fills the momentum and density
     // textures. The hydrostatic first guess is written after it.
+    this.runJob(pass, this.jobs.cut);
     this.runJob(pass, this.jobs.project[0]);
+    this.runJob(pass, this.jobs.bodySlip[0]);
     this.runJob(pass, this.jobs.field[0]);
     pass.end();
     q.submit([enc.finish()]);
@@ -1834,7 +2304,10 @@ export class Fluid {
     this.writeParams();
     this.phiCur = 0;
     encoder.copyBufferToBuffer(src.bodyBuf, 0, this.bodyBuf, 0, this.bodyBuf.size);
+    // The first eight numbers of a body are its centre, radius, velocity and mass.
+    encoder.copyBufferToBuffer(src.bodyBuf, 0, this.ballBuf, 0, 32);
     let pass = encoder.beginComputePass();
+    this.runJob(pass, J.cut);
     this.runJob(pass, A.phi[src.phiCur]);
     // Open air, coefficients and cell kinds of the new volume fraction. The
     // coefficient pass also writes a velocity, which the next pass replaces.
@@ -1847,6 +2320,7 @@ export class Fluid {
     encoder.clearBuffer(this.p);
     pass = encoder.beginComputePass();
     this.runJob(pass, J.project[0]);
+    this.runJob(pass, J.bodySlip[0]);
     this.runJob(pass, J.field[0]);
     this.runJob(pass, A.p);
     pass.end();
@@ -1858,12 +2332,72 @@ export class Fluid {
     return ((i + j + k) & 1) * (this.n / 2) + (i >> 1) + (g.nx / 2) * (j + g.ny * k);
   }
 
+  // The water volume the solver keeps: the fraction of each cell times the
+  // share of it that the ball leaves to the fluid, by the same geometry as
+  // the shaders (geom() above).
+  #retarget() {
+    if (!this.phi0) return;
+    this.volTarget = this.water(this.phi0, this.total0, this.bodies); this.writeParams();
+  }
+  // Water in the field phi, in cell volumes. phi is the water fraction of the
+  // fluid, so a cell counts its fraction times the share of the cell that the
+  // ball b ([x, y, z, radius]) leaves to the fluid. sum is the sum of phi.
+  // The share is the one the cut table holds in the shaders (shareOf).
+  water(phi, sum, b) {
+    const g = this.grid, o = this.opts, dx = g.dx, R = b[3];
+    if (!(o.nBodies > 0 && R > 0)) return sum;
+    const sector = (u, v, r2) => 0.5 * r2 * Math.atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]);
+    const discTri = (p, q, r2) => {
+      const e = [q[0] - p[0], q[1] - p[1]], a = e[0] * e[0] + e[1] * e[1], bb = p[0] * e[0] + p[1] * e[1], c = p[0] * p[0] + p[1] * p[1] - r2;
+      const disc = bb * bb - a * c;
+      if (disc <= 0) return sector(p, q, r2);
+      const s = Math.sqrt(disc), t1 = (-bb - s) / a, t2 = (-bb + s) / a;
+      if (t1 >= 1 || t2 <= 0) return sector(p, q, r2);
+      const ta = Math.max(t1, 0), tb = Math.min(t2, 1), pa = [p[0] + ta * e[0], p[1] + ta * e[1]], pb = [p[0] + tb * e[0], p[1] + tb * e[1]];
+      return 0.5 * (pa[0] * pb[1] - pa[1] * pb[0]) + (t1 > 0 ? sector(p, pa, r2) : 0) + (t2 < 1 ? sector(pb, q, r2) : 0);
+    };
+    // rel and rc in cells.
+    const faceOpen = (rel, rc, d) => {
+      const sc = Math.hypot(...rel) - rc;
+      if (sc >= 0.71) return 1;
+      if (sc <= -0.71) return 0;
+      const r2 = rc * rc - rel[d] * rel[d];
+      if (r2 <= 0) return 1;
+      const u = rel[(d + 1) % 3], v = rel[(d + 2) % 3];
+      const P = [[u - 0.5, v - 0.5], [u + 0.5, v - 0.5], [u + 0.5, v + 0.5], [u - 0.5, v + 0.5]];
+      if (P.every((c) => c[0] * c[0] + c[1] * c[1] <= r2)) return 0;
+      let area = 0;
+      for (let k = 0; k < 4; k++) area += discTri(P[k], P[(k + 1) & 3], r2);
+      return Math.min(1, Math.max(0, 1 - area));
+    };
+    const share = (rel, rc) => {
+      const sc = Math.hypot(...rel) - rc;
+      if (sc >= 0.87) return 1;
+      if (sc <= -0.87) return 0;
+      let sum = 0; const gk = [0, 0, 0];
+      for (let d = 0; d < 3; d++) {
+        const x = rel.slice(); x[d] -= 0.5; const am = faceOpen(x, rc, d);
+        x[d] += 1; const ap = faceOpen(x, rc, d);
+        sum += am + ap; gk[d] = am - ap;
+      }
+      const n = Math.hypot(...gk), piece = 2 * n / (1 + Math.sqrt(Math.max(1 - n / (Math.PI * rc * rc), 0)));
+      return Math.min(1, Math.max(0, sum / 6 + (-(rel[0] * gk[0] + rel[1] * gk[1] + rel[2] * gk[2]) - rc * piece) / 3));
+    };
+    const lo = [0, 1, 2].map((d) => Math.max(0, Math.floor((b[d] - R) / dx) - 1)), hi = [0, 1, 2].map((d) => Math.min([g.nx, g.ny, g.nz][d] - 1, Math.floor((b[d] + R) / dx) + 1));
+    let total = sum;
+    for (let k = lo[2]; k <= hi[2]; k++) for (let j = lo[1]; j <= hi[1]; j++) for (let i = lo[0]; i <= hi[0]; i++) {
+      const f = phi[i + g.nx * (j + g.ny * k)];
+      if (f > 0) total -= f * (1 - share([i + 0.5 - b[0] / dx, j + 0.5 - b[1] / dx, k + 0.5 - b[2] / dx], R / dx));
+    }
+    return total;
+  }
   setBody(i, { pos, radius, density, vel = [0, 0, 0] }) {
     const b = this.bodies, o = i * BODY_FLOATS;
     b.fill(0, o, o + BODY_FLOATS);
     b.set(pos, o); b[o + 3] = radius; b.set(vel, o + 4);
     b[o + 7] = density * (4 / 3) * Math.PI * radius ** 3;
     this.device.queue.writeBuffer(this.bodyBuf, 0, b);
+    this.#retarget();
   }
   setControl(i, { target = [0, 0, 0], grab = 0, resetPos = null, kSpring = 500, cSpring = 30, maxForce = 120, maxSpeed = this.opts.handSpeed }) {
     const c = this.ctl, o = i * 12;
@@ -1929,6 +2463,10 @@ export class Fluid {
     this.runJob(pass, J.advect);
     for (let m = 0; m < this.dispatched; m++) for (const j of J.thinc[m][(this.thincParity + m) & 1]) this.runJob(pass, j);
     this.thincParity ^= 1;
+    // The transport read the cut table of the ball before it moved. From here
+    // on the table is that of the ball where it is now.
+    this.runJob(pass, J.cut);
+    this.runJob(pass, J.bodyHull[this.phiCur]);
     for (const j of J.flood[this.phiCur]) this.runJob(pass, j);
     this.runJob(pass, J.coef[this.phiCur]);
     for (const L of this.levels) this.runJob(pass, L.build);
@@ -1937,11 +2475,13 @@ export class Fluid {
   finish(pass) {
     this.runJob(pass, this.jobs.bodySolve);
     this.runJob(pass, this.jobs.project[this.phiCur]);
+    this.runJob(pass, this.jobs.bodySlip[this.phiCur]);
   }
 
   // Advance n steps of length dt.
   // pass: an optional descriptor for the compute pass, to time it.
   step(encoder, n = 1, passDesc) {
+    this.phi0 = null;
     const o = this.opts;
     // Sub-steps to dispatch: enough for twice the fastest velocity of the last
     // frame read back (the reading is one or two frames old), and while the

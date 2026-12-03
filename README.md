@@ -23,7 +23,9 @@ rate, `?scale=0.5` the render resolution and `?n=2` the steps per frame.
 `?free` runs the loop free of the display, `?depth=2` sets how many frames
 that loop keeps in flight, `?fresh` ignores the grid kept from the last visit,
 `?notime` switches GPU timestamps off, `?r=0.05` sets the ball radius in
-metres.
+metres. `?tank=0.9` sets the length of the tank in metres (0.6 to 1.2), keeping its
+proportions and the grid, so the cells shrink with it: 0.70 cm on 128×64×64
+at 0.9 m against 0.94 cm at 1.2 m.
 
 The project's goals and rules are in `CLAUDE.md`.
 
@@ -72,6 +74,40 @@ Simulation (`src/fluid.js`), all in compute shaders:
   own velocity on its open part and the ball's velocity on the closed part;
   the flux through the face is the area-weighted sum, and only that flux
   enters the divergence.
+- The open part of a face is the exact area of the face's square outside the
+  circle in which the sphere meets the face's plane. The fluid volume of a
+  cut cell follows from its six face areas by the divergence theorem. Both
+  are computed once a step for a box of cells around the ball and kept in a
+  3D texture that every pass reads, so the two cells that share a face use
+  one number for it.
+- The volume fraction is the water's share of the fluid in a cell, not of
+  the cell. Near the ball the transport moves water with the fluid's part of
+  each face flux and divides by the fluid volume the cell has after the
+  sub-step, so the ball displaces water by taking volume and no water is
+  created or lost at its surface: a ball towed through a tank full of water
+  leaves every cell at exactly 1.
+- The density of a face is the water inside the face's control volume (the
+  two half cells it joins), with the water placed inside each cell by the
+  tanh profile the transport uses. A flat surface anywhere in a cell then
+  has the hydrostatic pressure of its true height.
+- The solve takes the pressure of a cell at its centre and sums it over the
+  closed face areas as the force on the ball, but the piece of the hull
+  inside a cell is not at the centre. Between the two the pressure changes
+  by the density times (gravity minus the fluid's acceleration) times the
+  distance. Gravity's part of that is integrated over each piece: by the
+  divergence theorem it is g times (the mass of fluid the ball's part of the
+  cell displaces, minus the half cell of fluid that each closed face area
+  already carries in the solve). The two halves of a cell, below and above
+  its centre, have the densities the face densities are made from. Without
+  this term the lift on a floating sphere 7.5 cells in radius was off by
+  -0.46% to +0.30% depending on where the sphere sat in a cell, and its
+  change with height by 12% either way, which made the period of a small
+  bob depend on the water level within a cell by -3% to +3%. With it the
+  lift on a sphere in still water is within 0.01% at every height
+  (computed from the same geometry outside the solver), and a 9 mm drop
+  has its fourth turning point at 1.986 to 1.998 periods at four water
+  levels (`tools/f-heave.js --H=0.03 --DEPTH=0.9`, `0.906`, `0.91`,
+  `0.914`; it was 1.944 to 2.059).
 - Memory layout: the solver's vectors are stored by colour (all cells with
   even x + y + z, then the odd ones), so a red-black sweep writes a dense
   half of the array. A two-bit map marks each cell as open air, plain water,
@@ -176,8 +212,26 @@ not come from the equations.
   is first order as before.
 - The hand is a damped spring to the pointer (500 N/m, 30 N s/m, at most
   120 N and 5 m/s). The ball stops dead at a wall instead of bouncing.
-- A cell face less than 5% open counts as closed. Open air is held at
-  atmospheric pressure instead of being solved.
+- Open air is held at atmospheric pressure instead of being solved.
+- The ball's cut: the piece of the sphere inside a cut cell is given the
+  area of the spherical cap with the same vector area when the cell's fluid
+  volume is computed. Summed over a sphere of 7.5 cells radius the volumes
+  are 1.2e-4 low. A cell with less than 1e-3 of fluid keeps the water
+  fraction it had, because there is no fluid volume to divide by.
+- The hull force includes gravity's part of the pressure change between a
+  cell's centre and the hull, and not the part from the fluid's
+  acceleration, which is not known before the solve. It divides the ball's
+  volume in a cell between the cell's two halves as a cross-section that is
+  quadratic in height would (half each, plus or minus an eighth of the
+  difference of the closed areas above and below), and gives each half one
+  density. Both are exact for a cell full of water and approximate where
+  the water surface crosses a cut cell.
+- The velocity transport needs the fluid's velocity inside the ball next to
+  its surface. A closed face takes the velocity at its mirror image in the
+  surface with the normal part reversed and the tangential part scaled by
+  (2R - r) / r, which continues the flow without vorticity at the wall.
+  Faces deeper than half the radius take the ball's velocity. This is a
+  continuation of the field and not a solution inside the ball.
 - The pressure solve stops after two iterations, so each step leaves a
   residual (about 6% of the starting one in a fast drag).
 - A change of grid interpolates velocity, which does not conserve momentum
@@ -225,9 +279,22 @@ not come from the equations.
   the table.
 - The four corners of the tank are solid glass. The room, the tiles, the
   ball's paint, the lamp's strength and the exposure are a description of
-  the scene. The tone curve is the ACES fit, a display transform. The
-  surface is the 0.5 level of the volume fraction. The glass absorption
-  values were not checked against their source (Rubin 1985) in this work.
+  the scene. The tone curve is the ACES fit, a display transform. The glass
+  absorption values were not checked against their source (Rubin 1985) in
+  this work.
+- The drawn surface is the 0.5 level of the volume fraction after a filter
+  with the weights 1, 6, 1 along each axis, interpolated linearly between
+  cell centres. The 6 is a chosen number (`?fc=` sets it). For a flat
+  interface with the transport's own profile, computed in closed form: the
+  drawn height is off by up to 0.047 cells and the drawn slope by up to 50%
+  of the true slope, varying with the position of the interface in its
+  cell. With the weights 1, 1, 1 those are 0.001 cells and 2%, because the
+  mean over three cells of a step is linear in its position, but a drop
+  must then hold 13.5 cells of water to be drawn, against 1.2 to 3 now.
+  With no filter they are 0.061 cells and 70%, and a drop of half a cell is
+  drawn. In pictures of calm and of splashing water the three differ
+  little: the box is smoother and loses the small drops, no filter shows
+  more of them and more creases.
 
 ## Measured
 
@@ -236,15 +303,17 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 
 | grid | cells | cell size | one simulation step |
 | --- | --- | --- | --- |
-| low | 64×32×32 | 1.88 cm | 1.5 ms |
-| medium | 96×48×48 | 1.25 cm | 2.8 ms |
-| high | 128×64×64 | 0.94 cm | 5.5 ms |
-| ultra | 160×80×80 | 0.75 cm | 10.1 ms |
+| low | 64×32×32 | 1.88 cm | 1.7 ms |
+| medium | 96×48×48 | 1.25 cm | 3.0 ms |
+| high | 128×64×64 | 0.94 cm | 5.8 ms |
+| ultra | 160×80×80 | 0.75 cm | 10.4 ms |
 
 Those are steps of 1/120 s with two transport sub-steps in still water,
 where every water cell is plain, in the first seconds of load
-(`tools/f-perf.js`). Two rounds of work before they took 1.9, 4.4, 9.5 and
-17.2 ms, one round before 1.5, 3.0, 6.5 and 12.4 ms.
+(`tools/f-perf.js`). Three rounds of work before they took 1.9, 4.4, 9.5 and
+17.2 ms, two rounds before 1.5, 3.0, 6.5 and 12.4 ms, and one round before
+1.5, 2.8, 5.5 and 10.1 ms. The last round made the ball's geometry exact
+and added the hull force (below), which costs 0.2 to 0.3 ms of these steps.
 
 The last round changed where values are stored and which pass reads them,
 and no arithmetic: the volume fraction, velocity and pressure after a
@@ -296,6 +365,15 @@ row to a word that one thread writes, instead of a float per cell. The
 prolongation to the fine grid writes the cells of colour 0 only (0.08 to
 0.04 ms per cycle): the sweep after it is on colour 1 and overwrites those
 cells from their neighbours.
+
+The round after that changed the arithmetic: exact face areas at the ball,
+the water fraction as a share of the fluid, the face density of the
+control volume and the hull force (see How it works). On 128×64×64 a step
+of 1/60 s now takes 5.3 ms in still water, 6.8 ms (median) and 7.6 ms
+(slowest) in the 3 s drag, and on 160×80×80 9.7, 12.8 and 13.9 ms
+(`tools/f-step.js`). Of that, the table of the ball's cut takes 0.02 ms a
+step, the hull force 0.02 ms, and the transport's pass over the box of
+cells around the ball 0.09 ms per sub-step (`tools/f-prof.js`).
 
 Over-relaxed red-black sweeps were measured and not taken
 (`tools/f-conv.js --VSW=1.15,1.2`, the sweep before the restriction and the
@@ -411,6 +489,56 @@ the resolution goes down by a tenth and does not pass the failed value for
   page read the display as 85 to 90 Hz, drew a frame every refresh, and
   went to 37% resolution on 128×64×64.
 
+Drawing time at 2880×1750 on 128×64×64 just after a ball has plunged, with
+the GPU kept busy (`node tools/shot.mjs tools/s-perf.js --q=high --w=2880
+--h=1750`, ms per frame without a step):
+
+| view | before | after |
+|---|---|---|
+| the page's first view | 5.6 | 4.3 |
+| from the side | 5.2 | 4.2 |
+| close, the tank filling the screen | 9.4 | 7.3 |
+
+Two changes, and the picture differs by less than one of 255 levels on
+average (five at most, in a handful of pixels, from the rounding of the
+16-bit image that is no longer in between):
+
+- A frame drawn at the screen's resolution is written to the screen by the
+  pass that traces it, with the tone curve and the display's encoding in
+  that pass. The 16-bit image and the pass that copied it to the screen
+  cost 0.6 ms at this size; they remain for frames drawn at a lower
+  resolution.
+- A ray crosses a block of 16×16×16 cells that holds no interface in one
+  step. Counted per pixel in the first view, a ray took 6.8 steps across
+  empty blocks of 4×4×4 and 1.0 samples of the field; in the close view 23
+  and 5.9. The range of the larger block is stored in the texel of each of
+  its 64 small blocks, so the march still makes one look-up per step.
+
+Measured and not taken: remembering the block a sample is in, to skip the
+look-up of its range for the next sample in the same block, made the frame
+0.3 ms slower. Before the larger blocks, 0.9 ms of the frame was the lamp's
+light on the table, 0.4 ms of it the march that looks for water between a
+point of the table and the lamp. After both changes 1.2 ms of the frame
+does not depend on the number of pixels (from the same run at 1440×875:
+1.9, 2.4 and 2.7 ms).
+
+The map of the light on the floor is drawn from the light rays' landing
+points as triangles, and a triangle that lies across a wall is drawn again
+in each mirror image it reaches. All 259 000 triangles were drawn three
+times for that, two of the copies discarded in the vertex shader for nearly
+all of them. A compute pass now lists the triangles that need a copy, and
+an indirect draw takes the list: the part of a frame that does not depend
+on the number of pixels went from 1.14 to 0.99 ms (`s-perf.js` at 320×200),
+with the picture unchanged to one level of 255.
+
+Firefox 161 again after these changes, same window and compositor
+(`tools/p-drag.js`, one run): in still water a step takes 5.7 ms, the
+drawing 1.0 ms plus 2.8 ms for the pixels, and the GPU's time for a frame
+is 9.3 ms (11.8 before). Through 8 s of hard dragging the page stays at
+100% resolution and shows 60; the step takes 7.6 ms, the GPU's time for a
+frame is 11.8 to 12.7 ms, and a frame is finished 14 ms (median) after it
+was sent, against 15 and 25 ms at 90% resolution before.
+
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in
 55% of a refresh. The new grid is built beside the running one with its
@@ -430,26 +558,52 @@ Checks (`npm test`, more in `tools/`):
 
 - Still water stays still: speeds below 0.04 mm/s, volume constant to seven
   digits.
-- Sloshing (`tools/f-slosh.js`): the first mode has a period of 1.448 s
-  against 1.4448 s analytic, and its six peaks over three periods are 1.009,
-  1.007, 1.007, 1.008, 1.007 and 1.008 times the starting amplitude. With
-  the single look-up they fell to 0.980. The eighth mode on the low grid (a
-  wave 16 cells long, 0.2 cells high) keeps 1.07 down to 1.03 over ten half
-  periods; with the single look-up it fell from 1.005 to 0.73. Its period is
-  0.452 s against 0.438 s analytic. The first peak is above 1 with both
-  transports (1.07, and 1.02 on the high grid) and below 1 for a wave three
-  times as high; the cause was not found.
-- Added mass of a submerged sphere, from Newton's law: the ball is pushed
-  with a known force in still water without gravity, and its acceleration
-  gives the mass that moves with it. With the solve converged: 1.008, 0.994
-  and 1.002 times the potential-flow value (2/3) pi rho R^3 on the low,
-  medium and high grids. With the two iterations the page runs: 1.003, 1.008
-  and 1.016 (1.017, 1.020 and 1.027 with the single look-up). No added-mass
-  constant exists in the code.
-- A ball dropped onto the water: the heights of its first three bobs agree
-  to 5 mm between steps of 1/120 s and 1/60 s and to 1.5 mm between the low
-  and medium grids. The bobbing loses most of its height in three cycles by making
-  waves, and afterwards the ball rides the waves that the tank reflects back.
+- Sloshing (`tools/f-slosh.js`): the first mode has a period of 1.446 s
+  against 1.4448 s analytic, and its six peaks over three periods are 1.001,
+  0.997, 0.994, 0.994, 0.993 and 0.991 times the starting amplitude. With
+  the mean of the two cells' fractions as the face density they were
+  1.448 s and 1.009 to 1.007, and with the single look-up they fell to
+  0.980. The eighth mode on the low grid (a wave 16 cells long, 0.2 cells
+  high) has the peaks 1.023, 1.012, 1.002, 1.008, 0.991, 1.006, 1.000,
+  1.002, 1.001 and 1.001 over ten half periods; with the single look-up it
+  fell from 1.005 to 0.73. Its period is 0.449 s against 0.438 s analytic.
+  The first peak of that mode was 1.07 before this round.
+- Added mass of a submerged sphere, from Newton's law (`tools/f-added.js`):
+  the ball is pushed with a known force in still water without gravity, and
+  its acceleration gives the mass that moves with it. With the solve
+  converged: 0.996, 0.992 and 1.000 times the potential-flow value
+  (2/3) pi rho R^3 on the low, medium and high grids. With the two
+  iterations the page runs: 1.010, 0.998 and 1.005. No added-mass constant
+  exists in the code.
+- Added mass of a floating sphere (`tools/f-added-float.js`): a
+  half-submerged sphere pushed down from rest without gravity has half the
+  displaced mass as added mass, (1/3) pi rho R^3, because the potential is
+  zero on the flat surface. Measured: 0.992, 0.997, 1.005 and 0.997 times
+  that at 7.5 cells radius for four water levels within a cell, and 1.0001
+  at 11.25 cells.
+- A sphere towed at constant speed through water without a surface
+  (`tools/f-tow.js`) feels no force in potential flow. The drag coefficient
+  over the second half of four radii of travel is 0.090 at 7.5 cells radius.
+  It was 0.38 at the start of this round, before the exact areas and the
+  velocity continued into the ball without vorticity.
+- A submerged sphere on a spring (`tools/f-spring.js`) should keep its
+  amplitude and have the period that the potential-flow added mass gives.
+  Turning points at 0.502, 1.005, 1.502, 2.004, 2.501, 3.004 and 3.500
+  periods with 0.986, 0.970, 0.956, 0.942, 0.930, 0.917 and 0.904 of the
+  starting amplitude: 3% lost per period. At the start of this round it
+  was 15%.
+- A floating sphere released at its rest height (`tools/f-heave.js --H=0`,
+  7.5 cells radius) stays within 0.02 mm of it at three water levels within
+  a cell. With the surface exactly at the cell centres it moves by up to
+  0.5 mm.
+- A ball dropped onto the water (`tools/f-bob.js`): the heights of its first
+  three bobs (0.428, 0.399 and 0.378 m) agree to 2 mm between the low,
+  medium and high grids at a step of 1/120 s. They depend on the step: the
+  first bob is 0.421 m at 1/60 s, 0.428 at 1/120, 0.430 to 0.439 at 1/240
+  and 0.443 at 1/480 (low grid), so the entry loses less energy with a
+  smaller step and has not converged in the step. The bobbing loses most of
+  its height in three cycles by making waves, and afterwards the ball rides
+  the waves that the tank reflects back.
 - Light on a ball under still water (`tools/f-balllight.js`), lamp straight
   above: the ball's map against the closed form for a flat surface (the
   light of the cone of rays up to an angle, over the cap of the ball it
@@ -458,16 +612,118 @@ Checks (`npm test`, more in `tools/`):
   at 70° 0.9% low, at 80° 1.0% high.
 - A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
   to 1 mm after 3 s on the low and medium grids at 1/120 s, and on the low,
-  medium and high grids at 1/60 s. The two time steps differ by 5 mm there.
-  The water volume stays within 0.009% of its start during the drag (0.4%
-  low after 5 s before this commit).
+  medium and high grids at 1/60 s. The two time steps differ by 7 mm there.
+  The water volume stays within 0.005% of its start during the drag.
 - Changing the grid (`tools/f-adopt.js`): the water volume is the same to
   seven digits before and after a change, and is 259.2000 to 259.2001 l over
   six changes and the 720 steps between them. Still water carried
   through six changes gains speeds of at most 0.6 mm/s per change. A
   sloshing wave carried low, medium, high, medium, low keeps periods of
-  1.442 to 1.452 s (1.4485 s without changes). A dragged ball carried
+  1.444 to 1.446 s (1.446 to 1.447 s without changes). A dragged ball carried
   through six changes ends within 1 mm of where it ends on one grid.
+
+## A public benchmark: heave decay of a floating sphere
+
+Kramer et al., "Highly accurate experimental heave decay tests with a
+floating sphere: a public benchmark dataset for model validation of
+fluid-structure interaction", Energies 14 (2021) 269
+(https://www.mdpi.com/1996-1073/14/2/269, dataset at
+https://www.mdpi.com/1996-1073/14/2/269/s1). A sphere of 300 mm and
+7.056 kg, half submerged at rest in water 0.9 m deep, is released from
+rest 30, 90 and 150 mm above its rest position (0.1, 0.3 and 0.5
+diameters). The dataset holds the measured heave with its 95% confidence
+band (0.3% of the drop height) and the results of eleven numerical models
+from six institutions: five linear potential-flow models (LPF0 to LPF4),
+one fully nonlinear potential-flow model (FNPF1) and five RANS models
+(RANS1 to RANS4 in 3D on a quarter of the basin with 6 to 12 million
+cells, RANS5 in 2D with rotational symmetry).
+
+The run (`tools/f-heave.js --H=0.5 --NX=640 --NY=64 --NZ=416 --LX=13
+--DT=240 --T=6.2`): the whole basin, 13.00 m by 8.45 m (8.44 m in the
+paper) with walls that reflect, in 17.0 million cells of 20.3 mm. The
+sphere is 7.4 cells in radius. Steps of 1/240 s with the two solver
+iterations the page runs. One decay of 6.2 s takes 248 to 253 s on the
+Radeon 760M integrated GPU of a laptop, with the ball read back after
+every step.
+
+The measure is the same for every model (`tools/heave-score.mjs`, which
+reads the unpacked dataset): the deviation from the mean measured heave at
+every sample of the experiment with 0 < t/Te0 < 8 (Te0 = 0.76 s), as RMS
+and largest value in percent of the drop height. The paper defines no such
+measure; it reports deviations at troughs and crests. Efforts are those of
+the paper's Table A1, in core-hours for one decay.
+
+| model | 0.1 D rms / max | 0.3 D rms / max | 0.5 D rms / max | effort for one decay |
+|---|---|---|---|---|
+| RANS4, STAR-CCM+, 3D | 1.13 / 2.60 | 0.83 / 1.79 | 0.84 / 1.79 | 1000 to 2600 core-hours |
+| RANS5, OpenFOAM, 2D | 1.23 / 3.39 | 1.14 / 3.35 | 1.07 / 3.39 | 0.5 to 2.5 core-hours |
+| RANS1, OpenFOAM, 3D | 1.22 / 3.01 | 1.52 / 3.68 | 1.41 / 3.29 | 3000 to 6500 core-hours |
+| RANS2, OpenFOAM, 3D | 1.60 / 3.68 | 1.21 / 2.81 | 1.39 / 3.56 | 1000 to 4200 core-hours |
+| RANS3, OpenFOAM, 3D | not run | not run | 1.48 / 2.77 | 1800 core-hours |
+| **this solver, 3D, steps of 1/480 s** | **2.09 / 5.00** | **1.98 / 4.27** | **1.46 / 3.18** | **0.13 hours of one integrated GPU** |
+| **this solver, 3D, steps of 1/240 s** | **2.18 / 4.87** | **2.01 / 4.33** | **1.71 / 3.91** | **0.07 hours of one integrated GPU** |
+| FNPF1, panel method | 1.53 / 3.47 | 3.83 / 10.97 | 2.66 / 5.39 | 6 core-hours |
+| LPF2, the best linear model | 1.66 / 3.78 | 1.18 / 4.39 | 4.52 / 14.01 | seconds |
+| LPF3 | 1.95 / 4.60 | 3.09 / 10.03 | 4.69 / 15.58 | seconds |
+| LPF4 | 1.96 / 4.63 | 4.25 / 10.74 | 8.43 / 24.02 | seconds |
+| LPF1 | 2.15 / 5.14 | 5.19 / 13.83 | 12.55 / 35.68 | seconds |
+| LPF0 | 3.54 / 11.43 | 6.23 / 19.56 | 13.40 / 39.35 | seconds |
+
+What this shows and what it does not:
+
+- By effort, this is the cheapest model in the record that solves the flow
+  in three dimensions, by a factor of more than 10 000: 250 s on one
+  integrated GPU against 1000 to 6500 core-hours. An hour of a GPU and a
+  core-hour are not the same unit, and the paper does not give the
+  wall-clock times of the published runs.
+- On the largest drop no model in the record is both closer to the
+  experiment and cheaper, if an hour of this GPU counts as one core-hour.
+  The models that are closer are RANS models, at 0.5 core-hours and more.
+  The ones that are cheaper are the linear models, at 4.5% and more. FNPF1
+  is neither.
+- By accuracy it is not the best. On the largest drop with steps of 1/480 s
+  it is inside the range of the 3D RANS models (1.46 against 0.84 to 1.48),
+  and the same with 1/960 s (1.48, in 937 s). On the two smaller drops it
+  is outside that range at both steps, 1.2 to 2.4 times their RMS deviation,
+  and LPF2 is closer to the experiment in seconds.
+- Only the models in the paper's dataset were compared. A search for later
+  results on this benchmark with their computing time found none, and it
+  was not exhaustive.
+
+Where the deviation comes from. The period of the computed motion is
+shorter than the measured one: on the smallest drop the turning points are
+at 0.508, 1.007, 1.509, 2.000, 2.497 and 2.991 Te0 against 0.510, 1.016,
+1.522, 2.019, 2.521 and 3.023 measured. It is not the resolution: in a
+tank of 5.12 m the same drop has its first seven turning points within
+0.005 Te0 of each other on 20 mm and 13.3 mm cells, with steps of 1/240
+and 1/480 s, and with two and eight solver iterations. The two models in
+the record without viscosity have the same times to 0.3% (LPF4: 0.510,
+1.011, 1.510, 2.005, 2.501, 2.996; FNPF1: 0.509, 1.010, 1.510, 2.003,
+2.504, 2.999), and every published model is shorter than the experiment.
+The RANS models, which have viscosity, are 0.3 to 0.6% longer than this
+solver after three periods. The experiment also loses more amplitude: from
+the second to the fourth turning point it keeps 0.529 of it and this
+solver 0.547. This solver has no viscosity. By the Stokes solution for an
+oscillating sphere, the laminar boundary layer at this frequency (0.5 mm
+thick) lengthens the period by about 0.25% and adds about 3% to the
+damping. That estimate was not tested here, and a layer of 0.5 mm cannot
+be resolved on cells of 20 mm.
+
+The largest drop depends on the time step, the two smaller ones hardly
+(2.18 and 2.09, 2.01 and 1.98). Its RMS deviation is 1.71 at 1/240 s, 1.46
+at 1/480 s and 1.48 at 1/960 s, and its first four peaks are -0.838,
++0.659, -0.492, +0.377 at 1/240 s, -0.850, +0.675, -0.511, +0.392 at
+1/480 s and -0.855, +0.685, -0.518, +0.399 at 1/960 s, against -0.858,
++0.670, -0.489, +0.369 measured. The sphere starts with its lowest point at
+the water surface, and its entry into the water loses less energy with a
+smaller step, as in the bob check above. The first trough approaches the
+measured one. The later peaks rise above the measured ones, so the
+computed motion is damped less than the real one, and the deviation does
+not fall further.
+
+The sphere should move only vertically. It drifts sideways by less than
+1 mm in the first 3 s on the two smaller drops (2.4 mm on the largest) and
+by up to 12 mm after 6.2 s on the smallest.
 
 ## Limits
 
@@ -475,13 +731,19 @@ Checks (`npm test`, more in `tools/`):
   small bubbles and spray are missing on low and appear on high.
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
-- A sphere of exactly the water's density drifts upward at 0.13 m/s² on the
-  low grid (0.03 on high): the sphere's volume on the grid differs from the
-  exact one by 2%.
+- A sphere of exactly the water's density sinks at 0.004 m/s² on the low
+  grid, 0.002 on medium and 0.001 on high: the sphere's volume as its cut
+  cells sum it is 0.06% below the exact one at 3.5 cells radius and 0.01% at
+  7 cells. At the last commit before the exact areas and the hull force it
+  rose at 0.13 m/s² on low and 0.03 on high.
+- A floating sphere of 7 kg feels a force of about 6 mN in the first step
+  that does not depend on the force applied to it
+  (`tools/f-added-float.js --F=1` against `--F=100`). Its cause was not
+  found.
 - 128×64×64 at more than 100 frames a second is reached only in Chromium's
   free loop at 1280×720 on this GPU. Paced by a 120 Hz display it would need
-  a step and a drawing in 8.3 ms together; the step alone takes 6.2 ms in
-  still water and about 7 ms in a drag.
+  a step and a drawing in 8.3 ms together; the step alone takes 5.3 ms in
+  still water and 6.8 ms in a drag.
 - Air mixed into the water below the cell size has no velocity of its own.
   Real bubbles of that size rise at about 0.2 m/s and are gone in two
   seconds; here the thin remainder stays for much longer. The cells that
