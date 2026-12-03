@@ -16,8 +16,11 @@
   html, body { margin: 0; height: 100%; background: #05070b; overflow: hidden; }
   body { font: 13px/1.4 system-ui, sans-serif; color: #dfe6ee; -webkit-user-select: none; user-select: none; }
   canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
-  #hud { position: fixed; left: 12px; top: 10px; opacity: 0.75; pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre; }
-  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 16px; }
+  /* Pale text on a dark plate: readable over the bright room and over the water alike. */
+  #hud { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); max-width: calc(100vw - 20px); box-sizing: border-box;
+         padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 18, 0.72); color: #f2f5f8; pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre-wrap; }
+  #hud:empty { display: none; }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 16px; background: rgba(5, 7, 11, 0.82); color: #f2f5f8; }
 </style>
 </head>
 <body>
