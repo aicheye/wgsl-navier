@@ -1353,8 +1353,8 @@ const WC = ${fl(centre)};
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> phi: array<f32>;
 @group(0) @binding(2) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
-@group(0) @binding(3) var fieldTex: texture_storage_3d<rgba16float, write>;
-fn phiAt(c0: vec3i) -> f32 {
+@group(0) @binding(3) var<storage, read_write> field: array<f32>;
+${Q16}fn phiAt(c0: vec3i) -> f32 {
   var q = clamp(c0, vec3i(0), IDIMS - 1);
   let x = (vec3f(q) + 0.5) * DX;
   for (var b = 0u; b < P.nBodies; b++) {
@@ -1383,7 +1383,10 @@ fn phiAt(c0: vec3i) -> f32 {
     s += w.x * w.y * w.z * v;
   } } }
   let norm = (WC + 2.0) * (WC + 2.0) * (WC + 2.0);
-  textureStore(fieldTex, c, vec4f(s / norm, 0.0, 0.0, 0.0));
+  // Rounded to what the renderer's 16-bit texture holds, so the range of a
+  // block that the renderer takes from these values is the range of what it
+  // samples.
+  field[i] = q16(vec3f(s / norm)).x;
 }
 `;
 
@@ -1530,6 +1533,7 @@ export class Fluid {
     // Pressure, and the vectors of the conjugate gradient solve: residual r,
     // preconditioned residual z, direction d, and S z, S d.
     this.p = buf(n * 4);
+    this.fieldBuf = buf(n * 4);   // the smoothed volume fraction the renderer draws
     this.r = buf(n * 4); this.z = buf(n * 4); this.t = buf(n * 4); this.d = buf(n * 4); this.s = buf(n * 4);
     this.groups = [Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)];
     // Workgroups of a pass over the cells of one colour.
@@ -1549,7 +1553,7 @@ export class Fluid {
       });
       res.push(t); return t;
     };
-    this.pairA = tex(); this.pairB = tex(); this.fieldTex = tex();
+    this.pairA = tex(); this.pairB = tex();
     this.hatA = tex(); this.hatB = tex();
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
@@ -1714,7 +1718,7 @@ export class Fluid {
       update: () => job(sync(updateWgsl(g, 'mid'), 'update-mid'), [this.cgs, this.z, this.kind, this.p, this.d, this.t, this.r, this.s], cells),
     };
     const pf = this.#pipe(fieldWgsl(g, o.fieldCentre), 'field');
-    J.field = [0, 1].map((k) => job(pf, [P, this.phi[k], this.bodyBuf, this.fieldTex.createView()], cells));
+    J.field = [0, 1].map((k) => job(pf, [P, this.phi[k], this.bodyBuf, this.fieldBuf], cells));
   }
 
   writeParams() {
