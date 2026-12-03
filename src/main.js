@@ -204,14 +204,16 @@ canvas.addEventListener('wheel', (e) => {
 
 // ---- frame ------------------------------------------------------------------
 // GPU time of the simulation pass and of the drawing, read back from five
-// timestamps. One reading is in flight at a time.
+// timestamps. Four readings can be in flight, so that every frame is timed
+// and the spacing between the ends of consecutive frames is known.
 const makeTimer = () => canTime && {
   set: device.createQuerySet({ type: 'timestamp', count: 5 }),
   resolved: device.createBuffer({ size: 40, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
   out: device.createBuffer({ size: 40, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
   busy: false,
 };
-const timer = makeTimer(), trialTimer = makeTimer();
+const timers = [makeTimer(), makeTimer(), makeTimer(), makeTimer()], timer = timers[0], trialTimer = makeTimer();
+let frameNo = 0;
 // Resolve the timestamps of t in the encoder. then(times in ms, start, end)
 // runs when they are back: [simulation pass, drawing, the part of the drawing
 // that is done per pixel], and the GPU's clock at the start of the simulation
@@ -232,10 +234,11 @@ const stepTiming = (t) => ({ timestampWrites: { querySet: t.set, beginningOfPass
 function frame(steps = nSteps) {
   resize();
   const encoder = device.createCommandEncoder();
-  const at = cur, timed = timer && !timer.busy;
+  const tm = timer && timers.find((t) => !t.busy);
+  const at = cur, timed = !!tm, no = ++frameNo;
   if (steps > 0) {
     state.time += steps * sim.opts.dt;
-    sim.step(encoder, steps, timed ? stepTiming(timer) : undefined);
+    sim.step(encoder, steps, timed ? stepTiming(tm) : undefined);
     const trial = ctl.trial;
     if (trial && !trialTimer.busy) {
       // The candidate grid takes the running state once and then steps beside
@@ -247,18 +250,22 @@ function frame(steps = nSteps) {
     }
   }
   const view = viewFor(canvas.width / canvas.height);
-  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: timer.set, first: 2, last: 3, scene: 4 } : null);
+  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: tm.set, first: 2, last: 3, scene: 4 } : null);
   if (timed) {
     const drawn = scale, sent = performance.now();
-    readTimer(encoder, timer, ([step, draw, pixels], start, end) => {
-      // How long after the frame was sent the GPU finished it. The GPU's
-      // clock has its own zero: it is taken from the frame that started
-      // soonest after it was sent, among the last 240 timed ones.
+    readTimer(encoder, tm, ([step, draw, pixels], start, end) => {
       if (steps > 0 && end > start) {
+        // How long after the frame was sent the GPU finished it. The GPU's
+        // clock has its own zero: it is taken from the frame that started
+        // soonest after it was sent, among the last 240.
         ctl.zeros.push(start - sent); if (ctl.zeros.length > 240) ctl.zeros.shift();
-        const took = end - sent - Math.min(...ctl.zeros);
-        ctl.tooks.push(took); if (ctl.tooks.length > 240) ctl.tooks.shift();
-        ctl.took += (took - ctl.took) * 0.1;
+        ctl.tooks.push(end - sent - Math.min(...ctl.zeros)); if (ctl.tooks.length > 240) ctl.tooks.shift();
+        // The GPU's time from the start of the frame's steps to the end of
+        // its drawing, with whatever else the GPU did in between.
+        ctl.works.push(end - start); if (ctl.works.length > 240) ctl.works.shift();
+        // The time between the ends of this frame and the one before it.
+        if (ctl.ended && ctl.ended[0] === no - 1 && end > ctl.ended[1]) { ctl.gaps.push(end - ctl.ended[1]); if (ctl.gaps.length > 240) ctl.gaps.shift(); }
+        if (!ctl.ended || no > ctl.ended[0]) ctl.ended = [no, end];
       }
       if (at !== cur) return;
       // The drawing: a part that does not depend on the resolution (the
@@ -312,7 +319,7 @@ function frame(steps = nSteps) {
 const SETTLE_MS = 250, DOWN_MS = 5000, DAY_MS = 86400e3, FLOOR_FPS = 45, MIN_SCALE = 0.35;
 const ctl = {
   samples: [], draws: [], drawFull: 0, drawFixed: 0, drawPixels: 0, since: performance.now(), busy: false, next: null, trial: null, from: null, changes: 0, capped: true, late: false,
-  m: 1, wantM: 0, slow: false, zeros: [], tooks: [], took: 0,
+  m: 1, wantM: 0, slow: false, zeros: [], tooks: [], works: [], gaps: [], ended: null, why: [],
   ratio: Array.isArray(saved.ratio) ? saved.ratio.slice(0, ORDER.length - 1) : [],
   best: saved.best && typeof saved.best === 'object' ? saved.best : {},   // grid -> [step ms, when]
 };
@@ -401,7 +408,7 @@ function swap() {
   ctl.from = ctl.capped || (timer && next.k > old.k) ? null : { k: old.k, ms: stepMs };
   ctl.samples = []; ctl.since = performance.now(); ctl.changes++;
   if (next.k < old.k) { ctl.fullScale = true; ctl.wantM = 1; }
-  ctl.draws = []; ctl.drawFull = ctl.drawFixed = ctl.drawPixels = 0; ctl.tooks.length = 0;
+  ctl.draws = []; ctl.drawFull = ctl.drawFixed = ctl.drawPixels = 0; ctl.tooks.length = ctl.works.length = ctl.gaps.length = 0;
   cur = next; sim = next.sim; renderer = next.renderer;
   // Frames already submitted still use the old grid.
   setTimeout(() => { old.sim.destroy(); old.renderer.destroy(); ctl.busy = false; }, 1000);
@@ -464,7 +471,7 @@ if (!query.has('manual')) {
     // resolution has fallen to half and refreshes are still missed.
     if (capped && !timer && !ctl.wantM && ctl.m < mMax() && scale <= 0.5 && ema > 1.1 * ctl.m * 1000 / hz && now > hold) ctl.wantM = ctl.m + 1;
     if (ctl.wantM) {
-      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; ctl.tooks.length = 0; }
+      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; ctl.tooks.length = ctl.works.length = ctl.gaps.length = 0; }
       ctl.wantM = 0;
     }
     // interval: the time a frame is meant to take.
@@ -472,22 +479,39 @@ if (!query.has('manual')) {
     const ms = now - last; last = now;
     ema += (Math.min(ms, 100) - ema) * 0.05;
     ctl.worst = Math.max(ctl.worst || 0, ms);
-    // The browser's frame callbacks keep their rhythm when the GPU finishes a
-    // frame late, so with GPU timestamps the display-paced loop goes by when
-    // the GPU finished each frame (ctl.tooks, since the last change of
-    // resolution, grid or m). done: nine in ten were finished after this
-    // long. The frames are late when that is longer than a frame, because
-    // then more than one in ten is still being drawn when the next is sent.
-    const timedLoop = capped && timer && ctl.tooks.length >= 20;
-    const done = timedLoop ? ctl.tooks.slice().sort((a, b) => a - b)[Math.floor(0.9 * (ctl.tooks.length - 1))] : 0;
-    const lateShare = timedLoop ? ctl.tooks.filter((t) => t > interval).length / ctl.tooks.length : 0;
-    const late = done > interval;
-    ctl.capped = capped; ctl.late = late || ema > 1.055 * interval || scale < 1;
+    // The browser's frame callbacks keep their rhythm when the GPU finishes
+    // frames late, so with GPU timestamps the display-paced loop goes by the
+    // GPU's own clock (values since the last change of resolution, grid or
+    // m). gaps: the time between the ends of consecutive frames, each
+    // counted as the whole number of frames nearest to it. gap90: nine in
+    // ten gaps are no longer than this. The frames are uneven when that is
+    // more than a frame, because then more than one frame in ten comes a
+    // frame or more after its turn. A steady
+    // delay between sending a frame and its end is not counted: a browser
+    // that queues frames shows them evenly all the same.
+    // cadence: the mean gap, which is how often the GPU finishes a frame.
+    // need: the GPU's time for a frame, from the start of the steps to the
+    // end of the drawing, at its full clock. A GPU with time to spare lowers
+    // its clock (on the Radeon 760M the same step takes 7 ms and 13 ms in
+    // alternate pairs of frames at 60 Hz), so the time that one frame in ten
+    // stays under is taken. The GPU cannot keep up when that is more than a
+    // frame: frames then queue, and one is dropped each time the queue is
+    // full. dropping: over the last 240 frames the GPU finished more than
+    // 1% fewer frames than the display showed, which is three frames or
+    // more. One stall of a frame or two does not count.
+    const share = (a, f) => a.slice().sort((x, y) => x - y)[Math.floor(f * (a.length - 1))];
+    const timedLoop = capped && timer && ctl.gaps.length >= 20 && ctl.works.length >= 20;
+    const gap90 = timedLoop ? share(ctl.gaps.map((g) => Math.max(1, Math.round(g / interval)) * interval), 0.9) : 0;
+    const cadence = timedLoop ? ctl.gaps.reduce((a, g) => a + g, 0) / ctl.gaps.length : 0;
+    const need = timedLoop ? share(ctl.works, 0.1) : 0;
+    const dropping = ctl.gaps.length >= 240 && cadence > 1.01 * interval;
+    const late = gap90 > 1.5 * interval || need > interval;
+    const behind = Math.max(ema, cadence);
+    ctl.capped = capped; ctl.late = late || behind > 1.055 * interval || scale < 1;
     if (capped && timer && late && scale <= MIN_SCALE && ctl.m < mMax() && now > hold && !ctl.wantM) ctl.wantM = ctl.m + 1;
-    // Slower than the lowest frame rate with nothing left to give up.
-    // Late frames alone do not send the page to a smaller grid: nine in ten
-    // have to take longer than a frame at the lowest frame rate.
-    ctl.slow = scale <= MIN_SCALE && (capped ? ctl.m >= mMax() && (ema > 1.1 * interval || done > 1000 / FLOOR_FPS) : ema > 1000 / FLOOR_FPS);
+    // Slower than the lowest frame rate with nothing left to give up. Uneven
+    // frames alone do not send the page to a smaller grid.
+    ctl.slow = scale <= MIN_SCALE && (capped ? ctl.m >= mMax() && behind > 1.1 * interval : ema > 1000 / FLOOR_FPS);
     slowFor = ctl.slow && now - ctl.since > DOWN_MS ? slowFor + ms : 0;
     if (slowFor > 2000 && !fixed && !ctl.busy && cur.k > 0) { slowFor = 0; ctl.best[cur.k] = [1e6, Date.now()]; change(cur.k - 1); }
     if (ctl.fullScale) { ctl.fullScale = false; if (!fixedScale) { scale = 1; ceiling = 1; ceilingUntil = 0; } }
@@ -509,6 +533,8 @@ if (!query.has('manual')) {
     if (changes !== ctl.changes) { changes = ctl.changes; probe.left = 3; probe.at = 0; }
     if (ctl.trial || probe.phase) hold = Math.max(hold, now + 1000);
     hold = Math.max(hold, ctl.since + DOWN_MS);
+    // The frames of that time are not counted afterwards either.
+    if (now <= hold) ctl.tooks.length = ctl.works.length = ctl.gaps.length = 0;
     if (++frames < 30) ema = Math.min(ema, interval);
     else if (!fixedScale && now > hold) {
       // In the display-paced loop a longer loop means missed refreshes: the
@@ -518,16 +544,25 @@ if (!query.has('manual')) {
       //
       // With GPU timestamps: the per-pixel part of the drawing takes
       // drawPixels times the square of the resolution, so the resolution at
-      // which nine in ten frames would be finished in 80% of a frame follows
-      // from done. Late frames send the
-      // resolution there at once. It goes up by 6% when that resolution is
-      // at least 6% above the present one.
+      // which a frame would take the GPU 90% of a frame follows from need
+      // (fit); the other 10% is left for the browser's own drawing of the
+      // page. The resolution moves to fit, at once, when fit is 6% or more
+      // away from it: down as soon as that is measured, up at most once in
+      // 2.5 seconds. It goes down by a tenth, at most once a second, when
+      // frames are uneven or dropped although the GPU's own time
+      // fits (another program has the GPU, or the browser's drawing takes
+      // more than the 10%), and the resolution that failed is not passed
+      // again for 20 seconds.
       if (capped && timer) {
-        const slowLoop = ema > 1.1 * interval;
-        if (done > 0 && ctl.drawPixels > 0) {
-          const fit = Math.sqrt(Math.max(scale * scale + (0.8 * interval - done) / ctl.drawPixels, 0));
-          if ((late || slowLoop) && scale > MIN_SCALE) { scale = Math.max(MIN_SCALE, Math.min(fit, late ? 1 : scale * 0.9)); ema = interval; ctl.tooks.length = 0; lastProbe = lastDrop = now; }
-          else if (!late && !slowLoop && scale < 1 && fit >= 1.06 * scale && now - lastProbe > 2500) { scale = Math.min(1, scale * 1.06); ctl.tooks.length = 0; lastProbe = now; }
+        const slowLoop = behind > 1.1 * interval || dropping;
+        if (need > 0 && ctl.drawPixels > 0) {
+          const fit = Math.sqrt(Math.max(scale * scale + (0.9 * interval - need) / ctl.drawPixels, 0));
+          // The frames of the SETTLE_MS after a change are not counted: the
+          // new drawing target is made in them.
+          const cap = now < ceilingUntil ? ceiling : 1, reset = (why) => { hold = now + SETTLE_MS; ctl.why.push(why + Math.round(scale * 100)); if (ctl.why.length > 12) ctl.why.shift(); };
+          if (fit * 1.06 <= scale && scale > MIN_SCALE) { scale = Math.max(MIN_SCALE, fit); ema = interval; reset('fit'); lastProbe = lastDrop = now; }
+          else if ((late || slowLoop) && scale > MIN_SCALE && now - lastDrop > 1000) { ceiling = scale * 0.95; ceilingUntil = now + 20000; scale = Math.max(MIN_SCALE, scale * 0.9); ema = interval; reset(need > interval ? 'over' : late ? 'uneven' : dropping ? 'dropped' : 'slow'); lastProbe = lastDrop = now; }
+          else if (!late && !slowLoop && Math.min(cap, fit) >= 1.06 * scale && now - lastProbe > 2500) { scale = Math.min(cap, fit); reset('up'); lastProbe = now; }
         }
       } else if (ema > (capped ? 1.1 : 1.17) * interval && scale > MIN_SCALE && now - lastDrop > 1000) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(MIN_SCALE, scale * 0.9); ema = interval; lastProbe = lastDrop = now; }
       else if (ema < (capped ? 1.055 : 0.9) * interval && now - lastProbe > 2500 && scale < 1) {
@@ -538,9 +573,10 @@ if (!query.has('manual')) {
     if (now - shown > 400) {
       shown = now;
       const g = sim.grid;
-      // Frames a second that the GPU finished before the next one was sent.
-      ctl.lateShare = lateShare;
-      hud.textContent = `${(1000 / ema * (1 - lateShare)).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
+      // The frame rate that nine in ten frames keep: of the loop, of the
+      // GPU's ends of frames, and of their gaps in whole refreshes.
+      ctl.gap90 = gap90; ctl.cadence = cadence; ctl.need = need;
+      hud.textContent = `${(1000 / Math.max(behind, gap90)).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
     }
   };
   // A message is delivered as its own task, so input is handled between loops.

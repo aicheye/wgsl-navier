@@ -561,6 +561,7 @@ const MAX_EVENTS = ${o.maxEvents};
 const LAMP_TINT = vec3f(1.0, 0.93, 0.84);
 const BALL_COL = array<vec3f, 2>(vec3f(0.95, 0.20, 0.08), vec3f(0.08, 0.35, 0.9));
 const N_COAT = 1.5;                              // the ball's glossy coat
+const PANE_T = ${fl((() => { const r = ((o.glassIndex - 1) / (o.glassIndex + 1)) ** 2; return (1 - r) / (1 + r); })())};   // a pane in air at normal incidence
 // The room's light on matte surfaces (see roomLight).
 const AMB = ${v3(R.amb)};
 const TABLE_FAR = ${v3(R.far)};
@@ -626,6 +627,99 @@ fn lampCover(o: vec3f, d: vec3f, c: f32) -> f32 {
 }
 // The room with the lamp in it.
 fn sky(o: vec3f, d: vec3f, c: f32) -> vec3f { return mix(env(d), lampRad(), lampCover(o, d, c)); }
+// The light of the lamp on the table beside the tank, along straight lines.
+// Light that the water has bent is not on such a line: under a lamp above
+// the tank a still surface sends all of it to the floor and to total
+// reflection at the walls, so the table is dark as far as the water's shadow
+// reaches.
+//
+// The lamp is a disc of directions. Seen from the table it is taken as a
+// Gaussian of the same second moments (sigma = LAMP_R / 2), and ncdf is its
+// distribution across a straight edge.
+fn ncdf(x: f32) -> f32 {
+  let z = x * 0.70710678; let z2 = z * z;
+  return 0.5 + 0.5 * sign(z) * sqrt(1.0 - exp(-z2 * (1.2732395 + 0.147 * z2) / (1.0 + 0.147 * z2)));
+}
+fn span(lo: f32, hi: f32, c: f32, s: f32) -> f32 { return ncdf((hi - c) / s) - ncdf((lo - c) / s); }
+// Share of the lamp's light that reaches the table point q along the line to
+// the lamp's centre lp: all of it when the line passes the glass box, what
+// the panes let through when it crosses the tank through air, and none when
+// it meets water, the rim or an edge of the glass. Where the line crosses
+// the inner face of a pane the share is the air fraction there, which is the
+// waterline averaged over about a cell, as the lamp's size averages it. A
+// body hides the part of the lamp's footprint it covers.
+fn lampSeen(q: vec3f, lp: vec3f) -> vec3f {
+  let L = lp - q; let dl = length(L); let d = L / dl;
+  var open = 1.0;
+  for (var b = 0; b < N_BODIES; b++) {
+    let oc = bodies[b].pos - q; let along = dot(oc, d);
+    if (along > 0.0 && along < dl) {
+      let off = sqrt(max(dot(oc, oc) - along * along, 0.0));
+      open *= ncdf((off - bodies[b].radius) / (0.5 * LAMP_R * along / dl));
+    }
+  }
+  let inv = 1.0 / safe(d);
+  let ta = (G_LO - q) * inv; let tb = (G_HI - q) * inv;
+  let tmn = min(ta, tb); let tmx = max(ta, tb);
+  let tN = max(tmn.x, max(tmn.y, tmn.z)); let tF = min(tmx.x, min(tmx.y, tmx.z));
+  if (tN > tF || tF < 0.0 || tN > dl) { return vec3f(open); }
+  var axis = 0;
+  if (tmn.y >= tmn.x && tmn.y >= tmn.z) { axis = 1; } else if (tmn.z >= tmn.x) { axis = 2; }
+  if (axis == 1) { return vec3f(0.0); }
+  // Across the pane into the tank.
+  let n = -sign(d[axis]) * axisVec(axis);
+  let R1 = fresnel(-dot(d, n), 1.0 / N_G);
+  let W = crossIn(q + d * tN, refract(d, n, 1.0 / N_G), n);
+  if (W.end != 1) { return vec3f(0.0); }
+  var w = open * (1.0 - R1) * W.w / (1.0 - R1 * W.R) * (1.0 - clamp(fieldAt(W.p - n * (0.5 * DX)), 0.0, 1.0));
+  var glen = W.len;
+  if (W.water) { return w * exp(-SIGMA_G * glen); }
+  // Through the tank, to the lamp, the open top or the pane opposite.
+  let ex = boxExit(W.p, W.d);
+  let toLamp = length(lp - W.p);
+  var water = false;
+  let th = march(W.p, W.d, min(ex.x, toLamp), &water);
+  if (th >= 0.0 || water) { return vec3f(0.0); }
+  if (toLamp > ex.x && i32(ex.y) != 1) {
+    let a = i32(ex.y);
+    let n2 = -sign(W.d[a]) * axisVec(a);
+    let cosi = -dot(W.d, n2);
+    w *= 1.0 - paneMirror(W.d, n2, false).x;
+    glen += WALL / sqrt(1.0 - (1.0 - cosi * cosi) / (N_G * N_G));
+  }
+  return w * exp(-SIGMA_G * glen);
+}
+// Irradiance of the table beside the tank from the lamp, over the lamp's
+// intensity. The lamp's footprint in the plane of the rim is split into the
+// part over the opening, the part on the glass and the part outside. The
+// part on the glass is dark (the rim's shadow). The line to the lamp's
+// centre gives the share for the part it lies in.
+fn tableLight(q: vec3f) -> vec3f {
+  let L = U.lamp - q; let r2 = dot(L, L); let dl = sqrt(r2);
+  if (L.y <= SIZE.y) { return vec3f(0.0); }
+  let d = L / dl;
+  let tt = SIZE.y / d.y;
+  let T = q + d * tt;
+  let sg = 0.5 * LAMP_R * tt / dl;
+  let sx = sg * sqrt(1.0 + d.x * d.x / (d.y * d.y)); let sz = sg * sqrt(1.0 + d.z * d.z / (d.y * d.y));
+  // Distances of T from the glass, in sigmas: outside the box and inside the
+  // opening. Beyond four of them the split is all or nothing.
+  let sv = vec2f(sx, sz);
+  let away = max(G_LO.xz - T.xz, T.xz - G_HI.xz) / sv;
+  let deep = min(T.xz, SIZE.xz - T.xz) / sv;
+  var wIn = 0.0; var wOut = 1.0;
+  if (min(deep.x, deep.y) > 4.0) { wIn = 1.0; wOut = 0.0; }
+  else if (max(away.x, away.y) < 4.0) {
+    wIn = span(0.0, SIZE.x, T.x, sx) * span(0.0, SIZE.z, T.z, sz);
+    wOut = 1.0 - span(G_LO.x, G_HI.x, T.x, sx) * span(G_LO.z, G_HI.z, T.z, sz);
+  }
+  let inOpening = all(T.xz > vec2f(0.0)) && all(T.xz < SIZE.xz);
+  let onGlass = !inOpening && all(T.xz > G_LO.xz) && all(T.xz < G_HI.xz);
+  var a = vec3f(1.0); var b = vec3f(PANE_T);
+  if (inOpening) { if (wIn > 1e-3) { b = lampSeen(q, U.lamp); } }
+  else if (!onGlass) { if (wOut > 1e-3) { a = lampSeen(q, U.lamp); } }
+  return (L.y / (r2 * dl)) * (wOut * a + wIn * b);
+}
 // What a ray sees once it is outside the tank: the lamp, the table, the room.
 // The glass box is convex, so a ray that has left it does not meet it again.
 fn outside(p: vec3f, d: vec3f, dist: f32) -> vec3f {
@@ -634,8 +728,7 @@ fn outside(p: vec3f, d: vec3f, dist: f32) -> vec3f {
     let t = -p.y / d.y;
     let q = p + d * t;
     let w = (dist + t) * U.pixAngle / max(-d.y, 0.05);
-    let L = U.lamp - q; let r2 = dot(L, L);
-    let e = U.lampI * max(L.y, 0.0) / (r2 * sqrt(r2));
+    let e = U.lampI * tableLight(q);
     c = floorAlbedo(q.xz, w) * (LAMP_TINT * e + AMB);
   } else {
     c = env(d);
