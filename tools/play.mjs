@@ -38,6 +38,6 @@ await sleep(1500); await snap('settle');
 await page.mouse.move(100, 100); await page.mouse.down(); await page.mouse.move(400, 260, { steps: 10 }); await page.mouse.up();
 await sleep(300); await snap('orbit');
 console.log('hud:', await hud());
-const st = await page.evaluate(async () => { const s = window.app.sim; const phi = await s.read(s.phiBuf); let v = 0, bad = 0; for (const f of phi) { v += f; if (!Number.isFinite(f)) bad++; } return [v * s.grid.dx ** 3 * 1000, bad]; });
+const st = await page.evaluate(async () => { const s = window.app.sim; const phi = await s.read(s.phiBuf); let v = 0, bad = 0; for (const f of phi) { v += f; if (!Number.isFinite(f)) bad++; } return [s.water(phi, v, await s.read(s.bodyBuf)) * s.grid.dx ** 3 * 1000, bad]; });
 console.log('water litres', st[0].toFixed(3), 'non-finite cells', st[1]);
 await close();
