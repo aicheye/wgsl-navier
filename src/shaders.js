@@ -77,7 +77,9 @@ fn fresnel(cosi: f32, eta: f32) -> f32 {
 // Distance along the ray (o, d) to the next water/air interface, or -1 when
 // there is none before tMax. *water is the medium the ray is in. It is
 // corrected when the field disagrees for more than three samples.
-// Blocks of 4x4x4 cells that hold no interface are crossed in one step.
+// Blocks of 4x4x4 cells that hold no interface are crossed in one step, and
+// so are the blocks of 16x16x16 cells that hold none: a texel of coarseTex
+// has the range of its own block in xy and of the larger block in zw.
 fn march(o: vec3f, d: vec3f, tMax: f32, water: ptr<function, bool>) -> f32 {
   let inv = 1.0 / safe(d);
   var t = 0.0; var tPrev = 0.0; var fPrev = 0.5;
@@ -86,11 +88,13 @@ fn march(o: vec3f, d: vec3f, tMax: f32, water: ptr<function, bool>) -> f32 {
     if (t >= tMax) { break; }
     let p = o + d * t;
     let bc = clamp(vec3i(p * INV_BLOCK), vec3i(0), CDIMS - 1);
-    let mm = textureLoad(coarseTex, bc, 0).xy;
+    let m4 = textureLoad(coarseTex, bc, 0);
+    let big = m4.z > 0.5 || m4.w < 0.5;
+    let mm = select(m4.xy, m4.zw, big);
     if (mm.x > 0.5 || mm.y < 0.5) {
       *water = mm.x > 0.5;
       armed = true;
-      let nb = (vec3f(bc) + step(vec3f(0.0), d)) * BLOCK;
+      let nb = select((vec3f(bc) + step(vec3f(0.0), d)) * BLOCK, (vec3f(bc >> vec3u(2u)) + step(vec3f(0.0), d)) * (4.0 * BLOCK), big);
       let tb = (nb - p) * inv;
       t += max(min(tb.x, min(tb.y, tb.z)), 0.0) + 0.05 * DX;
       tPrev = t; fPrev = select(0.0, 1.0, *water);
@@ -276,6 +280,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_ind
 // no light, which gives the shadow an edge one ray spacing wide. A ray
 // mirrored by a pane stores its landing point mirrored back through that pane,
 // so that the landing points of neighbouring rays stay next to each other.
+// The range of each block of 16x16x16 cells, beside the range of each of its
+// 64 blocks of 4x4x4.
+export const rangesWgsl = (sim, o) => renderHead(sim, o) + /* wgsl */ `
+@group(0) @binding(0) var raw: texture_3d<f32>;
+@group(0) @binding(1) var coarse: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = vec3i(gid);
+  if (any(c >= CDIMS)) { return; }
+  let base = (c >> vec3u(2u)) << vec3u(2u);
+  var lo = 1e9; var hi = -1e9;
+  for (var k = 0; k < 64; k++) {
+    let m = textureLoad(raw, base + vec3i(k & 3, (k >> 2) & 3, k >> 4), 0).xy;
+    lo = min(lo, m.x); hi = max(hi, m.y);
+  }
+  textureStore(coarse, c, vec4f(textureLoad(raw, c, 0).xy, lo, hi));
+}
+`;
 export const LAMP_POINT = Math.SQRT1_2 / 2;    // a / LAMP_R
 // A ball's map: the whole sphere on a disc of radius 2, by Lambert's
 // equal-area projection about the direction to the lamp. An area on the map
@@ -712,7 +734,22 @@ const roomLight = () => {
 };
 
 // ---- the view ---------------------------------------------------------------
-export const sceneWgsl = (sim, o) => {
+// What the display shows for the radiance c at pixel fc: the tone curve, the
+// display's encoding (IEC 61966-2-1) and half a level of noise against bands.
+const DISPLAY = /* wgsl */ `
+fn aces(x: vec3f) -> vec3f {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+}
+fn display(c: vec3f, fc: vec2f) -> vec4f {
+  let t = aces(c);
+  let m = select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, 12.92 * t, t <= vec3f(0.0031308));
+  let n = fract(sin(dot(fc, vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
+  return vec4f(m + n / 255.0, 1.0);
+}
+`;
+// direct: the pass writes what the display shows, for a frame drawn at the
+// size of the screen, which then needs no image in between.
+export const sceneWgsl = (sim, o, direct = false) => {
   const R = roomLight(), v3 = (a) => `vec3f(${a.map(fl).join(', ')})`;
   return renderHead(sim, o) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> U: Scene;
@@ -1143,9 +1180,10 @@ fn trace(o0: vec3f, d0: vec3f) -> vec3f {
 fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   let uv = fc.xy / U.res * 2.0 - 1.0;
   let d = normalize(U.fwd + U.right * (uv.x * U.tanX) - U.up * (uv.y * U.tanY));
-  return vec4f(trace(U.camPos, d) * U.exposure, 1.0);
+  let c = trace(U.camPos, d) * U.exposure;
+  return ${direct ? 'display(c, fc.xy)' : 'vec4f(c, 1.0)'};
 }
-`;
+` + (direct ? DISPLAY : '');
 };
 
 // ---- tone mapping to the screen ---------------------------------------------
@@ -1157,16 +1195,8 @@ export const POST_WGSL = /* wgsl */ `
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
 }
-fn aces(x: vec3f) -> vec3f {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
-}
 @fragment
 fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
-  let c = textureSampleLevel(hdr, lin, fc.xy / R.xy, 0.0).rgb;
-  // The display's encoding (IEC 61966-2-1).
-  let t = aces(c);
-  let m = select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, 12.92 * t, t <= vec3f(0.0031308));
-  let n = fract(sin(dot(fc.xy, vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
-  return vec4f(m + n / 255.0, 1.0);
+  return display(textureSampleLevel(hdr, lin, fc.xy / R.xy, 0.0).rgb, fc.xy);
 }
-`;
+` + DISPLAY;

@@ -1,6 +1,6 @@
 // Draws a Fluid: coarse occupancy blocks, light rays from the lamp, the floor
 // irradiance they produce, the ray-marched view, and tone mapping.
-import { volumeWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
+import { volumeWgsl, rangesWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
 
 export const RENDER_PRESETS = {
   low: { photons: [256, 128], caustic: [256, 128] },
@@ -49,6 +49,7 @@ const pipelineDescs = (device, format, sim, o) => {
   const add = { srcFactor: 'one', dstFactor: 'one' };
   return {
     volume: compute(volumeWgsl(sim, o), 'volume'),
+    ranges: compute(rangesWgsl(sim, o), 'ranges'),
     photon: compute(photonWgsl(sim, o), 'photon'),
     ballPhoton: compute(ballPhotonWgsl(sim, o), 'ballPhoton'),
     ballCaustic: render(ballCausticWgsl(sim, o), 'ballCaustic', { format: 'rgba16float', blend: { color: add, alpha: add } }, { topology: 'triangle-list', cullMode: 'none' }),
@@ -70,7 +71,7 @@ export class Renderer {
     else made.push(...await Promise.all(keys.map(make)));
     return new Renderer(device, format, sim, opts, Object.fromEntries(keys.map((k, i) => [k, made[i]])));
   }
-  destroy() { for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
+  destroy() { this.gone = true; this.directPipe = null; for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
 
   constructor(device, format, sim, opts = {}, pipes = null) {
     const o = this.opts = { ...DEFAULTS, ...opts };
@@ -80,10 +81,12 @@ export class Renderer {
       pipes = {};
       for (const [k, [type, desc]] of Object.entries(pipelineDescs(device, format, sim, o))) pipes[k] = type === 'compute' ? device.createComputePipeline(desc()) : device.createRenderPipeline(desc());
     }
-    this.coarseTex = device.createTexture({
+    // coarseRaw: the range of the field in each block of 4x4x4 cells.
+    // coarseTex: the same beside the range of the block of 16x16x16 around it.
+    [this.coarseRaw, this.coarseTex] = [0, 1].map(() => device.createTexture({
       size: [g.nx / 4, g.ny / 4, g.nz / 4], dimension: '3d', format: 'rgba16float',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
+    }));
     // The gradient of the field and the field, which the solver hands over as a buffer.
     this.volTex = device.createTexture({
       size: [g.nx, g.ny, g.nz], dimension: '3d', format: 'rgba16float',
@@ -119,7 +122,9 @@ export class Renderer {
     });
     const field = this.volTex.createView(), coarse = this.coarseTex.createView();
     this.volumePipe = pipes.volume;
-    this.volumeGroup = bind(this.volumePipe, [sim.fieldBuf, field, coarse]);
+    this.volumeGroup = bind(this.volumePipe, [sim.fieldBuf, field, this.coarseRaw.createView()]);
+    this.rangesPipe = pipes.ranges;
+    this.rangesGroup = bind(this.rangesPipe, [this.coarseRaw.createView(), coarse]);
     this.photonPipe = pipes.photon;
     this.photonGroup = bind(this.photonPipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.photonBuf, this.boxBuf]);
     this.ballPhotonPipe = pipes.ballPhoton;
@@ -138,7 +143,16 @@ export class Renderer {
     this.scenePipe = pipes.scene;
     this.sceneGroup = bind(this.scenePipe, [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), this.ballTex.createView()]);
     this.postPipe = pipes.post;
-    this.resources = [this.coarseTex, this.volTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf,
+    // The scene written straight to the screen, used when the frame is drawn
+    // at the screen's size. It compiles after the start and is used once it
+    // is there.
+    const sceneViews = [this.sceneBuf, field, coarse, this.lin, sim.bodyBuf, this.causticTex.createView(), this.ballTex.createView()];
+    const module = device.createShaderModule({ code: sceneWgsl(sim, o, true), label: 'scene-direct' });
+    device.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format }] } }).then((pipe) => {
+      if (this.gone) return;
+      this.directGroup = bind(pipe, sceneViews); this.directPipe = pipe;
+    }, (e) => console.error('[scene-direct]', e.message));
+    this.resources = [this.coarseRaw, this.coarseTex, this.volTex, this.photonBuf, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf,
       this.ballPhotonBuf, this.ballDirBuf, this.boxBuf, this.ballRaw, this.ballTmp, this.ballTex, ...this.ballBlurBuf];
     this.hdr = null;
   }
@@ -194,6 +208,8 @@ export class Renderer {
     const cp = encoder.beginComputePass(timing ? { timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: timing.first } } : undefined);
     cp.setPipeline(this.volumePipe); cp.setBindGroup(0, this.volumeGroup);
     cp.dispatchWorkgroups(Math.ceil(g.nx / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4));
+    cp.setPipeline(this.rangesPipe); cp.setBindGroup(0, this.rangesGroup);
+    cp.dispatchWorkgroups(Math.ceil(g.nx / 16), Math.ceil(g.ny / 16), Math.ceil(g.nz / 16));
     cp.setPipeline(this.photonPipe); cp.setBindGroup(0, this.photonGroup);
     cp.dispatchWorkgroups(Math.ceil(o.photons[0] / 8), Math.ceil(o.photons[1] / 8));
     if (this.sim.nBodies > 0) {
@@ -223,12 +239,21 @@ export class Renderer {
     });
 
     // timing.scene: the start of the passes whose time goes with the number of pixels.
-    const sp = encoder.beginRenderPass({ colorAttachments: [{ view: this.hdrView, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }], ...(timing && timing.scene !== undefined ? { timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: timing.scene } } : {}) });
+    const stamp = (first, last) => timing ? { timestampWrites: { querySet: timing.querySet, ...(first !== undefined ? { beginningOfPassWriteIndex: first } : {}), ...(last !== undefined ? { endOfPassWriteIndex: last } : {}) } } : {};
+    const to = (v) => [{ view: v, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }];
+    if (this.directPipe && this.hdr.width === outW && this.hdr.height === outH) {
+      const sp = encoder.beginRenderPass({ colorAttachments: to(target), ...stamp(timing?.scene, timing?.last) });
+      sp.setPipeline(this.directPipe); sp.setBindGroup(0, this.directGroup);
+      sp.draw(3);
+      sp.end();
+      return;
+    }
+    const sp = encoder.beginRenderPass({ colorAttachments: to(this.hdrView), ...(timing?.scene !== undefined ? stamp(timing.scene) : {}) });
     sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup);
     sp.draw(3);
     sp.end();
 
-    const pp = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }], ...(timing ? { timestampWrites: { querySet: timing.querySet, endOfPassWriteIndex: timing.last } } : {}) });
+    const pp = encoder.beginRenderPass({ colorAttachments: to(target), ...stamp(undefined, timing?.last) });
     pp.setPipeline(this.postPipe); pp.setBindGroup(0, this.postGroup); pp.draw(3);
     pp.end();
   }

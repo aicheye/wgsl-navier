@@ -411,6 +411,37 @@ the resolution goes down by a tenth and does not pass the failed value for
   page read the display as 85 to 90 Hz, drew a frame every refresh, and
   went to 37% resolution on 128×64×64.
 
+Drawing time at 2880×1750 on 128×64×64 just after a ball has plunged, with
+the GPU kept busy (`node tools/shot.mjs tools/s-perf.js --q=high --w=2880
+--h=1750`, ms per frame without a step):
+
+| view | before | after |
+|---|---|---|
+| the page's first view | 5.6 | 4.3 |
+| from the side | 5.2 | 4.2 |
+| close, the tank filling the screen | 9.4 | 7.3 |
+
+Two changes, and the picture differs by less than one of 255 levels on
+average (five at most, in a handful of pixels, from the rounding of the
+16-bit image that is no longer in between):
+
+- A frame drawn at the screen's resolution is written to the screen by the
+  pass that traces it, with the tone curve and the display's encoding in
+  that pass. The 16-bit image and the pass that copied it to the screen
+  cost 0.6 ms at this size; they remain for frames drawn at a lower
+  resolution.
+- A ray crosses a block of 16×16×16 cells that holds no interface in one
+  step. Counted per pixel in the first view, a ray took 6.8 steps across
+  empty blocks of 4×4×4 and 1.0 samples of the field; in the close view 23
+  and 5.9. The range of the larger block is stored in the texel of each of
+  its 64 small blocks, so the march still makes one look-up per step.
+
+Measured and not taken: remembering the block a sample is in, to skip the
+look-up of its range for the next sample in the same block, made the frame
+0.3 ms slower. Of the rest, 0.9 ms is the lamp's light on the table (0.4 ms
+of it the march that looks for water between a point of the table and the
+lamp) and 1.4 ms does not depend on the number of pixels.
+
 The grid changes only if the device cannot hold 45 frames a second on it at
 the lowest drawing resolution, or if the next grid's predicted step fits in
 55% of a refresh. The new grid is built beside the running one with its
