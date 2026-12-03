@@ -11,6 +11,9 @@
 //   pe, ke (with --ENERGY=1): potential and kinetic energy of the water over
 //          its potential energy at the start. Without viscosity their sum
 //          stays 1 until water meets water or a wall at speed.
+// Open air carries the velocity of the fluid around it (the solver option
+// carryAir, which the page does not use; see the README). --CARRY=0 runs the
+// page's rule instead.
 //   node tools/fprobe.mjs tools/f-dambreak.js --L=1.61 --A=0.6 --H=0.3 --NX=320 --NY=128 --NZ=32 --DT=480 --T=1.6
 const { Fluid, device, run, print, flags } = ctx;
 const L = +(flags.L || 1.61), A = +(flags.A || 0.6), H = +(flags.H || 0.3), G = +(flags.G || 9.81), RHO = +(flags.RHO || 998);
@@ -18,7 +21,7 @@ const nx = +(flags.NX || 320), ny = +(flags.NY || 128), nz = +(flags.NZ || 32);
 const list = (s) => (s ? String(s).split(',').map(Number) : []);
 const XH = list(flags.XH), YP = list(flags.YP);
 const sim = new Fluid(device, {
-  nx, ny, nz, lx: L, depth: 0, g: G, rhoW: RHO, dt: 1 / +(flags.DT || 480), nBodies: 0, autoThinc: true,
+  nx, ny, nz, lx: L, depth: 0, g: G, rhoW: RHO, dt: 1 / +(flags.DT || 480), nBodies: 0, autoThinc: true, carryAir: flags.CARRY !== '0',
   ...(flags.CYCLES ? { cycles: +flags.CYCLES } : {}), ...(flags.OPTS ? JSON.parse(flags.OPTS) : {}),
 });
 const g = sim.grid, dx = g.dx, [LX, LY, LZ] = sim.size;

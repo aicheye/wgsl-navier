@@ -1,7 +1,8 @@
 // A floating ball released near its rest height. Prints the heave history.
+// --CARRY=1: with the solver option carryAir (see the README).
 const { Fluid, QUALITY_GRIDS, device, run, print, flags } = ctx;
 const R = +(flags.R || 0.065), dens = +(flags.DENS || 500);
-const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'low'], nBodies: 1, maxRadius: R, autoThinc: true, ...(flags.DT ? { dt: 1 / +flags.DT } : {}), ...(flags.CYCLES ? { cycles: +flags.CYCLES } : {}) });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'low'], nBodies: 1, maxRadius: R, autoThinc: true, ...(flags.DT ? { dt: 1 / +flags.DT } : {}), ...(flags.CARRY ? { carryAir: true } : {}), ...(flags.CYCLES ? { cycles: +flags.CYCLES } : {}) });
 const [LX, , LZ] = sim.size;
 sim.setBody(0, { pos: [LX / 2, +(flags.Y0 || 0.5), LZ / 2], radius: R, density: dens });
 sim.setControl(0, {});

@@ -564,10 +564,8 @@ Checks (`npm test`, more in `tools/`):
   the mean of the two cells' fractions as the face density they were
   1.448 s and 1.009 to 1.007, and with the single look-up they fell to
   0.980. The eighth mode on the low grid (a wave 16 cells long, 0.2 cells
-  high) has the peaks 1.023, 1.012, 1.002, 1.008, 0.991, 1.006, 1.000,
-  1.002, 1.001 and 1.001 over ten half periods; with the single look-up it
-  fell from 1.005 to 0.73. Its period is 0.449 s against 0.438 s analytic.
-  The first peak of that mode was 1.07 before this round.
+  high) has the peaks 0.985, 0.967, 0.963, 0.956, 0.938 and 0.946 over six
+  half periods, and a period of 0.448 s against 0.438 s analytic.
 - Added mass of a submerged sphere, from Newton's law (`tools/f-added.js`):
   the ball is pushed with a known force in still water without gravity, and
   its acceleration gives the mass that moves with it. With the solve
@@ -597,7 +595,7 @@ Checks (`npm test`, more in `tools/`):
   a cell. With the surface exactly at the cell centres it moves by up to
   0.5 mm.
 - A ball dropped onto the water (`tools/f-bob.js`): the heights of its first
-  three bobs (0.428, 0.399 and 0.378 m) agree to 2 mm between the low,
+  three bobs (0.428, 0.400 and 0.379 m) agree to 2.2 mm between the low,
   medium and high grids at a step of 1/120 s. They depend on the step: the
   first bob is 0.421 m at 1/60 s, 0.428 at 1/120, 0.430 to 0.439 at 1/240
   and 0.443 at 1/480 (low grid), so the entry loses less energy with a
@@ -751,7 +749,67 @@ versions with public data, by how widely they are used:
   Figure 3 in PySPH's `db_exp_data.py`.
 
 `tools/f-dambreak.js` runs the collapse, `tools/lobovsky-score.mjs` and
-`tools/dambreak-score.mjs` score it. The page and the solver are unchanged.
+`tools/dambreak-score.mjs` score it.
+
+**The runs below use one solver option that the page does not use,
+`carryAir`.** Open air is held at atmospheric pressure and is not in the
+pressure solve, so its faces need a velocity from somewhere: it is what
+water has when it arrives there, and what carries it there.
+
+- The page's rule: each face in open air takes the mean of its six
+  neighbours once a step. The water's velocity then reaches one cell
+  further into the air per step, and water that crosses more than a cell in
+  a step enters faces that hold none of it. A collapsing column loses 38% of
+  its energy at 1.16 cells per step and none at 0.15, at three cell sizes
+  alike.
+- `carryAir`: the face takes the velocity of the fluid of the pressure
+  system around it, followed back along that field for one step. The fluid
+  around it is read from a table built once a step: momentum and density of
+  the solved faces per block of 2, 4, 8 and 16 cells, the four sizes summed,
+  so that a look-up is the mean velocity of the mass within about 16 cells
+  and one texture sample. It costs 0.16 to 0.19 ms of a 5.3 ms step on
+  128×64×64.
+
+With `carryAir` the column keeps 0.96 to 1.04 of its energy over the same
+range of steps (table below), and the Lobovský levels at H2 and H3 no
+longer depend on the step. The page does not use it yet, for a measured
+reason: a ball dropped onto the water (`tools/f-bob.js --CARRY=1`) has its first bob
+at 0.411, 0.430 and 0.424 m on the low, medium and high grids with it, and
+at 0.428, 0.430 and 0.429 m without. The page's rule damps the thin sheets
+of a splash by mixing them with still air, and the three grids agree
+because of that damping. Without it the sheets keep their speed, and thin
+sheets on a solid surface gain energy that they should not (next
+paragraph), so the entry differs from grid to grid.
+
+A film thinner than a cell gains energy. A column 4 cells long and 2 tall
+(320×64×16, 1/1920 s, `carryAir`) has 2.4 times its starting energy as
+kinetic energy after 0.3 s, where it can have at most 1. Two causes were
+found, and one is removed:
+
+- At a tank wall the sub-cell reconstruction of the fraction repeated the
+  cell at the wall, which made every wall cell a uniform mixture along the
+  wall's normal. A film on the floor then weighed on the face above it with
+  half its mass, although its surface is below that face's control volume,
+  and the pressure that answered pushed its edge outward without end: 14.7
+  times the starting energy in the same test. The fraction now continues
+  linearly across a tank wall, in the transport and in the face densities
+  (2.4 times). This is in the page's solver too. Sloshing and the ball
+  checks are unchanged by it.
+- The rest is in the face density of a cell that holds a film's edge, and
+  in the transport, which gathers a film thinner than a cell into drops 3
+  to 4 cells long that then gain speed (2.1 to 2.8 m/s in 0.12 s in one run
+  of the column at 1/1920 s; the shallow-water limit of the front is
+  2.12 m/s). The same reconstruction at the ball's surface still repeats
+  the cell. This is not fixed.
+
+Two things were tried and are not in the code. The exact water share of
+half a cell under a flat interface (the volume a plane cuts from a cube)
+as the face density brings the film test to 0.9 to 1.3, but moves the
+sloshing period on the low grid from 1.446 to 1.449 s (1.4448 analytic)
+and lets the first mode on the medium grid grow by 1% in three periods. A
+look-up that prefers the nearest solved faces over the block means keeps
+1.5 to 4 m/s of water speed around a bobbing ball at all times, where the
+block means and the page's rule have such speeds only in bursts.
 
 Lobovský, 0 < t sqrt(g/H) < 6. Levels: RMS difference from the mean of the
 experiment's two repeats at the four probes, in % of H (the two repeats
@@ -765,19 +823,25 @@ back 240 times a second.
 
 | cells | step | levels H1, H2, H3, H4 | all | front | P1 RMS, peak | wall |
 |---|---|---|---|---|---|---|
-| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.9, 3.2, 4.2 | 3.1 | 0.27 H | 0.54, 2.9 | 1.6 s |
-| | 1/480 s | 2.0, 2.2, 2.0, 5.0 | 3.1 | 0.09 H | 0.46, 3.6 | 2.4 s |
-| | 1/960 s | 2.0, 2.1, 2.0, 5.3 | 3.2 | 0.07 H | 0.36, 5.2 | 4.5 s |
-| | 1/1920 s | 2.0, 2.0, 2.1, 3.9 | 2.6 | 0.14 H | 0.59, 12.8 | |
-| 352x160x32, 4.6 mm | 1/480 s | 1.8, 2.7, 2.7, 3.7 | 2.8 | 0.21 H | 0.53, 3.1 | 14.2 s |
-| | 1/960 s | 2.0, 2.2, 1.9, 5.9 | 3.5 | 0.07 H | 0.46, 4.8 | 24.5 s |
-| | 1/1920 s | 2.0, 2.0, 2.1, 4.5 | 2.9 | 0.07 H | 0.40, 4.4 | |
-| | 1/3840 s | 1.8, 1.9, 2.0, 3.7 | 2.5 | 0.14 H | 0.27, 3.2 | |
+| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.1, 1.9, 6.2 | 3.6 | 0.14 H | 0.18, 2.2 | 1.1 s |
+| | 1/480 s | 2.0, 2.1, 2.0, 5.4 | 3.2 | 0.16 H | 0.21, 2.4 | 1.8 s |
+| | 1/960 s | 2.0, 2.1, 2.0, 3.8 | 2.6 | 0.17 H | 0.24, 2.4 | 3.3 s |
+| | 1/1920 s | 2.0, 1.9, 2.1, 2.8 | 2.2 | 0.17 H | 0.67, 14.0 | 6.2 s |
+| 352x160x32, 4.6 mm | 1/480 s | 1.9, 2.1, 2.0, 5.0 | 3.0 | 0.17 H | 0.25, 2.2 | 11.0 s |
+| | 1/960 s | 2.0, 2.0, 1.9, 3.4 | 2.4 | 0.19 H | 0.34, 5.1 | 22.2 s |
+| | 1/1920 s | 2.0, 1.9, 2.0, 4.2 | 2.7 | 0.19 H | 0.30, 2.5 | |
 
-- The water levels are within 2.5 to 3.5% of H at every setting. The
-  coarsest run computes 1.45 s of flow in 1.6 s.
-- The pressure is inside the experiment's 2.5% to 97.5% band 57 to 77% of
-  the time, and its peak changes from 2.9 to 12.8 with the step.
+With the page's rule the same table had H2 and H3 at 2.9 and 3.2 at the
+largest step, the front between 0.07 and 0.27 H, and P1 RMS between 0.27
+and 0.59.
+
+- The levels at H1, H2 and H3 are within 1.9 to 2.1% of H at every setting.
+  H4, next to the end wall, is 2.8 to 6.2. The coarsest run computes 1.45 s
+  of flow in 1.1 s.
+- The front is 0.14 to 0.19 H from the measured one at every setting.
+- The pressure is inside the experiment's 2.5% to 97.5% band 61 to 70% of
+  the time. Its peak is 2.2 to 2.5 against 2.66 in five runs, and 5.1 and
+  14.0 in the other two.
 - No ranking against other codes follows from the record. The one table
   of computing time for this case (Zhang, Rezavand and Hu 2019,
   arXiv 1905.12302, Table 1: 583 s, 10 408 s and 187 314 s of CPU time on
@@ -786,40 +850,40 @@ back 240 times a second.
 
 Martin and Moyce: front position Z = z/a at the 25 measured times, as RMS
 and mean of (run - measured), and the water's potential plus kinetic
-energy at t sqrt(2g/a) = 9.3 over its potential energy at the start. Until
-the water meets the end wall that sum is 1 without viscosity; the kinetic
-energy is summed from face velocities and reads up to 3% high. The cells
-crossed per step were measured at 20 cells per a and 1/480 s (at 0.2 s) and
-scaled for the other rows.
+energy at 0.4 s (t sqrt(2g/a) = 7.4, before the front reaches the end
+wall) over its potential energy at the start. Without viscosity that sum
+is 1; the kinetic energy is summed from face velocities and the potential
+energy from cell centres. The cells crossed per step were measured at 20
+cells per a and 1/480 s (at 0.2 s) and scaled for the other rows.
 
-| cells per a | step | cells the fastest face crosses per step | front RMS, mean | energy |
-|---|---|---|---|---|
-| 10 | 1/480 s | 0.58 | 0.66, -0.25 | 0.79 |
-| 10 | 1/960 s | 0.29 | 0.32, +0.23 | 0.96 |
-| 10 | 1/1920 s | 0.15 | 0.56, +0.50 | 1.01 |
-| 20 | 1/480 s | 1.16 | 1.40, -0.85 | 0.62 |
-| 20 | 1/960 s | 0.58 | 0.59, -0.20 | 0.81 |
-| 20 | 1/1920 s | 0.29 | 0.33, +0.26 | 0.95 |
-| 20 | 1/3840 s | 0.15 | 0.62, +0.55 | 1.03 |
-| 40 | 1/1920 s | 0.58 | 0.44, -0.07 | 0.84 |
-| 40 | 1/7680 s | 0.15 | 0.66, +0.59 | |
+| cells per a | step | cells the fastest face crosses per step | energy, page's rule | energy, `carryAir` | front RMS, mean, `carryAir` |
+|---|---|---|---|---|---|
+| 10 | 1/240 s | 1.16 | | 0.99 | 0.68, +0.56 |
+| 10 | 1/480 s | 0.58 | 0.83 | 1.01 | 0.60, +0.52 |
+| 10 | 1/960 s | 0.29 | 0.96 | 1.04 | 1.00, +0.78 |
+| 10 | 1/1920 s | 0.15 | 1.00 | 1.03 | 0.79, +0.65 |
+| 20 | 1/240 s | 2.3 | | 0.96 | 0.55, +0.46 |
+| 20 | 1/480 s | 1.16 | 0.68 | 0.99 | 0.81, +0.68 |
+| 20 | 1/960 s | 0.58 | 0.85 | 1.01 | 0.93, +0.77 |
+| 20 | 1/1920 s | 0.29 | 0.96 | 1.02 | 1.04, +0.84 |
+| 20 | 1/3840 s | 0.15 | 1.02 | 1.04 | 0.79, +0.69 |
+| 40 | 1/1920 s | 0.58 | 0.88 | 1.01 | 1.01, +0.84 |
 
-- With small steps the front runs 0.5 to 0.6 a ahead of the measurement at
-  all three cell sizes. Computations without viscosity are known to lead
-  this experiment, so the smallest RMS, at a middle step, is two errors
-  cancelling and not the solver's accuracy.
-- The energy lost depends on how many cells the water crosses in a step and
-  not on the cell size: 16 to 21% at 0.58 cells, 4 to 5% at 0.29, none at
-  0.15, and 38% at 1.16. At 1.16 cells a step the front is a vertical wall
-  six cells tall whose velocity falls towards it (1.5 to 1.1 m/s), and the
-  faces more than one cell ahead of it hold no velocity. At 0.15 it is a
-  wedge whose velocity rises to the tip (1.56 to 1.76 m/s). Open air is not
-  in the pressure solve, and each of its faces takes the mean of its six
-  neighbours once a step, so the water's velocity reaches one cell further
-  into the air per step. Water that crosses more than a cell in a step
-  enters faces that hold none of it. This was observed, not yet confirmed
-  by changing it. It is the same dependence on the step as in the bob
-  check and in the largest heave drop.
+- With `carryAir` the energy is between 0.96 and 1.04 at every setting,
+  where the page's rule gives 0.68 to 1.02. The loss that remains at 2.3
+  cells per step is 4%.
+- The energy is above 1 with small steps: by 1 to 4% at 0.4 s, less on the
+  finer grid at the same cells per step (1.04, 1.02 at 0.29; 1.01, 1.01,
+  1.01 at 0.58). It starts when the front has thinned to under a cell
+  (0.25 s) and is the film gain described above.
+- The front is ahead of the measurement by 0.5 to 0.8 a at every setting.
+  Computations without viscosity are known to lead this experiment. With
+  the page's rule the mean ran from -0.85 to +0.59 a with the step, and the
+  smallest RMS, at a middle step, was two errors cancelling.
+- The step dependence of the dropped ball's first bob is a different
+  mechanism: with `carryAir` it is 0.420, 0.411, 0.440 and 0.444 m at 1/60,
+  1/120, 1/240 and 1/480 s (low grid), against 0.421, 0.428, 0.430 to 0.439
+  and 0.443 with the page's rule.
 
 ## Limits
 
@@ -827,11 +891,18 @@ scaled for the other rows.
   small bubbles and spray are missing on low and appear on high.
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
-- Water that enters open air faster than one cell per step loses energy
-  (see the dam break above): 38% of it by the time a collapsing column has
-  run 10 column lengths at 1.16 cells per step. On 128×64×64 at 1/60 s one
-  cell per step is 0.56 m/s, so a fast splash on the page is damped by the
-  time step.
+- On the page, water that enters open air faster than one cell per step
+  loses energy (see the dam break above): 38% of it by the time a collapsing
+  column has run 10 column lengths at 1.16 cells per step. On 128×64×64 at
+  1/60 s one cell per step is 0.56 m/s, so a fast splash on the page is
+  damped by the time step. The option `carryAir` removes this and is not on
+  for the page, because the damping also hides the next item.
+- A film or sheet of water thinner than a cell gains energy at a solid
+  surface and breaks into drops that gain speed (see the dam break above).
+  Around a ball bobbing at 1/60 s on 128×64×64 this shows as bursts: from
+  four starts 0.3 to 1.1 mm apart, the fastest water is 0.14 to 0.4 m/s
+  most of the time and reaches 3 to 9 m/s for 0.3 to 1.3 s in three of the
+  four runs (with `carryAir`: 3.7 to 4.1 m/s in two of the four).
 - The solver has no fixed solid other than the tank, so the most used
   dam-break case (SPHERIC Test 2, with a box) cannot be run.
 - A sphere of exactly the water's density sinks at 0.004 m/s² on the low
