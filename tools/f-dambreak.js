@@ -11,9 +11,6 @@
 //   pe, ke (with --ENERGY=1): potential and kinetic energy of the water over
 //          its potential energy at the start. Without viscosity their sum
 //          stays 1 until water meets water or a wall at speed.
-// Open air carries the velocity of the fluid around it (the solver option
-// carryAir, which the page does not use; see the README). --CARRY=0 runs the
-// page's rule instead.
 //   node tools/fprobe.mjs tools/f-dambreak.js --L=1.61 --A=0.6 --H=0.3 --NX=320 --NY=128 --NZ=32 --DT=480 --T=1.6
 const { Fluid, device, run, print, flags } = ctx;
 const L = +(flags.L || 1.61), A = +(flags.A || 0.6), H = +(flags.H || 0.3), G = +(flags.G || 9.81), RHO = +(flags.RHO || 998);
@@ -21,7 +18,7 @@ const nx = +(flags.NX || 320), ny = +(flags.NY || 128), nz = +(flags.NZ || 32);
 const list = (s) => (s ? String(s).split(',').map(Number) : []);
 const XH = list(flags.XH), YP = list(flags.YP);
 const sim = new Fluid(device, {
-  nx, ny, nz, lx: L, depth: 0, g: G, rhoW: RHO, dt: 1 / +(flags.DT || 480), nBodies: 0, autoThinc: true, carryAir: flags.CARRY !== '0',
+  nx, ny, nz, lx: L, depth: 0, g: G, rhoW: RHO, dt: 1 / +(flags.DT || 480), nBodies: 0, autoThinc: true,
   ...(flags.CYCLES ? { cycles: +flags.CYCLES } : {}), ...(flags.OPTS ? JSON.parse(flags.OPTS) : {}),
 });
 const g = sim.grid, dx = g.dx, [LX, LY, LZ] = sim.size;
@@ -40,17 +37,35 @@ const depthAt = (phi, x) => {
   const q = Math.min(nx - 1, Math.max(0, x / dx - 0.5)), i0 = Math.min(nx - 2, Math.floor(q));
   return col(i0) + (col(i0 + 1) - col(i0)) * (q - i0);
 };
-// Energy of the water in units of G dx^4 times the density: the height of a
-// cell's centre, and the mean square of each component on the cell's two faces.
+// Energy of the water in units of G dx^4 times the density. Potential: the
+// height of the water in each cell. Kinetic: on each face, the water in the half
+// of each of its two cells next to it, taken to lie against the neighbour
+// that holds more water along the face's axis.
 const energy = (phi, v) => {
   let pe = 0, ke = 0;
-  const sxy = nx * ny;
+  const dims = [nx, ny, nz], str = [1, nx, nx * ny];
+  const at = (c, d, q) => (q < 0 || q >= dims[d] ? 0 : phi[c]);
+  // Water fraction of the half of cell c towards +d (plus) or -d.
+  const half = (c, d, q, plus) => {
+    const f = Math.min(1, Math.max(0, phi[c]));
+    const lo = q > 0 ? phi[c - str[d]] : 2 * f - (q < dims[d] - 1 ? phi[c + str[d]] : f), hi = q < dims[d] - 1 ? phi[c + str[d]] : 2 * f - (q > 0 ? phi[c - str[d]] : f);
+    if (hi === lo) return f;
+    return (hi > lo) === plus ? Math.min(1, 2 * f) : Math.max(0, 2 * f - 1);
+  };
   for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-    const c = i + nx * (j + ny * k), f = phi[c];
-    if (f <= 0) continue;
-    const ux = i < nx - 1 ? v[0][c + 1] : 0, uy = j < ny - 1 ? v[1][c + nx] : 0, uz = k < nz - 1 ? v[2][c + sxy] : 0;
-    pe += f * (j + 0.5) * dx * G;
-    ke += f * 0.25 * (v[0][c] ** 2 + ux ** 2 + v[1][c] ** 2 + uy ** 2 + v[2][c] ** 2 + uz ** 2);
+    const c = i + nx * (j + ny * k), f = phi[c], q = [i, j, k];
+    // The water of a cell lies against the neighbour below or above that
+    // holds more (the floor counts as below), so a film has the height of
+    // half its thickness.
+    if (f > 0) {
+      const fc = Math.min(1, f), up = j < ny - 1 ? phi[c + nx] : 0, down = j > 0 ? phi[c - nx] : 2 * fc - up;
+      pe += f * (j + (down >= up ? 0.5 * fc : 1 - 0.5 * fc)) * dx * G;
+    }
+    for (let d = 0; d < 3; d++) {
+      if (q[d] === 0) continue;
+      const m = 0.5 * (half(c, d, q[d], false) + half(c - str[d], d, q[d] - 1, true));
+      if (m > 0) ke += 0.5 * m * v[d][c] ** 2;
+    }
   }
   return [pe, ke];
 };
