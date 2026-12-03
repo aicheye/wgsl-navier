@@ -660,7 +660,8 @@ the paper's Table A1, in core-hours for one decay.
 | RANS1, OpenFOAM, 3D | 1.22 / 3.01 | 1.52 / 3.68 | 1.41 / 3.29 | 3000 to 6500 core-hours |
 | RANS2, OpenFOAM, 3D | 1.60 / 3.68 | 1.21 / 2.81 | 1.39 / 3.56 | 1000 to 4200 core-hours |
 | RANS3, OpenFOAM, 3D | not run | not run | 1.48 / 2.77 | 1800 core-hours |
-| **this solver, 3D** | **2.18 / 4.87** | **2.01 / 4.33** | **1.71 / 3.91** | **0.07 hours of one integrated GPU** |
+| **this solver, 3D, steps of 1/480 s** | **2.09 / 5.00** | **1.98 / 4.27** | **1.46 / 3.18** | **0.13 hours of one integrated GPU** |
+| **this solver, 3D, steps of 1/240 s** | **2.18 / 4.87** | **2.01 / 4.33** | **1.71 / 3.91** | **0.07 hours of one integrated GPU** |
 | FNPF1, panel method | 1.53 / 3.47 | 3.83 / 10.97 | 2.66 / 5.39 | 6 core-hours |
 | LPF2, the best linear model | 1.66 / 3.78 | 1.18 / 4.39 | 4.52 / 14.01 | seconds |
 | LPF3 | 1.95 / 4.60 | 3.09 / 10.03 | 4.69 / 15.58 | seconds |
@@ -677,12 +678,14 @@ What this shows and what it does not:
   wall-clock times of the published runs.
 - On the largest drop no model in the record is both closer to the
   experiment and cheaper, if an hour of this GPU counts as one core-hour.
-  The five that are closer are the RANS models, at 0.5 core-hours and more.
+  The models that are closer are RANS models, at 0.5 core-hours and more.
   The ones that are cheaper are the linear models, at 4.5% and more. FNPF1
   is neither.
-- By accuracy it is not the best, and it is outside the range of the 3D
-  RANS models on every drop: its RMS deviation is 1.2 to 2.4 times theirs.
-  On the two smaller drops LPF2 is closer to the experiment in seconds.
+- By accuracy it is not the best. On the largest drop with steps of 1/480 s
+  it is inside the range of the 3D RANS models (1.46 against 0.84 to 1.48),
+  and the same with 1/960 s (1.48, in 937 s). On the two smaller drops it
+  is outside that range at both steps, 1.2 to 2.4 times their RMS deviation,
+  and LPF2 is closer to the experiment in seconds.
 - Only the models in the paper's dataset were compared. A search for later
   results on this benchmark with their computing time found none, and it
   was not exhaustive.
@@ -706,14 +709,17 @@ thick) lengthens the period by about 0.25% and adds about 3% to the
 damping. That estimate was not tested here, and a layer of 0.5 mm cannot
 be resolved on cells of 20 mm.
 
-The largest drop depends on the time step. With steps of 1/480 s it scores
-1.46 / 3.18 in 481 s, which is inside the range of the 3D RANS models (0.84
-to 1.48, between RANS1 and RANS3). Its peaks are then higher by 0.012 to
-0.019 of the drop height (first four: -0.850, +0.675, -0.511, +0.392
-against -0.838, +0.659, -0.492, +0.377 at 1/240 s and -0.858, +0.670,
--0.489, +0.369 measured), so the entry of the sphere into the water loses
-less energy with a smaller step, as in the bob check below, and the result
-has not converged in the step.
+The largest drop depends on the time step, the two smaller ones hardly
+(2.18 and 2.09, 2.01 and 1.98). Its RMS deviation is 1.71 at 1/240 s, 1.46
+at 1/480 s and 1.48 at 1/960 s, and its first four peaks are -0.838,
++0.659, -0.492, +0.377 at 1/240 s, -0.850, +0.675, -0.511, +0.392 at
+1/480 s and -0.855, +0.685, -0.518, +0.399 at 1/960 s, against -0.858,
++0.670, -0.489, +0.369 measured. The sphere starts with its lowest point at
+the water surface, and its entry into the water loses less energy with a
+smaller step, as in the bob check above. The first trough approaches the
+measured one. The later peaks rise above the measured ones, so the
+computed motion is damped less than the real one, and the deviation does
+not fall further.
 
 The sphere should move only vertically. It drifts sideways by less than
 1 mm in the first 3 s on the two smaller drops (2.4 mm on the largest) and
