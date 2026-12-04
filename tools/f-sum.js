@@ -3,9 +3,10 @@
 // arithmetic print the same digits, which is how a change of memory layout or
 // of pass structure is checked. --GEN=1 runs the general iteration instead of
 // the two-iteration solve.
-// usage: node tools/fprobe.mjs tools/f-sum.js [--Q=high --FRAMES=90 --GEN=1]
+// --AUTO=1 lets the solver choose the transport's sub-steps (two otherwise).
+// usage: node tools/fprobe.mjs tools/f-sum.js [--Q=high --FRAMES=90 --GEN=1 --AUTO=1]
 const { Fluid, QUALITY_GRIDS, device, run, print, flags } = ctx;
-const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'high'], nBodies: 1, maxRadius: 0.065, autoThinc: false, thinc: 2 });
+const sim = new Fluid(device, { ...QUALITY_GRIDS[flags.Q || 'high'], nBodies: 1, maxRadius: 0.065, autoThinc: !!flags.AUTO, thinc: 2 });
 const [LX, , LZ] = sim.size;
 sim.setBody(0, { pos: [LX / 2, 0.46, LZ / 2], radius: 0.065, density: 500 }); sim.setControl(0, {});
 if (flags.GEN) sim.solveTwo = function (pass) { this.iterate(pass, true, false); this.iterate(pass, false, true); };

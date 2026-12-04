@@ -20,14 +20,23 @@ const out = await page.evaluate(async ({ src, flags, share }) => {
   const log = [];
   const print = (...a) => log.push(a.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' '));
   let chunk = 1;
+  // The solver dispatches the transport sub-steps that the fastest speed it
+  // last read back asks for, and the page reads that speed every frame. Here
+  // it is read before every submission. (Without it a tool ran one sub-step
+  // whatever the speed, and a face faster than 2.9 cells a step was moved
+  // 2.9 cells.)
+  const pace = async (sim) => { if (sim.opts.autoThinc) sim.maxSpeed = (await sim.read(sim.fastBuf, Uint32Array))[0] / 1000; };
   const run = async (sim, n, per = 8) => {
     if (share >= 1) {
-      for (let k = 0; k < n; k += per) { const enc = device.createCommandEncoder(); sim.step(enc, Math.min(per, n - k)); device.queue.submit([enc.finish()]); }
+      // At most 240 steps in one submission: one of 960 steps lost the device.
+      const m = Math.min(per, 240);
+      for (let k = 0; k < n; k += m) { await pace(sim); const enc = device.createCommandEncoder(); sim.step(enc, Math.min(m, n - k)); device.queue.submit([enc.finish()]); }
       await device.queue.onSubmittedWorkDone();
       return;
     }
     for (let k = 0; k < n;) {
       const m = Math.min(chunk, n - k), t0 = performance.now();
+      await pace(sim);
       const enc = device.createCommandEncoder(); sim.step(enc, m); device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       const busy = performance.now() - t0;
