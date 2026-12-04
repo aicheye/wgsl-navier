@@ -116,6 +116,12 @@ const lamp = { pos: [LX * 0.62, 1.15 * TS, LZ * 0.35], intensity: 4.5 * TS * TS 
 
 let scale = Number(query.get('scale')) || 1;
 const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.32 };
+// The pointer that holds the ball: its velocity from its last two reports,
+// and when the last one came. The hand's damper acts on the ball's velocity
+// relative to it. A pointer at rest reports nothing, so a report older than
+// 50 ms (three reports of the slowest pointers, at 60 a second) means rest.
+const hand = { vel: [0, 0, 0], at: 0 };
+const handVel = () => (performance.now() - hand.at < 50 ? hand.vel : [0, 0, 0]);
 
 function resize() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -167,6 +173,7 @@ canvas.addEventListener('pointerdown', (e) => {
   else if (tb > 0) {
     state.grab = { kind: 'ball', point: ballPos(), normal: view.fwd };
     state.target = ballPos();
+    hand.vel = [0, 0, 0]; hand.at = e.timeStamp;
     sim.setControl(0, { target: state.target, grab: 1 });
   } else state.grab = { kind: 'orbit' };
 });
@@ -191,7 +198,12 @@ canvas.addEventListener('pointermove', (e) => {
     const { ray } = rayAt(e);
     const p = onPlane(ray, gr.point, gr.normal);
     if (gr.kind === 'lamp') lamp.pos = clampLamp(p);
-    else { state.target = clampBall(p); sim.setControl(0, { target: state.target, grab: 1 }); }
+    else {
+      const to = clampBall(p), dt = (e.timeStamp - hand.at) / 1000;
+      if (dt > 0) { hand.vel = to.map((v, a) => (v - state.target[a]) / dt); hand.at = e.timeStamp; }
+      state.target = to;
+      sim.setControl(0, { target: to, targetVel: handVel(), grab: 1 });
+    }
   }
 });
 const release = (e) => {
@@ -241,6 +253,7 @@ function frame(steps = nSteps) {
   const tm = timer && timers.find((t) => !t.busy);
   const at = cur, timed = !!tm, no = ++frameNo;
   if (steps > 0) {
+    if (state.grab?.kind === 'ball') sim.setControl(0, { target: state.target, targetVel: handVel(), grab: 1 });
     state.time += steps * sim.opts.dt;
     sim.step(encoder, steps, timed ? stepTiming(tm) : undefined);
     const trial = ctl.trial;
