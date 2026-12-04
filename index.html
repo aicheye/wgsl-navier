@@ -20,12 +20,17 @@
   #hud { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); max-width: calc(100vw - 20px); box-sizing: border-box;
          padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 18, 0.72); color: #f2f5f8; pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre-wrap; }
   #hud:empty { display: none; }
+  /* The link to the source, in the corner the HUD does not use. */
+  #src { position: fixed; right: max(10px, env(safe-area-inset-right)); bottom: max(10px, env(safe-area-inset-bottom)); padding: 6px 10px; border-radius: 8px;
+         background: rgba(8, 12, 18, 0.72); color: #f2f5f8; text-decoration: none; }
+  #src:hover, #src:focus-visible { background: rgba(8, 12, 18, 0.92); text-decoration: underline; }
   #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 16px; background: rgba(5, 7, 11, 0.82); color: #f2f5f8; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div id="hud"></div>
+<a id="src" href="https://github.com/aicheye/wgsl-navier" target="_blank" rel="noopener">Source on GitHub</a>
 <div id="msg"></div>
 <script type="module" src="./src/main.js"></script>
 </body>

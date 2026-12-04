@@ -136,6 +136,31 @@ const viewFor = (aspect) => {
 // ---- input ------------------------------------------------------------------
 const pointers = new Map();
 let pinch = 0;
+// Orbit: how far the view turns per pixel of drag, about the vertical axis
+// and about the horizontal one. A turn moves each point of the tank across
+// the screen in proportion to how far it is in front of the axis and how
+// near it is to the camera. The rate is the one at which the point that
+// moves fastest, of those in view, keeps pace with the pointer, so nothing
+// on the tank outruns the finger that turns it. (A fixed 0.006 rad per pixel
+// moved the near corner 2.8 times as fast as the pointer on a window 1000
+// pixels tall.) It is taken when the drag starts and kept for that drag.
+const orbitRates = () => {
+  const r = canvas.getBoundingClientRect();
+  const view = viewFor(r.width / r.height);
+  const t = Math.tan(view.fovY / 2), f = r.height / (2 * t);
+  const N = 8, best = [0, 0], any = [0, 0];
+  for (let i = 0; i <= N; i++) for (let j = 0; j <= N; j++) for (let k = 0; k <= N; k++) {
+    if (i % N && j % N && k % N) continue;   // inside the tank
+    const p = [(LX * i) / N, (LY * j) / N, (LZ * k) / N];
+    const q = v3.sub(p, view.camPos), z = v3.dot(q, view.fwd);
+    if (z <= view.near) continue;
+    const o = v3.sub(p, camera.target);
+    const lever = [-(o[0] * view.fwd[0] + o[2] * view.fwd[2]) / z, -v3.dot(o, view.fwd) / z];
+    const seen = Math.abs(v3.dot(q, view.right)) <= z * t * view.aspect && Math.abs(v3.dot(q, view.up)) <= z * t;
+    for (let a = 0; a < 2; a++) { any[a] = Math.max(any[a], lever[a]); if (seen) best[a] = Math.max(best[a], lever[a]); }
+  }
+  return best.map((b, a) => 1 / (f * (b || any[a])));
+};
 const rayAt = (e) => {
   const r = canvas.getBoundingClientRect();
   const view = viewFor(r.width / r.height);
@@ -168,7 +193,7 @@ canvas.addEventListener('pointerdown', (e) => {
     state.grab = { kind: 'ball', point: ballPos(), normal: view.fwd };
     state.target = ballPos();
     sim.setControl(0, { target: state.target, grab: 1 });
-  } else state.grab = { kind: 'orbit' };
+  } else state.grab = { kind: 'orbit', rates: orbitRates() };
 });
 canvas.addEventListener('pointermove', (e) => {
   const prev = pointers.get(e.pointerId);
@@ -185,8 +210,8 @@ canvas.addEventListener('pointermove', (e) => {
   const gr = state.grab;
   if (!gr) return;
   if (gr.kind === 'orbit') {
-    camera.yaw -= dx * 0.006;
-    camera.pitch = Math.min(1.45, Math.max(0.04, camera.pitch + dy * 0.006));
+    camera.yaw -= dx * gr.rates[0];
+    camera.pitch = Math.min(1.45, Math.max(0.04, camera.pitch + dy * gr.rates[1]));
   } else {
     const { ray } = rayAt(e);
     const p = onPlane(ray, gr.point, gr.normal);

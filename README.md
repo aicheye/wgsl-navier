@@ -18,6 +18,15 @@ Needs a browser with WebGPU. Firefox on Linux has it switched off: open
 the lamp. Drag anywhere else to
 orbit, and scroll or pinch to zoom.
 
+The orbit turns at the rate at which the fastest point of the tank in view
+moves across the screen as fast as the pointer, taken when the drag starts.
+At the starting view that is 2.4 mrad per pixel on a 1500 by 900 window and
+7.5 on an upright phone (390 by 760): a quarter turn for a drag of 0.43 and
+0.53 of the width. The page had 6 mrad per pixel on every screen, at which
+the near corner of the tank moved 2.8 times as fast as the pointer on a
+window 1000 pixels tall. three.js and model-viewer turn 2π per height of the
+view (7.0 mrad per pixel at 900 pixels) and Babylon.js 1 mrad per pixel.
+
 URL options: `?q=low|medium|high|ultra` fixes the grid, `?hz=120` the refresh
 rate, `?scale=0.5` the render resolution and `?n=2` the steps per frame.
 `?free` runs the loop free of the display, `?depth=2` sets how many frames
