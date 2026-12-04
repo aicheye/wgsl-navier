@@ -72,7 +72,7 @@ struct Body {
   pos: vec3f, radius: f32,
   vel: vec3f, mass: f32,
   force: vec3f, lift: f32,   // force: the fluid's force of the last solve, N; lift: see bodyHullWgsl
-  dv: vec3f, pad: f32,       // dv: change of velocity by that force
+  dv: vec3f, inertia: f32,   // dv: change of velocity by that force; inertia: see bodyMoveWgsl
 };
 fn idx(c: vec3i) -> i32 { return c.x + ${g.nx} * (c.y + ${g.ny} * c.z); }
 // Index of a cell in the fields of the pressure solve, which hold the cells
@@ -83,22 +83,6 @@ const HALF = ${(g.nx * g.ny * g.nz) / 2};
 fn sidx(c: vec3i) -> i32 { return ((c.x + c.y + c.z) & 1) * HALF + (c.x >> 1u) + HX * (c.y + ${g.ny} * c.z); }
 fn inside(c: vec3i) -> bool { return all(c >= vec3i(0)) && all(c < IDIMS); }
 fn unit(d: i32) -> vec3i { var e = vec3i(0); e[d] = 1; return e; }
-// The axis of the largest component of n.
-fn mainAxis(n: vec3f) -> vec3i {
-  let m = abs(n);
-  if (m.y >= m.x && m.y >= m.z) { return vec3i(0, 1, 0); }
-  if (m.z >= m.x) { return vec3i(0, 0, 1); }
-  return vec3i(1, 0, 0);
-}
-// How much of a whole interface the gradient n of the fraction stands for:
-// the largest step of the fraction found along its normal, in the gradient
-// itself or between the cells two away along the normal's main axis (wide).
-// It is 1 where the fraction goes from water to air within those cells. It
-// is less in a film, a sheet or a drop thinner than that, and there the
-// profile inside the cell is in proportion less steep: sharpening a
-// variation of thickness as if it were a whole interface gathers a thin
-// layer into drops, which gives it potential energy that no force supplied.
-fn whole(n: vec3f, wide: f32) -> f32 { return min(max(length(n), abs(wide)), 1.0); }
 // The transport leaves rounding errors of about 1e-7 in cells full of water. A
 // face within FULL_EPS of full counts as full (see faceFluid), so that the
 // density there is exactly rhoW and the cell can be of kind 1 (see KIND).
@@ -247,8 +231,9 @@ const advectWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(4) var<storage, read> kind: array<u32>;
 @group(0) @binding(5) var hatA: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(6) var hatB: texture_storage_3d<rgba16float, write>;
-@group(0) @binding(7) var wetA: texture_3d<f32>;
-@group(0) @binding(8) var wetB: texture_3d<f32>;
+@group(0) @binding(7) var hatC: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(8) var wetA: texture_3d<f32>;
+@group(0) @binding(9) var wetB: texture_3d<f32>;
 ${KIND(g)}${Q16}${LOOKUP}
 // Velocity component d of the fluid of the pressure system around position
 // q (in cells): its momentum over its mass, from the table of wetBuildWgsl.
@@ -301,6 +286,8 @@ fn wetVel(q: vec3f) -> vec3f { return vec3f(wetAt(q, 0), wetAt(q, 1), wetAt(q, 2
   let mq = q16(mo); let rq = q16(ro);
   textureStore(hatA, c, vec4f(mq.x, rq.x, mq.y, rq.y));
   textureStore(hatB, c, vec4f(mq.z, rq.z, f32(given), 0.0));
+  // The velocity itself, for a look-up that is not weighted by mass.
+  textureStore(hatC, c, vec4f(q16(mq / max(rq, vec3f(1e-3))), 0.0));
 }
 `;
 // The transported velocity at the faces of cell c with the correction.
@@ -311,16 +298,23 @@ fn hatAt(tc: vec3f, d: i32) -> vec2f {
   let s = textureSampleLevel(hatA, lin, tc, 0.0);
   return select(s.xy, s.zw, d == 1);
 }
-fn carried(c: vec3i) -> vec4f {
+// first: the first look-up. corr: the correction, as a velocity. lo, hi: the
+// range of the values the first look-up was interpolated from. r0: the
+// density the face had before the transport.
+struct Carried { first: vec3f, corr: vec3f, lo: vec3f, hi: vec3f, r0: vec3f };
+// The smaller of two estimates of the same sign, and zero when they differ.
+fn minmod(a: f32, b: f32) -> f32 { if (a * b <= 0.0) { return 0.0; } return sign(a) * min(abs(a), abs(b)); }
+fn carried(c: vec3i) -> Carried {
   let k = P.dt * INV_DX;
   let ha = textureLoad(hatA, c, 0); let hb = textureLoad(hatB, c, 0); let given = u32(hb.z);
   let mh = vec3f(ha.xz, hb.x); let rg = vec3f(ha.yw, hb.y);
   let a0 = textureLoad(pairA, c, 0); let b0 = textureLoad(pairB, c, 0);
   let m0 = vec3f(a0.xz, b0.x); let r0 = vec3f(a0.yw, b0.y);
-  var o = vec4f(0.0);
+  var o: Carried; o.r0 = r0;
   for (var d = 0; d < 3; d++) {
     let first = mh[d] / max(rg[d], 1e-3);
-    if (((given >> u32(d)) & 1u) == 1u) { o[d] = first; continue; }
+    o.first[d] = first; o.lo[d] = first; o.hi[d] = first;
+    if (((given >> u32(d)) & 1u) == 1u) { continue; }
     var q0 = vec3f(c) + 0.5; q0[d] -= 0.5;
     let v1 = velAt(q0);
     // Where the fluid at this face goes, and what the first look-up gives
@@ -329,6 +323,7 @@ fn carried(c: vec3i) -> vec4f {
     let qa = clamp(q0 + k * w2, vec3f(0.0), DIMS);
     let hs = hatAt(coord(qa, d), d);
     let back = hs.x / max(hs.y, 1e-3) * far(qa, d);
+    let plain = textureSampleLevel(hatC, lin, coord(qa, d), 0.0)[d] * far(qa, d);
     // The eight values the first look-up was interpolated from.
     let v2 = velAt(clamp(q0 - 0.5 * k * v1, vec3f(0.0), DIMS));
     let base = vec3i(floor(coord(clamp(q0 - k * v2, vec3f(0.0), DIMS), d) * DIMS - 0.5));
@@ -339,7 +334,18 @@ fn carried(c: vec3i) -> vec4f {
       let v = s.x / max(s.y, 1e-3);
       lo = min(lo, v); hi = max(hi, v);
     }
-    o[d] = clamp(first + 0.5 * (m0[d] / max(r0[d], 1e-3) - back), lo, hi);
+    // What one look-up lost is estimated twice: with the back look-up
+    // weighted by mass, as the first is, and unweighted. In fluid of one
+    // density the two agree. At a jump in density each is wrong on one side.
+    // Weighted by mass, a face of the lighter fluid gets the heavier fluid's
+    // velocity back however short the path, so the estimate is the whole
+    // difference between the two fluids at any time step, and half of it
+    // was added per step (air and mist above a falling water surface
+    // reached 31 m/s). Unweighted, a face of the heavier fluid gets the
+    // lighter fluid's velocity mixed in. The smaller of the two is the one
+    // that is not wrong, and where they differ in sign there is none.
+    let u0 = m0[d] / max(r0[d], 1e-3);
+    o.corr[d] = 0.5 * minmod(u0 - back, u0 - plain); o.lo[d] = lo; o.hi[d] = hi;
   }
   return o;
 }
@@ -557,8 +563,7 @@ fn partB(q: i32, cu: vec3i, s: f32, plus: bool) -> f32 {
   let fm = fluidOf(u - E, f); let fp = fluidOf(u + E, f);
   if (f < EPS || f > 1.0 - EPS || (fp - f) * (f - fm) <= 0.0) { return f * s; }
   let n = vec3f(fluidOf(u + vec3i(1, 0, 0), f) - fluidOf(u - vec3i(1, 0, 0), f), fluidOf(u + vec3i(0, 1, 0), f) - fluidOf(u - vec3i(0, 1, 0), f), fluidOf(u + vec3i(0, 0, 1), f) - fluidOf(u - vec3i(0, 0, 1), f));
-  let em = 2 * mainAxis(n);
-  let bt = 2.3 * abs(n[DIR]) / max(length(n), 1e-12) * whole(n, fluidOf(u + em, f) - fluidOf(u - em, f)) + 0.01;
+  let bt = 2.3 * abs(n[DIR]) / max(length(n), 1e-12) + 0.01;
   let gam = sign(fp - fm);
   let K = bt * (2.0 * f - 1.0) / gam;
   let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
@@ -602,8 +607,7 @@ fn part(j: i32, q: i32, cu: vec3i, s: f32, plus: bool) -> f32 {
   let fm = phiC(u - E); let fp = phiC(u + E);
   if (f < EPS || f > 1.0 - EPS || (fp - f) * (f - fm) <= 0.0) { return f * s; }
   let n = vec3f(phiC(u + vec3i(1, 0, 0)) - phiC(u - vec3i(1, 0, 0)), phiC(u + vec3i(0, 1, 0)) - phiC(u - vec3i(0, 1, 0)), phiC(u + vec3i(0, 0, 1)) - phiC(u - vec3i(0, 0, 1)));
-  let em = 2 * mainAxis(n);
-  let bt = 2.3 * abs(n[DIR]) / max(length(n), 1e-12) * whole(n, phiC(u + em) - phiC(u - em)) + 0.01;
+  let bt = 2.3 * abs(n[DIR]) / max(length(n), 1e-12) + 0.01;
   let gam = sign(fp - fm);
   let K = bt * (2.0 * f - 1.0) / gam;
   let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
@@ -926,8 +930,7 @@ fn halfWater(c: vec3i, d: i32, plus: bool, f: f32) -> f32 {
   let fm = phiCl(c - e); let fp = phiCl(c + e);
   if ((fp - f) * (f - fm) <= 0.0) { return f; }
   let n = vec3f(phiCl(c + vec3i(1, 0, 0)) - phiCl(c - vec3i(1, 0, 0)), phiCl(c + vec3i(0, 1, 0)) - phiCl(c - vec3i(0, 1, 0)), phiCl(c + vec3i(0, 0, 1)) - phiCl(c - vec3i(0, 0, 1)));
-  let em = 2 * mainAxis(n);
-  let bt = 2.3 * abs(n[d]) / max(length(n), 1e-12) * whole(n, phiCl(c + em) - phiCl(c - em)) + 0.01;
+  let bt = 2.3 * abs(n[d]) / max(length(n), 1e-12) + 0.01;
   let gam = sign(fp - fm);
   let K = bt * (2.0 * f - 1.0) / gam;
   let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
@@ -969,18 +972,20 @@ const coefWgsl = (g) => head(g) + /* wgsl */ `
 @group(0) @binding(12) var pairB: texture_3d<f32>;
 @group(0) @binding(13) var hatA: texture_3d<f32>;
 @group(0) @binding(14) var hatB: texture_3d<f32>;
-${CARRIED}
+@group(0) @binding(15) var hatC: texture_3d<f32>;
+${Q16}${CARRIED}
 fn isOpen(c: vec3i) -> bool { return ((open[(c.x >> 5u) + ${g.nx / 32} * (c.y + ${g.ny} * c.z)] >> u32(c.x & 31)) & 1u) == 1u; }
 // A cell with fraction f of water holds more air than water by mass. Such a
 // cell in open air is air: it is held at p = 0 and its velocity is the
 // water's around it. With more water than that it is part of the water and
 // in the pressure system.
 fn mostlyAir(f: f32) -> bool { return f * P.rhoW < (1.0 - f) * P.rhoA; }
-` + NEARW(g) + bodyAt(g, 15) + faceCv() + CELL + /* wgsl */ `
+` + NEARW(g) + bodyAt(g, 16) + faceCv() + CELL + /* wgsl */ `
   let f0 = phi[i];
   let open0 = isOpen(c);
   let pin0 = open0 && mostlyAir(f0);
-  var w = carried(c);
+  let cw = carried(c);
+  var w = vec3f(0.0);
   var o = vec4f(0.0);
   var sumOpen = 0.0;
   // plain: every face of the cell is fully open and full of water.
@@ -999,10 +1004,19 @@ fn mostlyAir(f: f32) -> bool { return f * P.rhoW < (1.0 - f) * P.rhoA; }
     let fn_ = phi[nb];
     let s = solid(xf, d);
     let fw = faceFluid(c, d, f0, fn_, true);
-    o[d] = s.x / mix(P.rhoA, P.rhoW, fw);
+    let rn = mix(P.rhoA, P.rhoW, fw);
+    o[d] = s.x / rn;
     if (s.x < 1.0 || fw < 1.0) { plain = false; near = near && isNear(o[d], P.cw); }
     sumOpen += s.x;
-    var u = w[d];
+    // The correction is the momentum the first look-up lost: the velocity
+    // difference times the mass it was measured on, which is the mass that
+    // was at the face before the transport. The face keeps the share of it
+    // that belongs to mass still there. (Applied as a velocity whatever the
+    // mass, it gave water that arrived at a face the speed of the air that
+    // was there before: the kinetic energy of a dam break run at 1/960 s
+    // grew to 4.2 times the potential energy it started with.)
+    let kept = min(cw.r0[d], q16(vec3f(rn)).x) / q16(vec3f(rn)).x;
+    var u = clamp(cw.first[d] + kept * cw.corr[d], cw.lo[d], cw.hi[d]);
     if (d == 1 && !(pin0 && isOpen(c - unit(d)) && mostlyAir(fn_))) { u -= P.g * P.dt; }
     // The fluid's velocity through the open part of the face. A closed face
     // carries the body's velocity.
@@ -1365,7 +1379,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   var sum = 0.0;
   for (var k = 0; k < 256; k++) { sum += part[k]; }
   let lift = P.g * DX * DX * DX * sum;
-  bodies[0].vel.y = B.vel.y + P.dt * lift / B.mass;
+  bodies[0].vel.y = B.vel.y + P.dt * lift / B.inertia;
   bodies[0].lift = lift;
 }
 `;
@@ -1397,7 +1411,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   var sum = vec3f(0.0);
   if (P.nBodies > 0u) {
     for (var k = 0; k < 256; k++) { sum += pF[k]; }
-    sum *= DX * DX * DX / B.mass;
+    sum *= DX * DX * DX / B.inertia;
   }
   cgs[0] = vec4f(sum, 0.0);
 }
@@ -1981,14 +1995,28 @@ fn main() {
   if (C.reset > 0.5) { B.pos = C.reset_pos; B.vel = vec3f(0.0); B.dv = vec3f(0.0); B.force = vec3f(0.0); }
   else { B.pos += B.vel * P.dt; }
   var Fe = vec3f(0.0, -B.mass * P.g, 0.0);
+  B.inertia = B.mass;
   if (C.grab > 0.5) {
     // The hand: a damped spring to the pointer, with limited strength.
-    var Fs = C.k_spring * (C.target_pos - B.pos) - C.c_spring * B.vel;
+    // The damper's force belongs to the velocity the step ends with, which
+    // the water's pressure decides together with the hand:
+    //   M v' = M v + dt (gravity + spring + pressure) - dt c v'
+    // so in this step and in the pressure solve the ball has the inertia
+    // M + dt c, and every other force on it is divided by that. (Solving
+    // the damper for the ball's mass alone, before the pressure, left the
+    // hand with a damping ratio of 0.58 in water where it should have 0.71:
+    // the ball passed a pointer that stopped by 13 mm and ran 13% faster
+    // than a pointer moving back and forth.)
+    let hold = C.k_spring * (C.target_pos - B.pos) - C.c_spring * B.vel;
+    let soft = B.mass + P.dt * C.c_spring;
+    // The hand's force if the water did not answer. Beyond the hand's
+    // strength it is that strength along the same line, a given force.
+    let Fs = hold - C.c_spring * P.dt * (Fe + hold) / soft;
     let m = length(Fs);
-    if (m > C.max_force) { Fs *= C.max_force / m; }
-    Fe += Fs;
+    if (m > C.max_force) { Fe += Fs * (C.max_force / m); }
+    else { Fe += hold; B.inertia = soft; }
   }
-  B.vel += P.dt * Fe / B.mass;
+  B.vel += P.dt * Fe / B.inertia;
   bodies[0] = B;
 }
 `;
@@ -2024,7 +2052,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   let C = ctl[0];
   var nb = B;
   ${g.box ? `// The fixed box keeps its velocity of zero; the force is recorded.
-  var v = B.vel + 0.0 * C.max_speed;` : `var v = B.vel + impulse / B.mass;
+  var v = B.vel + 0.0 * C.max_speed;` : `var v = B.vel + impulse / B.inertia;
   let sp = length(v);
   if (sp > C.max_speed) { v *= C.max_speed / sp; }
   // Walls: arrive exactly at the wall, then stay.
@@ -2128,7 +2156,7 @@ fn partOf(u: vec3i, a: vec3f, b: vec3f) -> f32 {
   let e = unit(d);
   let fm = sphi(u - e); let fp = sphi(u + e);
   if (w > 1.0 - 1e-6 || (fp - f) * (f - fm) <= 0.0) { return f; }
-  let bt = 2.3 * m[d] / max(length(n), 1e-12) * whole(n, sphi(u + 2 * e) - sphi(u - 2 * e)) + 0.01;
+  let bt = 2.3 * m[d] / max(length(n), 1e-12) + 0.01;
   let gam = sign(fp - fm);
   let K = bt * (2.0 * f - 1.0) / gam;
   let xt = log((exp(bt) - exp(K)) / (exp(K) - exp(-bt))) / (2.0 * bt);
@@ -2271,7 +2299,7 @@ export class Fluid {
     this.pairA = tex(); this.pairB = tex();
     this.cutTex = device.createTexture({ size: [g.reach, g.reach, g.reach], dimension: '3d', format: 'rgba32float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
     res.push(this.cutTex); this.cutView = this.cutTex.createView();
-    this.hatA = tex(); this.hatB = tex();
+    this.hatA = tex(); this.hatB = tex(); this.hatC = tex();
     // The table of the velocity of the fluid around open air: its levels,
     // and their sums from the top down (the top level is its own sum).
     const half = (mips) => [0, 1].map(() => {
@@ -2361,7 +2389,7 @@ export class Fluid {
     const job = (pipeline, entries, count) => ({ pipeline, group: this.#bind(pipeline, entries), count });
     const J = this.jobs = {};
 
-    const hats = [this.hatA.createView(), this.hatB.createView()];
+    const hats = [this.hatA.createView(), this.hatB.createView(), this.hatC.createView()];
     {
       const level = (ts, l) => ts.map((t) => t.createView({ baseMipLevel: l, mipLevelCount: 1 }));
       J.advect = job(this.#pipe(advectWgsl(g), 'advect'), [P, ...pairs, this.sampler, this.kind, ...hats, ...level(this.wetSum, 0)], cells);
@@ -2651,7 +2679,7 @@ export class Fluid {
     const b = this.bodies, o = i * BODY_FLOATS;
     b.fill(0, o, o + BODY_FLOATS);
     b.set(pos, o); b[o + 3] = radius; b.set(vel, o + 4);
-    b[o + 7] = density * (4 / 3) * Math.PI * radius ** 3;
+    b[o + 7] = density * (4 / 3) * Math.PI * radius ** 3; b[o + 15] = b[o + 7];
     this.device.queue.writeBuffer(this.bodyBuf, 0, b);
     this.#retarget();
   }
@@ -2663,7 +2691,14 @@ export class Fluid {
     this.device.queue.writeBuffer(this.bodyBuf, 0, b);
     this.#retarget();
   }
-  setControl(i, { target = [0, 0, 0], grab = 0, resetPos = null, kSpring = 500, cSpring = 30, maxForce = 120, maxSpeed = this.opts.handSpeed }) {
+  // The hand has a strength (maxForce) and nothing else of its own. Its
+  // spring reaches that strength when the ball is one radius from the
+  // pointer, and its damper is critical for the ball's mass: the fastest
+  // approach that does not pass the pointer. In water, where the water that
+  // moves with the ball adds half the displaced mass, the damping ratio of
+  // the page's ball is 0.71, at which a ball still moves no further than
+  // its pointer at any frequency.
+  setControl(i, { target = [0, 0, 0], grab = 0, resetPos = null, maxForce = 120, kSpring = maxForce / (this.bodies[i * BODY_FLOATS + 3] || this.opts.maxRadius), cSpring = 2 * Math.sqrt(kSpring * this.bodies[i * BODY_FLOATS + 7]), maxSpeed = this.opts.handSpeed }) {
     const c = this.ctl, o = i * 12;
     c.set(target, o); c[o + 3] = grab;
     this.held = grab > 0;

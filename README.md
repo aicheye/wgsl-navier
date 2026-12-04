@@ -18,6 +18,15 @@ Needs a browser with WebGPU. Firefox on Linux has it switched off: open
 the lamp. Drag anywhere else to
 orbit, and scroll or pinch to zoom.
 
+The orbit turns at the rate at which the fastest point of the tank in view
+moves across the screen as fast as the pointer, taken when the drag starts.
+At the starting view that is 2.4 mrad per pixel on a 1500 by 900 window and
+7.5 on an upright phone (390 by 760): a quarter turn for a drag of 0.43 and
+0.53 of the width. The page had 6 mrad per pixel on every screen, at which
+the near corner of the tank moved 2.8 times as fast as the pointer on a
+window 1000 pixels tall. three.js and model-viewer turn 2π per height of the
+view (7.0 mrad per pixel at 900 pixels) and Babylon.js 1 mrad per pixel.
+
 URL options: `?q=low|medium|high|ultra` fixes the grid, `?hz=120` the refresh
 rate, `?scale=0.5` the render resolution and `?n=2` the steps per frame.
 `?free` runs the loop free of the display, `?depth=2` sets how many frames
@@ -46,10 +55,19 @@ Simulation (`src/fluid.js`), all in compute shaders:
   wave 16 cells long lost 4.5% of its height every half period. The error is
   measured by carrying the result back along the same flow and comparing it
   with the field it started from; half of the difference is added back
-  (MacCormack; Selle et al. 2008), with the same density-weighted
-  interpolation both ways. The corrected value is kept within the eight
-  values the first look-up was interpolated from. The same wave now loses
-  0.3% per half period.
+  (MacCormack; Selle et al. 2008). The corrected value is kept within the
+  eight values the first look-up was interpolated from. Two rules apply at
+  a jump in density, where a difference between two look-ups is not an
+  error of interpolation. The difference is measured twice, with the back
+  look-up weighted by mass and unweighted, and the smaller of the two is
+  used (none when they differ in sign): weighted by mass, a face of the
+  lighter fluid gets the heavier fluid's velocity back however short the
+  path, and unweighted, a face of the heavier fluid gets the lighter
+  fluid's velocity mixed in. And the correction counts as momentum of the
+  mass it was measured on, so a face keeps the share of it that belongs to
+  mass still there after the transport. The same wave now loses 2.7% per
+  half period (1.1% without the two rules; see the dam break below for
+  what they remove).
 - Pressure solves `div((1/rho) grad p) = div(u*) / dt` by conjugate gradients.
   The preconditioner is one symmetric multigrid V-cycle on the same matrix:
   red-black Gauss-Seidel, two sweeps down and two up in mirrored order. Coarse
@@ -210,13 +228,31 @@ not come from the equations.
 - The corrected velocity transport is limited to the range of the values
   around the point the fluid came from. Where the limit acts, the transport
   is first order as before.
-- The hand is a damped spring to the pointer (500 N/m, 30 N s/m, at most
-  120 N and 5 m/s). The ball stops dead at a wall instead of bouncing.
+- The hand is a damped spring to the pointer with a strength of 120 N and a
+  top speed of 5 m/s. Two rules give the rest: the spring reaches the
+  hand's strength when the ball is one radius from the pointer (1846 N/m
+  for the page's ball), and the damper is critical for the ball's mass
+  (65 N s/m), the fastest approach in air that does not pass the pointer.
+  The strength, the top speed and "one radius" are chosen. The damper's
+  force is part of the solve of ball and water: it belongs to the velocity
+  the step ends with, so the ball has the inertia M + dt c there.
+  `tools/f-hand.js` (low grid, the pointer reported once per 1/60 s at
+  uneven times and rounded to 2 mm) measures how the ball follows:
+
+  | | hand before (500 N/m, 30 N s/m) | now |
+  |---|---|---|
+  | pointer jumps 0.1 m under water: ball passes it by, is within 10 mm after | 7 mm, 0.18 s | 7 mm, 0.08 s |
+  | pointer goes 0.05 m back and forth at 2 Hz (0.63 m/s, 7.9 m/s²): ball's fastest, largest acceleration | 0.57 m/s, 7.7 m/s² | 0.68 m/s, 9.9 m/s² |
+  | pointer goes down at 2 m/s into the water: ball's speed when it touches, when it is under | 1.37, 1.37 m/s | 2.21, 1.99 m/s |
+  | the same at 4 m/s | 2.50, 1.51 m/s | 3.63, 3.43 m/s |
+
+  A damper on the ball's velocity relative to the pointer's (one commit)
+  followed a steady pointer without lag, but the ball ran 20% faster than
+  a pointer moving back and forth (0.76 m/s, 12.0 m/s² in the second row).
+  The ball stops dead at a wall instead of bouncing.
 - Open air is held at atmospheric pressure instead of being solved.
 - The transport places the water inside a cell with a tanh profile of
-  steepness 2.3 per cell across a whole interface (the usual value for
-  THINC), scaled by the largest step of the fraction along the normal
-  within two cells where less than a whole interface is present.
+  steepness 2.3 per cell (the usual value for THINC).
 - The ball's cut: the piece of the sphere inside a cut cell is given the
   area of the spherical cap with the same vector area when the cell's fluid
   volume is computed. Summed over a sphere of 7.5 cells radius the volumes
@@ -564,13 +600,16 @@ Checks (`npm test`, more in `tools/`):
   digits.
 - Sloshing (`tools/f-slosh.js`): the first mode has a period of 1.446 s
   against 1.4448 s analytic (1.445 on the medium grid, 1.4444 to 1.4448 on
-  the high one), and its six peaks over three periods are 0.998, 0.995,
-  0.993, 0.992, 0.991 and 0.989 times the starting amplitude. With
+  the high one), and its six peaks over three periods are 0.997, 0.994,
+  0.991, 0.989, 0.988 and 0.986 times the starting amplitude (0.998 to
+  0.993 on the high grid). With
   the mean of the two cells' fractions as the face density they were
   1.448 s and 1.009 to 1.007, and with the single look-up they fell to
   0.980. The eighth mode on the low grid (a wave 16 cells long, 0.2 cells
-  high) has the peaks 0.982, 0.963, 0.960, 0.950, 0.927 and 0.932 over six
-  half periods, and a period of 0.448 s against 0.438 s analytic.
+  high) has the peaks 0.963, 0.929, 0.907, 0.887, 0.856 and 0.846 over six
+  half periods, and a period of 0.448 s against 0.438 s analytic. Before
+  the correction of the velocity transport was limited at jumps in density
+  the peaks were 0.982 to 0.933.
 - Added mass of a submerged sphere, from Newton's law (`tools/f-added.js`):
   the ball is pushed with a known force in still water without gravity, and
   its acceleration gives the mass that moves with it. With the solve
@@ -600,10 +639,10 @@ Checks (`npm test`, more in `tools/`):
   a cell. With the surface exactly at the cell centres it moves by up to
   0.5 mm.
 - A ball dropped onto the water (`tools/f-bob.js`): the heights of its first
-  three bobs are 0.431, 0.395 and 0.377 m on the low grid, 0.427, 0.397 and
-  0.378 on medium and 0.429, 0.401 and 0.378 on high at a step of 1/120 s
-  (3.8, 6.7 and 0.8 mm apart). They depend on the step: the first bob is
-  0.414 m at 1/60 s, 0.431 at 1/120, 0.433 at 1/240 and 0.444 at 1/480 (low
+  three bobs are 0.428, 0.400 and 0.380 m on the low grid, 0.431, 0.401 and
+  0.378 on medium and 0.433, 0.403 and 0.380 on high at a step of 1/120 s
+  (5, 3 and 2 mm apart). They depend on the step: the first bob is
+  0.422 m at 1/60 s, 0.428 at 1/120 and 0.440 at 1/240 (low
   grid), so the entry loses less energy with a
   smaller step and has not converged in the step. The bobbing loses most of
   its height in three cycles by making waves, and afterwards the ball rides
@@ -615,8 +654,8 @@ Checks (`npm test`, more in `tools/`):
   water's absorption). At 0° to 60° from the top the map is within 0.3%,
   at 70° 0.9% low, at 80° 1.0% high.
 - A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
-  to 1 mm after 3 s on the low and medium grids at 1/120 s, and on the low,
-  medium and high grids at 1/60 s. The two time steps differ by 7 mm there.
+  to 1 mm after 5 s on the low and medium grids at 1/120 s, and on the low,
+  medium and high grids at 1/60 s. The two time steps differ by 6 mm there.
   The water volume stays within 0.005% of its start during the drag.
 - Changing the grid (`tools/f-adopt.js`): the water volume is the same to
   seven digits before and after a change, and is 259.2000 to 259.2001 l over
@@ -775,38 +814,88 @@ column lost 38% of its energy at 1.16 cells per step.
 A cell of open air belongs to the air when the air in it outweighs the
 water (a fraction below rhoA / (rhoA + rhoW) = 0.12%), and to the pressure
 system otherwise. This replaces a threshold of 2% that was a chosen number.
-The checks of this section do not move between 0.12%, 0.5% and 2% (film
+At the commit that introduced it (3f7b3f5, before the change of the
+velocity transport described below) the checks of this section did not
+move between 0.12%, 0.5% and 2% (film
 energy 1.15, 1.14, 1.12; Martin and Moyce energy at 1/1920 s 1.00, 1.02,
 1.02; first bob 0.428 to 0.431 m). At 0.01% the film test gains 1.9 to 4.2
 times its energy, and at 10% the sloshing period on the high grid is
 1.4436 s.
 
-**Films and sheets thinner than a cell.** With the open-air rule alone a
-column 4 cells long and 2 tall (320×64×16, 1/1920 s) had 2.4 times its
-starting energy as kinetic energy after 0.3 s, where it can have at most 1,
-and a ball dropped onto the water bobbed to 0.411, 0.430 and 0.424 m on the
-three grids. The cause was in the transport. It places the water inside a
-cell with a tanh profile whose steepness (2.3 per cell) is that of a whole
-interface, from all water to all air. In a film a quarter of a cell thick,
-the fraction along the floor varies between, say, 0.2 and 0.3, and the
-transport sharpened that variation as if it were a whole interface: it
-gathered the film into drops 3 to 4 cells long, which raised water that no
-force had lifted. The steepness is now scaled by how much of an interface
-is present: the largest step of the fraction along its normal within two
-cells, at most 1. A whole interface is transported as before (the sloshing
-periods above), and a film keeps its shape. The same column now has 1.15
-times its starting energy at 0.25 s (kinetic 1.02, potential 0.13, the
-potential counted from the height of the water in each cell), and 1.15
-with a column 4 cells tall. The 15% that remains is not explained.
+**Films and sheets thinner than a cell, and the energy the transport made.**
+With the open-air rule alone a column 4 cells long and 2 tall (320×64×16,
+1/1920 s) had 2.4 times its starting energy as kinetic energy after 0.3 s,
+where it can have at most 1. The last commit held that to 1.15 by making
+the transport's profile inside a cell less steep where less than a whole
+interface was present. That scaling is gone: it treated a symptom, and it
+kept water that had been broken up from gathering again (in a dam break
+on 128×40×40 at 1/240 s, 75% of the water was in cells between 2% and 98%
+full at 6 s and 3 600 cells of open air were left at p = 0, against 33%
+and 150 000 without it).
+
+The cause is in the velocity transport. Its correction is half the
+difference between a face's velocity and what two look-ups, there and
+back, return for it. The look-ups are weighted by mass. For a face of air
+or mist next to water the first look-up, from the air's side, returns the
+face's own velocity, and the back look-up, which lands a fraction of a
+cell into the water, returns the water's velocity however short the path.
+The difference is then the difference between the two fluids, not an
+error, and half of it was added every step: `u - u_water` grew by a
+factor of 1.5 per step up to the limit of the neighbouring values. More
+steps a second add it more often. On 128×40×40 at 1/960 s a layer of mist
+one cell thick (0.2 to 1.4% water) above the falling surface of the
+reservoir ran at 31 m/s after 1 s, the water took that energy through the
+pressure, and the kinetic energy of the water was 4.2 times the potential
+energy it started with at 4 s. It had grown the same way at every earlier
+commit tried (1.7 at 4 s at 50e84c0).
+
+Two rules, both in the correction, replace the scaling (the list under
+"How it works" states them): the smaller of the mass-weighted and the
+unweighted estimate, and the correction as momentum of the mass that
+stays at the face. With them:
+
+- The film test has 1.10 times its starting energy at 0.25 s (kinetic
+  0.95, potential 0.15) and 1.08 with a column 4 cells tall. With the
+  scaling kept as well it has 0.90 and 0.95. The 8 to 10% over 1 is not
+  explained.
+- The same dam break at 1/960 s has the kinetic energy of the 1/240 s run
+  for 2.5 s: 0.36, 0.45, 0.38, 0.25 and 0.19 of the starting potential
+  energy at 0.5 s intervals, against 0.36, 0.43, 0.36, 0.21 and 0.17. Air
+  stays below 13 m/s.
+- The mean pressure on the floor less the weight of the water over it is
+  -4, -16 and +3 Pa at 1/240, 1/960 and 1/1920 s between 0.5 and 2.5 s,
+  and -0.1 Pa at 1/240 s between 3 and 6 s (+47 Pa at the last commit).
+  At the last commit the excess between 3 and 6 s was +1271 Pa at 1/960 s
+  and +5199 at 1/1920, with no cell of open air left at p = 0.
+
+**What still grows.** At 1/960 s the kinetic energy rises again after
+2.8 s (0.45 at 3 s, 0.69 at 3.5 s, 1.5 at 4.5 s), and the floor pressure
+between 3 and 6 s is 87 Pa under the weight at 1/960 s and 113 Pa under at
+1/1920. By then 80% of the kinetic energy is on faces between 50% and 99%
+water, bubbly water near the floor. Over 300 steps from 2.7 s the transport
+adds 1.53 times the kinetic energy at the start of that window on those
+faces, the pressure step takes 0.16 and gravity adds 0.09. The volume
+fraction and the velocity are moved by two different operators, so the
+energy of their product is not kept where the density varies from cell to
+cell, and at small steps the scheme's own loss (which falls with the
+step) no longer covers the gain of about 0.3% a step. At 1/240 s it does:
+the kinetic energy falls to 0.06 by 4 s. The consistent form carries
+momentum with the same fluxes as the volume fraction (Rudman 1998). It is
+not built.
 
 The earlier fix stays: the fraction continues linearly across a tank wall
 in the transport and in the face densities, where it used to repeat the
 wall cell (14.7 times the starting energy in the film test of that time).
 
 A ball bobbing at 1/60 s on 128×64×64 (`tools/f-jets.js`, four starts 0.3
-to 1.1 mm apart, 5 s each): the fastest water is 0.8 to 1.9 m/s in the
-first 0.7 s, at most 1.4 m/s after that, and 0.12 to 0.3 m/s most of the
-time. The last commit had 3.1 to 6.6 m/s in all four runs.
+to 1.1 mm apart, 5 s each): the fastest water is 0.7 to 3.8 m/s in the
+first 0.7 s, at most 1.6 m/s after that, and 0.10 to 0.45 m/s most of the
+time. With the steepness scaled (the last commit) it was 0.8 to 1.9 m/s
+in the first 0.7 s, and before that 3.1 to 6.6 m/s.
+
+The Lobovský table and the SPHERIC Test 2 table below are from commit
+3f7b3f5. They have not been run again since the change of the velocity
+transport; the Martin and Moyce table has.
 
 Lobovský, 0 < t sqrt(g/H) < 6. Levels: RMS difference from the mean of the
 experiment's two repeats at the four probes, in % of H (the two repeats
@@ -850,15 +939,15 @@ from the height of the water in each cell. 320×64×16, 20 cells per a.
 
 | step | cells the fastest face crosses per step | energy at 0.4 s, 0.5 s | energy at 0.4 s with the neighbour-mean rule | front RMS, mean |
 |---|---|---|---|---|
-| 1/240 s | 2.3 | 0.965, 0.948 | | 0.65, +0.56 |
-| 1/480 s | 1.16 | 0.990, 0.985 | 0.68 | 0.90, +0.75 |
-| 1/960 s | 0.58 | 0.995, 0.964 | 0.85 | 0.76, +0.66 |
-| 1/1920 s | 0.29 | 1.001, 0.985 | 0.96 | 0.83, +0.72 |
+| 1/240 s | 2.3 | 0.959, 0.945 | | 0.60, +0.52 |
+| 1/480 s | 1.16 | 0.979, 0.978 | 0.68 | 0.77, +0.66 |
+| 1/960 s | 0.58 | 0.985, 0.989 | 0.85 | 0.73, +0.63 |
+| 1/1920 s | 0.29 | 0.992, 0.998 | 0.96 | 0.75, +0.65 |
 
-- The energy is between 0.97 and 1.00 at 0.4 s at every step, and no
-  longer above 1 (1.02 to 1.04 at small steps before the transport's
-  steepness was scaled).
-- The front is ahead of the measurement by 0.56 to 0.75 a at every setting.
+- The energy is between 0.96 and 0.99 at 0.4 s at every step and rises
+  towards 1 as the step falls. It is not above 1 at any step (1.02 to
+  1.04 at small steps two commits ago).
+- The front is ahead of the measurement by 0.52 to 0.66 a at every setting.
   Computations without viscosity are known to lead this experiment.
 
 **SPHERIC Test 2.** The box takes the place of the ball in the solver
@@ -889,8 +978,11 @@ numbers of Amaro Jr et al. 2023, Table 2, so the measure is the same.
   1/960 and -1700 to -3500 at 1/1920 (128×40×40, six positions, 30
   samples). The last commit has +190 to +710 Pa at 1/960 s. More pressure
   cycles (2, 4, 8) and switching off the return of lost volume do not
-  change it. The cause is not found. At the page's steps (1/60 to 1/120 s)
-  the 1/240 s row is the nearest measurement.
+  change it. The cause was energy that the velocity transport made at
+  small steps (see "the energy the transport made" above). The first part
+  of it is removed and the floor pressure now balances the weight at every
+  step for the first 2.5 s; the second part is not, so this table still
+  cannot be ranked, and it has not been run again.
 - The depths are named as the columns of the experiment's spreadsheet,
   where the water reaches H1 first and H3 last. The figure of the test's
   document numbers the three probes in the tank the other way round; with
@@ -899,15 +991,15 @@ numbers of Amaro Jr et al. 2023, Table 2, so the measure is the same.
   between 0.5 and 1 s in both) and then more slowly than measured (0.13
   against 0.25 m between 1 and 1.5 s).
 
-**Cost.** On 128×64×64 with a bobbing ball the step takes 7.9 ms against
-7.55 ms at the last commit, and 8.4 to 8.5 against 7.8 ms in a drag
-(`tools/f-step.js`, alternating runs, on battery). 0.10 ms of that is the
-table: its first level is summed inside the projection pass, where the
-values are at hand (0.04 ms), because a pass of its own that read the two
-full-size textures back took 0.17 ms. The rest is the criterion of 0.12%:
-after a 1 s drag 22 500 cells of open air are in the pressure system
-against 8 500 with the threshold of 2%, and each costs the passes of the
-solve the same as a cell at the surface.
+**Cost.** On 128×64×64 (`tools/f-step.js`, alternating runs, on mains) a
+step in still water takes 5.75 ms, against 5.85 ms at the last commit and
+5.48 ms at the one before it, and a step in a 3 s drag 7.42 ms (median;
+7.4 to 7.9 over five runs), against 8.0 to 8.2 ms and 7.35 ms. The
+transport keeps a third texture for the unweighted look-up. The table of
+the velocity around open air costs 0.10 ms: its first level is summed
+inside the projection pass, where the values are at hand (0.04 ms),
+because a pass of its own that read the two full-size textures back took
+0.17 ms.
 
 ## Limits
 
@@ -915,13 +1007,15 @@ solve the same as a cell at the surface.
   small bubbles and spray are missing on low and appear on high.
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
-- The pressure depends on the time step where the flow is violent: its mean
-  on the floor after a dam break is within 190 Pa of the weight above at
-  1/240 s and 1200 to 1700 Pa over it at 1/960 s (see SPHERIC Test 2
-  above). The cause is not found, and the pressure impulses of that
-  benchmark cannot be ranked until it is.
-- A film thinner than a cell still gains 15% of the column's energy in the
+- Bubbly water gains energy at small time steps: at 1/960 s the kinetic
+  energy of a dam break rises again after 2.8 s, where at 1/240 s it
+  falls (see "What still grows" in the dam break section). Volume fraction
+  and velocity are moved by two different operators. The pressure impulses
+  of SPHERIC Test 2 cannot be ranked until momentum is carried by the
+  fluxes of the volume fraction.
+- A film thinner than a cell gains 8 to 10% of the column's energy in the
   film test (see the dam break above).
+- A wave 16 cells long loses 2.7% of its height per half period.
 - The only solids are the tank and one body: the ball, or a fixed box in
   its place.
 - A sphere of exactly the water's density sinks at 0.004 m/s² on the low

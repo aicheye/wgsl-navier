@@ -1,11 +1,16 @@
 // Runs a script inside a page that has the 3D solver loaded.
 // usage: node tools/fprobe.mjs script.js [--KEY=value ...]
+// GPU_SHARE=0.35 in the environment leaves the rest of the GPU's time to the
+// desktop: run() then submits about 12 ms of steps at a time and waits
+// between them. Without it the steps are queued as fast as they are encoded,
+// which is what a timing needs and what makes the machine hard to use.
 import fs from 'node:fs';
 import { open } from './browser.mjs';
 const [file, ...rest] = process.argv.slice(2);
 const flags = Object.fromEntries(rest.map((a) => a.replace(/^--/, '').split('=')));
 const { page, close } = await open();
-const out = await page.evaluate(async ({ src, flags }) => {
+const share = Math.min(1, Math.max(0.05, +process.env.GPU_SHARE || 1));
+const out = await page.evaluate(async ({ src, flags, share }) => {
   const { Fluid, QUALITY_GRIDS } = await import('/src/fluid.js');
   const adapter = await navigator.gpu.requestAdapter();
   // Grids above 8 million cells have buffers past the default limit of 128 MB.
@@ -14,9 +19,21 @@ const out = await page.evaluate(async ({ src, flags }) => {
   device.addEventListener('uncapturederror', (e) => { if (errors.length < 6) errors.push(e.error.message.slice(0, 600)); });
   const log = [];
   const print = (...a) => log.push(a.map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join(' '));
+  let chunk = 1;
   const run = async (sim, n, per = 8) => {
-    for (let k = 0; k < n; k += per) { const enc = device.createCommandEncoder(); sim.step(enc, Math.min(per, n - k)); device.queue.submit([enc.finish()]); }
-    await device.queue.onSubmittedWorkDone();
+    if (share >= 1) {
+      for (let k = 0; k < n; k += per) { const enc = device.createCommandEncoder(); sim.step(enc, Math.min(per, n - k)); device.queue.submit([enc.finish()]); }
+      await device.queue.onSubmittedWorkDone();
+      return;
+    }
+    for (let k = 0; k < n;) {
+      const m = Math.min(chunk, n - k), t0 = performance.now();
+      const enc = device.createCommandEncoder(); sim.step(enc, m); device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      const busy = performance.now() - t0;
+      await new Promise((r) => setTimeout(r, busy * (1 / share - 1)));
+      k += m; chunk = Math.min(16, Math.max(1, Math.round(m * 12 / Math.max(busy, 1))));
+    }
   };
   // Volume of water, largest speed, largest divergence, and the surface height range.
   const stats = async (sim) => {
@@ -59,7 +76,7 @@ const out = await page.evaluate(async ({ src, flags }) => {
   try { await fn({ Fluid, QUALITY_GRIDS, device, run, stats, brief, slice, print, flags }); } catch (e) { print('EXCEPTION', e.stack || e.message); }
   await new Promise((r) => setTimeout(r, 200));
   return { log, errors };
-}, { src: fs.readFileSync(file, 'utf8'), flags });
+}, { src: fs.readFileSync(file, 'utf8'), flags, share });
 for (const l of out.log) console.log(l);
 for (const e of out.errors) console.log('[gpu error]', e);
 await close();
