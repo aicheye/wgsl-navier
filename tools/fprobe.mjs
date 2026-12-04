@@ -22,7 +22,9 @@ const out = await page.evaluate(async ({ src, flags, share }) => {
   let chunk = 1;
   const run = async (sim, n, per = 8) => {
     if (share >= 1) {
-      for (let k = 0; k < n; k += per) { const enc = device.createCommandEncoder(); sim.step(enc, Math.min(per, n - k)); device.queue.submit([enc.finish()]); }
+      // At most 240 steps in one submission: one of 960 steps lost the device.
+      const m = Math.min(per, 240);
+      for (let k = 0; k < n; k += m) { const enc = device.createCommandEncoder(); sim.step(enc, Math.min(m, n - k)); device.queue.submit([enc.finish()]); }
       await device.queue.onSubmittedWorkDone();
       return;
     }

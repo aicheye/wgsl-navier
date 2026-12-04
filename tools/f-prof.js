@@ -16,11 +16,11 @@ if (flags.DRAG) {
 }
 const J = sim.jobs, lv = sim.levels, o = sim.opts;
 const groups = {
-  advect: [J.advect], thinc3: J.thinc[0][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], resid: [J.bodyDotX, J.resid],
+  thinc3: J.thinc[0][0], flood: J.flood[sim.phiCur], coef: [J.coef[sim.phiCur]], resid: [J.bodyDotX, J.resid],
   build: [...lv.map((L) => L.build), ...lv.map((L) => L.diag)], smoothFirst: J.smoothFirst.slice(0, 2), smooth0x2: J.smooth0.slice(0, 2), restrict0: [lv[0].restrict], prolong0: [lv[0].prolong],
   ...(lv[0].smooth ? { smooth1x2: lv[0].smooth.slice(0, 2) } : {}), ...(lv[1] ? { restrict1: [lv[1].restrict], prolong1: [lv[1].prolong] } : {}),
   ...(lv[1]?.smooth ? { smooth2x2: lv[1].smooth.slice(0, 2) } : {}),
-  thincIdle: J.thinc.at(-1)[0], thincX: [J.thinc[0][0][0]], thincY: [J.thinc[0][0][2]], thincZ: [J.thinc[0][0][4]], thincBall: [1, 3, 5].map((k) => J.thinc[0][0][k]),
+  thincIdle: J.thinc.at(-1)[0], thincX: [J.thinc[0][0][0]], thincY: [J.thinc[0][0][3]], thincZ: [J.thinc[0][0][6]], thincBall: [1, 4, 7].map((k) => J.thinc[0][0][k]), momBall: [2, 5, 8].map((k) => J.thinc[0][0][k]),
   cg: [lv.at(-1).cg], matvecFirst: [J.bodyDotZ, J.matvecFirst], matvecLast: [J.alt.bodyDotZ, J.alt.matvec], reduce: [J.reduce[1]], updateTwo: [J.updateTwo], updateLast: [J.alt.updateLast],
   bodyMove: [J.bodyMove], bodySolve: [J.bodySolve], cut: [J.cut], bodyHull: [J.bodyHull[sim.phiCur]], project: [J.project[sim.phiCur]], bodySlip: [J.bodySlip[sim.phiCur]], wet: J.wet, field: [J.field[sim.phiCur]],
 };
@@ -42,5 +42,5 @@ for (const [name, jobs] of Object.entries(groups)) {
 }
 const K = sim.dispatched, c = o.cycles;
 const vc = per.smoothFirst + (o.pre - 1 + o.post) * per.smooth0x2 + per.restrict0 + per.prolong0 + (o.pre + o.post) * (per.smooth1x2 || 0) + (per.restrict1 || 0) + (per.prolong1 || 0) + (o.pre + o.post) * (per.smooth2x2 || 0) + per.cg;
-const parts = { transport: per.advect + K * per.thinc3 + per.flood + per.coef, build: per.build, pressure: per.resid + 2 * (vc + per.reduce) + per.matvecFirst + per.matvecLast + per.updateTwo + per.updateLast, project: per.project + per.bodySolve + per.bodySlip + per.wet, field: per.field };
+const parts = { transport: K * per.thinc3 + per.flood + per.coef, build: per.build, pressure: per.resid + 2 * (vc + per.reduce) + per.matvecFirst + per.matvecLast + per.updateTwo + per.updateLast, project: per.project + per.bodySolve + per.bodySlip + per.wet, field: per.field };
 print('thinc sub-steps', K, ' V cycle', vc.toFixed(3), ' ', Object.entries(parts).map(([k, v]) => `${k} ${v.toFixed(2)}`).join('  '), ' step', Object.values(parts).reduce((a, b) => a + b, 0).toFixed(2), 'ms');

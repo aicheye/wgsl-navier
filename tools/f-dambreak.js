@@ -38,20 +38,11 @@ const depthAt = (phi, x) => {
   return col(i0) + (col(i0 + 1) - col(i0)) * (q - i0);
 };
 // Energy of the water in units of G dx^4 times the density. Potential: the
-// height of the water in each cell. Kinetic: on each face, the water in the half
-// of each of its two cells next to it, taken to lie against the neighbour
-// that holds more water along the face's axis.
+// height of the water in each cell. Kinetic: each face has half the water of
+// each of its two cells, which is the mass the solver gives it.
 const energy = (phi, v) => {
   let pe = 0, ke = 0;
   const dims = [nx, ny, nz], str = [1, nx, nx * ny];
-  const at = (c, d, q) => (q < 0 || q >= dims[d] ? 0 : phi[c]);
-  // Water fraction of the half of cell c towards +d (plus) or -d.
-  const half = (c, d, q, plus) => {
-    const f = Math.min(1, Math.max(0, phi[c]));
-    const lo = q > 0 ? phi[c - str[d]] : 2 * f - (q < dims[d] - 1 ? phi[c + str[d]] : f), hi = q < dims[d] - 1 ? phi[c + str[d]] : 2 * f - (q > 0 ? phi[c - str[d]] : f);
-    if (hi === lo) return f;
-    return (hi > lo) === plus ? Math.min(1, 2 * f) : Math.max(0, 2 * f - 1);
-  };
   for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const c = i + nx * (j + ny * k), f = phi[c], q = [i, j, k];
     // The water of a cell lies against the neighbour below or above that
@@ -63,7 +54,7 @@ const energy = (phi, v) => {
     }
     for (let d = 0; d < 3; d++) {
       if (q[d] === 0) continue;
-      const m = 0.5 * (half(c, d, q[d], false) + half(c - str[d], d, q[d] - 1, true));
+      const m = 0.5 * (Math.min(1, Math.max(0, f)) + Math.min(1, Math.max(0, phi[c - str[d]])));
       if (m > 0) ke += 0.5 * m * v[d][c] ** 2;
     }
   }
