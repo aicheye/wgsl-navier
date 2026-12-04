@@ -39,7 +39,8 @@ const depthAt = (phi, x) => {
 };
 // Energy of the water in units of G dx^4 times the density. Potential: the
 // height of the water in each cell. Kinetic: each face has half the water of
-// each of its two cells, which is the mass the solver gives it.
+// each of its two cells, which is the mass the transport gives it (a cell
+// can hold more water than its volume for a step, and that water counts).
 const energy = (phi, v) => {
   let pe = 0, ke = 0;
   const dims = [nx, ny, nz], str = [1, nx, nx * ny];
@@ -54,7 +55,7 @@ const energy = (phi, v) => {
     }
     for (let d = 0; d < 3; d++) {
       if (q[d] === 0) continue;
-      const m = 0.5 * (Math.min(1, Math.max(0, f)) + Math.min(1, Math.max(0, phi[c - str[d]])));
+      const m = 0.5 * (Math.max(0, f) + Math.max(0, phi[c - str[d]]));
       if (m > 0) ke += 0.5 * m * v[d][c] ** 2;
     }
   }

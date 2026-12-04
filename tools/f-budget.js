@@ -37,7 +37,7 @@ const energy = (phi, v) => {
     }
     for (let d = 0; d < 3; d++) {
       if (q[d] === 0) continue;
-      const m = 0.5 * (Math.min(1, Math.max(0, f)) + Math.min(1, Math.max(0, phi[c - str[d]])));
+      const m = 0.5 * (Math.max(0, f) + Math.max(0, phi[c - str[d]]));
       if (m > 0) ke += 0.5 * m * v[4 * c + d] ** 2;
     }
   }
@@ -45,15 +45,19 @@ const energy = (phi, v) => {
 };
 const run = async (first) => {
   const t0 = performance.now();
-  const enc = device.createCommandEncoder(), pass = enc.beginComputePass(), J = sim.jobs;
+  let enc, pass; const J = sim.jobs;
   if (first) {
     sim.phi0 = null;
-    const k = o.autoThinc ? 1 : o.thinc;
+    // The sub-steps the fastest speed of the last step asks for, as step() dispatches them.
+    const fast = (await sim.read(sim.fastBuf, Uint32Array))[0] / 1000;
+    const k = o.autoThinc ? Math.min(o.maxThinc, Math.max(1, Math.ceil(2 * fast * dt / (o.cfl * dx)))) : o.thinc;
     if (k !== sim.dispatched) { sim.dispatched = k; sim.writeParams(); }
+    enc = device.createCommandEncoder(); pass = enc.beginComputePass();
     sim.runJob(pass, J.bodyMove);
     for (let m = 0; m < sim.dispatched; m++) for (const j of J.thinc[m][(sim.thincParity + m) & 1]) sim.runJob(pass, j);
     sim.thincParity ^= 1;
   } else {
+    enc = device.createCommandEncoder(); pass = enc.beginComputePass();
     sim.runJob(pass, J.cut);
     if (!sim.grid.box) sim.runJob(pass, J.bodyHull[sim.phiCur]);
     for (const j of J.flood[sim.phiCur]) sim.runJob(pass, j);
@@ -69,7 +73,7 @@ const run = async (first) => {
   if (share < 1) await idle((performance.now() - t0) * (1 / share - 1));
 };
 const T = +(flags.T || 0.4), every = +(flags.EVERY || 0.05), steps = Math.round(T / dt), per = Math.round(every / dt);
-print(`grid ${nx}x${ny}x${nz}, dt 1/${Math.round(1 / dt)} s, ${o.autoThinc ? 1 : o.thinc} transport sub-step(s) a step`);
+print(`grid ${nx}x${ny}x${nz}, dt 1/${Math.round(1 / dt)} s, ${o.autoThinc ? 'the sub-steps the speed asks for' : o.thinc + ' transport sub-step(s) a step'}`);
 print('t[s]  pe+ke | in the interval: the transport changes ke by (in steps x y z, in steps z y x) | gravity and pressure change ke by | pe changes by');
 let e0 = energy(await sim.read(sim.phiBuf), await readCarried());
 const pe0 = e0[0];

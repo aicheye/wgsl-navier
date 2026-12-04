@@ -49,7 +49,13 @@ Simulation (`src/fluid.js`), all in compute shaders:
   interface stays about one cell wide. One pass follows the water over 2.9
   cells. The pass that moves the ball counts the sub-steps this step needs
   from the fastest velocity the last projection left, on the GPU, so calm
-  water takes one sub-step and a splash takes as many as it needs.
+  water takes one sub-step and a splash takes as many as it needs. Away
+  from the ball the fraction is not cut at 1. Water that crosses more than
+  a cell in a step can arrive in cells the last pressure solve did not
+  cover, and a cell can end the step with more water than its volume. The
+  next solve asks that cell to expand by the excess, and the transport
+  then moves the water out through its faces with the velocity the
+  pressure gave them.
 - Velocity is carried by the mass that the volume transport moves, in the
   same passes. A component of velocity lives on the faces across its axis,
   and the mass of a face is half the mass of each of the two cells it lies
@@ -61,10 +67,14 @@ Simulation (`src/fluid.js`), all in compute shaders:
   the ones the transport moved, at any ratio of the densities and any time
   step, and the new velocity is a mean of old ones weighted by mass (Rudman
   1998 carries momentum this way on a grid twice as fine; here the faces'
-  own control volumes are used). A parcel that leaves takes its velocity
-  from a line through the face's value with the slope of its two neighbours
-  along the pass, limited so the line stays between their values (van Leer
-  1977, the monotonized central limiter). The line runs along the mass of
+  own control volumes are used). The mass of a cell is carried from pass
+  to pass next to the fraction. It cannot be read back from the fraction:
+  a pass along one axis is not free of divergence on its own, the
+  fraction is corrected for that divergence after every pass, and the
+  fluid itself is only back at its volume after the third. A parcel that
+  leaves takes its velocity from a line through the face's value with the
+  slope of its two neighbours along the pass, limited so the line stays
+  between their values (van Leer 1977, the monotonized central limiter). The line runs along the mass of
   the control volume and not along its length, so the parts of any division
   sum to the momentum the control volume holds.
   The transport before this one moved velocity along the flow with a
@@ -109,6 +119,15 @@ Simulation (`src/fluid.js`), all in compute shaders:
   sub-step, so the ball displaces water by taking volume and no water is
   created or lost at its surface: a ball towed through a tank full of water
   leaves every cell at exactly 1.
+- The water that crosses a face near the ball is the water in the volume of
+  fluid that crossed, counted in the fluid volumes of the cells upstream. A
+  cell whose fluid volume is smaller than what crossed is swept whole and
+  gives all its water, the next one gives the rest, and the water is at
+  most the volume that crossed. The velocity is carried by the same count,
+  in the masses of those cells. (Before, the flux was counted in whole
+  cells at the fluid's speed through the open part of the face, limited to
+  2.9 cells. A cell with a small fluid volume then gave more water than it
+  held, or kept water that the fluid had swept out of it.)
 - The density of a face is the mass in the face's control volume (the two
   half cells it joins) over its volume, each half with half of its cell's
   mass: the mean of the two cells' fractions. The projection, gravity and
@@ -221,15 +240,39 @@ Rendering (`src/render.js`, `src/shaders.js`):
 Listed so that none of it is hidden. Each item is a number or rule that does
 not come from the equations.
 
-- Volume: violent motion loses about 1.5e-4 of the water per step, half
-  where the transport clips the volume fraction to [0, 1] and half through
-  the divergence the two pressure iterations leave. The water is counted
-  every step (in two integers, to 1e-10 of the total) and what is missing is
-  returned in the next step as a uniform expansion rate of the water. The
-  return is exact in total and not local: water lost at a splash comes back
-  spread over the whole body. The earlier rule (a rate proportional to the
-  loss, at most 1% per second) left the water 0.65% low after a 6 s drag;
-  this one leaves it 0.003% low.
+- Volume: the water is counted every step (in two integers, to 1e-10 of
+  the total) and what is missing is returned in the next step as a uniform
+  expansion rate of the water. The return is exact in total and not local:
+  water lost at a splash comes back spread over the whole body. Three
+  places lose or add water: the transport sets a fraction below 0 to 0,
+  in the cells near the ball it cuts a fraction above 1 to 1, and the two
+  pressure iterations leave some divergence. In a 6 s drag on 128×64×64
+  at 1/60 s (`tools/f-drag.js`) the count read every 0.5 s is 259.159 to
+  259.242 l against 259.200 l at the start, and 259.203 l at the end. The
+  earlier rule (a rate proportional to the loss, at most 1% per second)
+  left the water 0.65% low after a 6 s drag.
+- Near the ball the fraction is still cut at 1. Two causes of what the
+  uncut fraction did there were found, and one is removed.
+  The first was the flux counted in whole cells (see How it works): a
+  ball dropped onto the low grid at 1/120 s left 8 to 16 cells of water
+  above their volume in the cells on it, with fractions up to 300 in
+  cells with fluid shares of 0.01 to 0.12, and the next solve expanded
+  that against the ball.
+  Uncut, the ball came back up to 0.393 m on the low grid at 1/120 s,
+  0.461 m at 1/240 s and 0.516 m on the high grid at 1/240 s, against
+  0.439, 0.439 and 0.457 m with the cut. With the flux counted in the
+  cells' fluid volumes, the first bob of the uncut ball is within 1 to
+  6 mm of the cut one on the low grid at 1/60, 1/120 and 1/240 s and on
+  the medium and high grids at 1/120 s.
+  The second cause remains, and shows on the high grid at 1/240 s: the
+  splash of the entry leaves water above their volume in the cells on the
+  ball (up to 17 cells of it), in cells that the last solve did not
+  cover. Expanded in one step, it takes away the water's force on the
+  ball: 0.9 N on average over four steps where the cut gives 6.4 N. The
+  uncut ball came back up to 0.458 m, or to 0.499 m when the water of a
+  flux is limited to the volume that crossed, against 0.465 m with the
+  cut either way. The cut removes that water and the volume count returns
+  it spread over the tank.
 - Speed limit: velocities are capped at what the volume transport can follow
   with six sub-steps (17.4 cells per step). The page dispatches the sub-steps
   from a velocity reading one or two frames old, doubled, and for a hand
@@ -256,19 +299,19 @@ not come from the equations.
   | case | counted | kept within the range, mean change | a cell left out |
   |---|---|---|---|
   | standing wave, 64×32×32, 1/60 s, 1 s | 33.7 million | 0 | 0 |
-  | dam break, 128×40×40, 1/240 s, 2 s | 637 million | 0.011%, 0.0005 m/s | 0.001% |
-  | Martin and Moyce column, 320×64×16, 1/960 s | 245 million | 0.0005%, under 0.00001 m/s | 0 |
-  | the same at 1/240 s (up to 2.8 cells a pass) | 60.5 million | 0.27%, 0.00007 m/s | 0.013% |
-  | dropped ball, 128×64×64, 1/60 s, away from the ball | 403 million | 0.001%, 0.03 m/s | 0.010% |
-  | the same within five cells of the ball | 4.8 million | 0.34%, 0.22 m/s | 2.4% |
-  | ball dragged at up to 2.2 m/s, away from the ball | 831 million | 0.0006%, 0.02 m/s | 0.003% |
-  | the same within five cells of the ball | 9.9 million | 0.55%, 0.49 m/s | 3.2% |
+  | dam break, 128×40×40, 1/240 s, 2 s | 680 million | 0.049%, 0.04 m/s | 0.009% |
+  | Martin and Moyce column, 320×64×16, 1/960 s | 247 million | 0.0006%, 0.00001 m/s | 0 |
+  | the same at 1/240 s (up to 2.9 cells a pass) | 102 million | 0.24%, 0.002 m/s | 0.018% |
+  | dropped ball, 128×64×64, 1/60 s, away from the ball | 467 million | 0.0015%, 0.04 m/s | 0.015% |
+  | the same within five cells of the ball | 5.5 million | 0.16%, 0.25 m/s | 2.5% |
+  | ball dragged at up to 2.2 m/s, away from the ball | 858 million | 0.0013%, 0.07 m/s | 0.005% |
+  | the same within five cells of the ball | 10.2 million | 0.26%, 0.29 m/s | 3.1% |
 
-  Where either acts the result is bounded and not derived. Between the
-  passes of a step a cell's fraction can lie outside 0 to 1. The flux takes
-  it as it is and the cell's mass takes it limited to that range; with the
-  mass from the unlimited fraction the energy of the column at 1/240 s is
-  0.885 at 0.4 s instead of 0.884.
+  Where either acts the result is bounded and not derived. The counts are
+  per pass, and these runs take the sub-steps their speed asks for, as the
+  page does. A flux carries at most a full cell's fraction out of a cell
+  that holds more than its volume, and the rest stays for the next solve
+  to expand.
 - The hand is a damped spring to the pointer with a strength of 120 N and a
   top speed of 5 m/s. Two rules give the rest: the spring reaches the
   hand's strength when the ball is one radius from the pointer (1846 N/m
@@ -387,17 +430,19 @@ long, 0.6 m wide and 0.6 m tall on every grid.
 | grid | cells | cell size | one simulation step |
 | --- | --- | --- | --- |
 | low | 64×32×32 | 1.88 cm | 2.1 ms |
-| medium | 96×48×48 | 1.25 cm | 4.0 ms |
-| high | 128×64×64 | 0.94 cm | 7.8 ms |
-| ultra | 160×80×80 | 0.75 cm | 14.4 ms |
+| medium | 96×48×48 | 1.25 cm | 4.1 ms |
+| high | 128×64×64 | 0.94 cm | 8.1 ms |
+| ultra | 160×80×80 | 0.75 cm | 15.0 ms |
 
 Those are steps of 1/120 s with two transport sub-steps in still water,
 where every water cell is plain, in the first seconds of load
 (`tools/f-perf.js`). Before the velocity was carried by the fluxes of the
 volume fraction (see the dam break section) they took 1.7, 3.0, 5.8 and
-10.4 ms: a transport sub-step on 128×64×64 now takes 2.46 ms where the
+10.4 ms: a transport sub-step on 128×64×64 now takes 2.67 ms where the
 volume transport alone took 0.43 ms and the velocity look-up that it
-replaces about 0.4 ms a step. The paragraphs below describe the rounds
+replaces about 0.4 ms a step. (The table was measured before the fluxes
+near the ball were counted in the cells' fluid volumes, which adds
+0.05 ms to a sub-step on 128×64×64.) The paragraphs below describe the rounds
 before that change, with the timings of their time. Three rounds of work before they took 1.9, 4.4, 9.5 and
 17.2 ms, two rounds before 1.5, 3.0, 6.5 and 12.4 ms, and one round before
 1.5, 2.8, 5.5 and 10.1 ms. The last round made the ball's geometry exact
@@ -644,24 +689,24 @@ its memory clock stays at 1600 MHz and then rises to 2800 MHz.
 
 Checks (`npm test`, more in `tools/`):
 
-- Still water stays still: speeds below 0.04 mm/s, volume constant to seven
-  digits.
+- Still water stays still: 0.11 mm/s after the first step and below
+  0.007 mm/s after that, volume constant to seven digits.
 - Sloshing (`tools/f-slosh.js`): the first mode has periods of 1.4446 to
   1.4452 s against 1.4448 s analytic on the low grid (1.4455 to 1.4458 on
   medium, 1.4448 to 1.4452 on high), and its six peaks over three periods
   are 0.999 to 1.000 times the starting amplitude (0.997 to 0.999 on
   medium, 0.998 to 0.999 on high). With the transport before this one they
   fell from 0.997 to 0.986. The eighth mode on the low grid (a wave 16
-  cells long, 0.5 cells high) has the peaks 0.987, 0.974, 0.984, 0.965,
-  0.962, 0.963, 0.955, 0.945, 0.951, 0.940 and 0.932 over eleven half
+  cells long, 0.5 cells high) has the peaks 0.987, 0.974, 0.985, 0.966,
+  0.964, 0.964, 0.957, 0.947, 0.953, 0.942 and 0.935 over eleven half
   periods (0.963 to 0.846 over six before) and a period of 0.4513 to
   0.4525 s against 0.4383 s analytic, 3% long (2.2% before, with the water
   placed inside a cell for the face density). On the high grid, 32 cells
-  to the wave, the period is 0.4442 s and the peaks stay between 0.985 and
-  1.003. The wave's energy on the low grid (`tools/f-wave-energy.js`,
+  to the wave, the period is 0.4442 s and the peaks stay between 0.986 and
+  1.007. The wave's energy on the low grid (`tools/f-wave-energy.js`,
   potential energy from the column depths plus the water's kinetic energy,
   averaged over each period, over the starting potential energy) is 1.04,
-  1.03, 1.00, 0.97, 0.97, 0.96, 0.93, 0.90, 0.89, 0.89, 0.87 and 0.84
+  1.03, 1.00, 0.98, 0.97, 0.96, 0.94, 0.91, 0.90, 0.89, 0.88 and 0.85
   over twelve periods.
 - Added mass of a submerged sphere, from Newton's law (`tools/f-added.js`):
   the ball is pushed with a known force in still water without gravity, and
@@ -678,28 +723,31 @@ Checks (`npm test`, more in `tools/`):
   1.0001, 1.0033, 1.0000 and 0.9986 at 11.25 cells.
 - A sphere towed at constant speed through water without a surface
   (`tools/f-tow.js`) feels no force in potential flow. The drag coefficient
-  over the second half of four radii of travel is 0.028 at 7.5 cells radius.
-  It was 0.090 with the transport before this one, and 0.38 before the
-  exact areas and the velocity continued into the ball without vorticity.
+  over the second half of four radii of travel is 0.016 at 7.5 cells radius.
+  It was 0.025 with the fluxes near the ball counted in whole cells, 0.090
+  with the transport before this one, and 0.38 before the exact areas and
+  the velocity continued into the ball without vorticity.
 - A submerged sphere on a spring (`tools/f-spring.js`) should keep its
   amplitude and have the period that the potential-flow added mass gives.
   Turning points at 0.502, 1.005, 1.502, 2.004, 2.501, 3.004 and 3.500
-  periods with 0.997, 0.992, 0.989, 0.984, 0.983, 0.979 and 0.977 of the
-  starting amplitude: 0.7% lost per period. It was 3% with the transport
-  before this one and 15% before the exact areas.
+  periods with 0.998, 0.995, 0.993, 0.990, 0.989, 0.987 and 0.986 of the
+  starting amplitude: 0.4% lost per period. It was 0.6% with the fluxes
+  near the ball counted in whole cells, 3% with the transport before this
+  one and 15% before the exact areas.
 - A floating sphere released at its rest height (`tools/f-heave.js --H=0`,
-  7.5 cells radius) stays within 0.002, 0.03 and 0.09 mm of it at three
+  7.5 cells radius) stays within 0.002, 0.03 and 0.08 mm of it at three
   water levels within a cell, the last with the surface exactly at the
   cell centres.
 - A ball dropped onto the water (`tools/f-bob.js`): the heights of its first
-  three bobs are 0.440, 0.410 and 0.387 m on the low grid, 0.445, 0.418 and
-  0.394 on medium and 0.439, 0.417 and 0.393 on high at a step of 1/120 s
-  (6, 8 and 7 mm apart). They depend on the step: the first bob is
-  0.424 m at 1/60 s, 0.440 at 1/120 and 0.446 at 1/240 (low grid), so the
-  entry loses less energy with a smaller step and has not converged in the
-  step. The bobbing loses most of
-  its height in three cycles by making waves, and afterwards the ball rides
-  the waves that the tank reflects back.
+  three bobs are 0.443, 0.415 and 0.393 m on the low grid, 0.449, 0.426 and
+  0.408 on medium and 0.456, 0.428 and 0.408 on high at a step of 1/120 s
+  (13, 13 and 15 mm apart, the two finer grids 7, 2 and 0 mm). On the low
+  grid the first bob is 0.427 m at 1/60 s, 0.443 at 1/120 and 0.445 at
+  1/240. On the high grid it is 0.456 m at 1/120 s and 0.465 at 1/240, so
+  the entry has not converged in the step there. The bobbing loses most of
+  its height in three cycles
+  by making waves, and afterwards the ball rides the waves that the tank
+  reflects back.
 - Light on a ball under still water (`tools/f-balllight.js`), lamp straight
   above: the ball's map against the closed form for a flat surface (the
   light of the cone of rays up to an angle, over the cap of the ball it
@@ -709,14 +757,14 @@ Checks (`npm test`, more in `tools/`):
 - A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
   to 1 mm after 5 s on the low and medium grids at 1/120 s, and on the low,
   medium and high grids at 1/60 s. The two time steps differ by 5 mm there.
-  The water volume stays within 0.017% of its start during the drag
+  The water volume stays within 0.016% of its start during the drag
   (0.005% with the transport before this one).
 - Changing the grid (`tools/f-adopt.js`): the water volume is the same to
   seven digits before and after a change, and is 259.2000 to 259.2001 l over
   six changes and the 720 steps between them. Still water carried
-  through six changes gains speeds of at most 0.6 mm/s per change. A
-  sloshing wave carried low, medium, high, medium, low has periods of
-  1.4471 and 1.4465 s (1.4446 to 1.4458 s on one grid, 1.4448 s
+  through six changes has speeds of at most 0.8 mm/s in the 120 steps
+  after a change. A sloshing wave carried low, medium, high, medium, low
+  has periods of 1.4471 and 1.4464 s (1.4446 to 1.4458 s on one grid, 1.4448 s
   analytic). A dragged ball carried through six changes ends within 1 mm
   of where it ends on the low, medium or high grid alone.
 
@@ -900,21 +948,23 @@ long on 128×40×40 (`tools/f-dambreak.js --ENERGY=1`, `tools/f-floor.js`):
 
 | step | kinetic energy over the starting potential energy, every 0.5 s | floor pressure less the weight, 0.5 to 2.5 s | 3 to 6 s |
 |---|---|---|---|
-| 1/240 s | 0.36, 0.43, 0.37, 0.20, 0.16, 0.12, 0.06, 0.05, 0.05, 0.04, 0.02, 0.02 | +5 Pa | -4 Pa |
-| 1/960 s | 0.36, 0.44, 0.39, 0.22, 0.20, 0.12, 0.06, 0.05, 0.06, 0.04, 0.02, 0.02 | +6 Pa | -5 Pa |
-| 1/1920 s | 0.36, 0.45, 0.40, 0.22, 0.22, 0.13, 0.06, 0.06, 0.06 (to 4.5 s) | +8 Pa | -5 Pa |
+| 1/240 s | 0.36, 0.44, 0.38, 0.21, 0.18, 0.12, 0.06, 0.05, 0.06, 0.04, 0.02, 0.02 | +4 Pa | -4 Pa |
+| 1/960 s | 0.36, 0.45, 0.40, 0.22, 0.21, 0.13, 0.07, 0.06, 0.06, 0.03, 0.02, 0.02 | -8 Pa | -4 Pa |
+| 1/1920 s | 0.36, 0.45, 0.40, 0.22, 0.22, 0.13, 0.07, 0.06, 0.06 (to 4.5 s) | +23 Pa | 0 Pa |
 
 The weight is 2054 Pa. The kinetic energy falls the same way at the three
-steps, and the floor carries the weight to 0.4% at each of them.
+steps. The floor carries the weight to 0.2% between 3 and 6 s. Between
+0.5 and 2.5 s, where one sample differs from the weight by 200 Pa (RMS),
+the mean is within 1.1% of it.
 
 **Films thinner than a cell gain energy.** A column 4 cells long and 2
 tall (320×64×16, 1/1920 s) spreads into a film thinner than a cell. Its
 potential plus kinetic energy, which cannot pass 1, is 1.63 at 0.25 s and
-1.75 at 0.3 s, and 1.22 and 1.27 with a column 4 cells tall. The transport
+1.77 at 0.3 s, and 1.24 and 1.30 with a column 4 cells tall. The transport
 before this one had 1.10 and 1.08 at 0.25 s. `tools/f-budget.js` runs the
 step in its two parts and reads the energy between them: over the 0.3 s
 the potential energy falls by 0.89 of its start, gravity and the pressure
-add 1.96 of kinetic energy, and the transport takes 0.32. The earlier
+add 1.96 of kinetic energy, and the transport takes 0.31. The earlier
 transport lost enough in a film to hide most of this.
 
 The cause is the mass of a face. A face has half the water of each of its
@@ -932,30 +982,50 @@ in the projection alone, as the version before did, puts one mass in the
 projection and another in the transport: a wave 16 cells long then gains
 1.4% of its energy per period.)
 
-**The transport is first order in time.** A pass moves through a face
-what that face's velocity at the start of the step sweeps, however many
-cells that is, and the tools here run one pass along each axis per step.
-The Martin and Moyce column below loses 1.5% of its energy by 0.4 s at
-1/960 s, 2.9% at 1/480 s (up to 1.4 cells a pass) and 11.9% at 1/240 s (up
-to 2.8 cells a pass). At 1/240 s with three passes along each axis in a
-step it loses 4.3%, which is what the transport before this one lost at
-that step with one. By `tools/f-budget.js` the transport's share of the
-loss by 0.4 s is 0.012 of the starting energy at 1/960 s, 0.111 at 1/240 s
-and 0.025 at 1/240 s with three passes; gravity and the pressure add the
-same kinetic energy in all three. The passes run along x, y, z in one
-step and z, y, x in the next. Of the 0.111 at 1/240 s, 0.011 is lost in
-the steps that run x first and 0.099 in the steps that run x last, where
-the tongue moves along x after the passes along z and y have moved it.
-Which pass of that order loses it is not isolated yet.
+**Energy of a fast collapse, and the two causes that were removed.** The
+Martin and Moyce column below at 1/240 s crosses up to 2.9 cells in a
+pass and 4.4 cells in a step by 0.4 s. `tools/f-budget.js` runs the step
+in its two parts and reads the energy between them. With the transport
+as it was first written the column had lost 13.5% of its energy by 0.4 s
+(11.9% with one pass in a step: 0.111 of the starting energy in the
+transport, 0.099 of that in the steps whose passes ran z, y, x). Two
+causes were found and removed:
+
+- The mass of a cell between the passes. The second and third pass
+  divided the momentum that arrived by a mass taken from the fraction.
+  The fraction after a pass is corrected for that pass's divergence, so
+  it is not the mass the pass moved, and the change of velocity of the
+  pass along x was applied 1 / (1 - dt du/dx) times too strongly when x
+  ran last. The mass is now carried from pass to pass (see How it works).
+  Loss by 0.4 s: 5.2%.
+- Water above a cell's volume. With two sub-steps in a step the front
+  enters cells the last solve did not cover. The velocity continued into
+  them has divergence, cells ended with a fraction above 1, and the cut at
+  1 removed that water with its momentum; the volume rule returned it
+  spread over the tank. The fraction is no longer cut away from the ball,
+  and the next solve expands the cell. Loss by 0.4 s: 3.0%, or 2.7% when
+  the kinetic energy counts the water above a cell's volume, as the table
+  below does.
+
+What remains at 1/240 s is 0.021 of the starting energy taken by the
+transport, almost all after 0.25 s when the tongue is one to two cells
+thick, and 0.006 in the exchange between potential and kinetic energy.
+At 1/480 s and 1/960 s the transport takes 0.001 and the exchange 0.010
+and 0.004. The exchange is first order in time: the water is moved with
+the velocity it has at the start of the step and gravity acts after. In
+the first 0.06 s, while the column falls, the sum of the two energies is
+above 1 by 0.010, 0.005, 0.002 and 0.001 at 1/240, 1/480, 1/960 and
+1/1920 s, which halves with the step.
 
 The earlier fix stays: the fraction continues linearly across a tank wall
 in the transport and in the face densities, where it used to repeat the
 wall cell (14.7 times the starting energy in the film test of that time).
 
 A ball bobbing at 1/60 s on 128×64×64 (`tools/f-jets.js`, four starts 0.3
-to 1.1 mm apart, 5 s each): the fastest water is 0.5 to 1.5 m/s in the
-first 0.7 s, at most 1.2 m/s after that, and 0.14 to 0.31 m/s most of the
-time. With the transport before this one it was 0.7 to 3.8 m/s in the
+to 1.1 mm apart, 5 s each, read every 20 steps): the fastest water is 0.5
+to 1.0 m/s in the first 0.7 s, at most 1.6 m/s after that (one reading of
+one start, at 2.7 s; 0.6 m/s in the other three) and 0.13 to 0.31 m/s
+most of the time. With the transport before this one it was 0.7 to 3.8 m/s in the
 first 0.7 s and up to 1.6 m/s after.
 
 The Lobovský and SPHERIC Test 2 tables below were run again with this
@@ -973,20 +1043,20 @@ Radeon 760M on mains with a read-back 240 times a second.
 
 | cells | step | levels H1, H2, H3, H4 | all | front | P1 RMS, in the band, peak | wall |
 |---|---|---|---|---|---|---|
-| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.1, 1.9, 5.5 | 3.2 | 0.14 H | 0.21, 74%, 3.0 | 14.0 s |
-| | 1/480 s | 1.9, 2.1, 1.9, 4.0 | 2.6 | 0.15 H | 0.19, 71%, 2.0 | 7.1 s |
-| | 1/960 s | 1.9, 2.1, 2.0, 3.4 | 2.4 | 0.16 H | 0.20, 68%, 2.1 | 9.5 s |
-| | 1/1920 s | 1.9, 2.1, 2.1, 3.2 | 2.4 | 0.16 H | 0.21, 66%, 2.2 | 11.4 s |
-| 352x160x32, 4.6 mm | 1/480 s | 1.9, 2.1, 2.0, 4.3 | 2.8 | 0.17 H | 0.20, 69%, 2.4 | 40.0 s |
-| | 1/960 s | 1.9, 2.1, 2.0, 3.6 | 2.5 | 0.18 H | 0.32, 65%, 5.5 | 38.2 s |
+| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.0, 1.9, 4.5 | 2.8 | 0.15 H | 0.21, 69%, 2.7 | 14.1 s |
+| | 1/480 s | 1.9, 2.1, 2.0, 3.6 | 2.5 | 0.16 H | 0.21, 65%, 2.2 | 8.1 s |
+| | 1/960 s | 1.9, 2.1, 2.1, 3.4 | 2.4 | 0.16 H | 0.21, 65%, 2.2 | 11.0 s |
+| | 1/1920 s | 1.9, 2.1, 2.1, 3.2 | 2.4 | 0.16 H | 0.22, 65%, 2.2 | 13.3 s |
+| 352x160x32, 4.6 mm | 1/480 s | 1.9, 2.0, 2.0, 4.1 | 2.7 | 0.18 H | 0.27, 63%, 3.1 | 41.7 s |
+| | 1/960 s | 1.9, 2.0, 2.0, 3.5 | 2.4 | 0.18 H | 0.32, 61%, 4.8 | 50.8 s |
 
 - The levels at H1, H2 and H3 are 1.9 to 2.1% of H at all six settings
   (1.5 to 3.0 with the transport before this one). H4, next to the end
-  wall, is 3.2 to 5.5 and falls with the step on both grids.
-- The front is 0.14 to 0.18 H from the measured one at every setting.
-- The pressure peak is 2.0 to 3.0 against 2.66 at five settings and 5.5 on
+  wall, is 3.2 to 4.5 and falls with the step on both grids.
+- The front is 0.15 to 0.18 H from the measured one at every setting.
+- The pressure peak is 2.2 to 3.1 against 2.66 at five settings and 4.8 on
   the fine grid at 1/960 s. The pressure is inside the experiment's band
-  65 to 74% of the time.
+  61 to 69% of the time.
 - No ranking against other codes follows from the record. The one table
   of computing time for this case (Zhang, Rezavand and Hu 2019,
   arXiv 1905.12302, Table 1: 583 s, 10 408 s and 187 314 s of CPU time on
@@ -1002,26 +1072,28 @@ with half the water of its two cells, which is the mass the solver gives a
 face (the numbers of earlier versions placed the water against the fuller
 neighbour, which differs in the third digit here). The potential energy is
 from the height of the water in each cell. 320×64×16, 20 cells per a. The
-tools run one pass of the transport along each axis in a step unless told
-otherwise (`--OPTS={"autoThinc":false,"thinc":3}`).
+tools take the sub-steps the fastest face asks for, as the page does: at
+1/240 s one pass along each axis in a step until 0.21 s and two after.
+The second row forces three (`--OPTS={"autoThinc":false,"thinc":3}`).
 
-| step | passes along each axis in a step | cells the fastest face crosses in a pass | energy at 0.4 s, 0.5 s | front RMS, mean |
+| step | passes along each axis in a step | cells the fastest face crosses in a pass, to 0.4 s | energy at 0.4 s, 0.5 s | front RMS, mean |
 |---|---|---|---|---|
-| 1/240 s | 1 | 2.8 | 0.881, 0.747 | 0.45, +0.36 |
-| 1/240 s | 2 | 1.4 | 0.930, 0.811 | 0.59, +0.52 |
-| 1/240 s | 3 | 0.9 | 0.957, 0.909 | 0.60, +0.53 |
-| 1/480 s | 1 | 1.4 | 0.971, 0.962 | 0.67, +0.59 |
-| 1/960 s | 1 | 0.7 | 0.985, 0.981 | 0.71, +0.63 |
-| 1/1920 s | 1 | 0.35 | 0.993, 0.989 | 0.82, +0.70 |
+| 1/240 s | 1, then 2 | 2.9 | 0.973, 0.950 | 0.92, +0.75 |
+| 1/240 s | 3 | 1.5 | 0.980, 0.967 | 0.83, +0.69 |
+| 1/480 s | 1 | 1.9 | 0.989, 0.981 | 0.73, +0.63 |
+| 1/960 s | 1 | 1.0 | 0.995, 0.992 | 0.73, +0.64 |
+| 1/1920 s | 1 | 0.45 | 0.999, 0.994 | 0.91, +0.75 |
 
-- The energy at 0.4 s rises towards 1 as the step falls and is not above 1
-  at any step. At 1/240 s with one pass it is 0.881 (0.959 with the
-  transport before this one) and falls to 0.747 by 0.5 s, when the tongue
-  is one to two cells thick and crosses 2.8 cells a pass (see "The
-  transport is first order in time" above).
-- The front is ahead of the measurement by 0.36 to 0.70 a. Computations
-  without viscosity are known to lead this experiment. The smaller lead at
-  1/240 s is the energy that run has lost.
+- The energy at 0.4 s rises towards 1 as the step falls: 2.7%, 1.1%, 0.5%
+  and 0.1% are lost. At 1/240 s it was 0.865 before the two causes above
+  were removed, and 0.959 with the transport before this one. In the
+  first 0.06 s the sum is above 1 by up to 0.010 at 1/240 s (see above).
+- Between 0.4 and 0.5 s every run loses more (0.3 to 2.3 points), when
+  the tongue is one to two cells thick.
+- The front is ahead of the measurement by 0.63 to 0.75 a. Computations
+  without viscosity are known to lead this experiment. The RMS does not
+  fall with the step. The front is read from the 0.5 level of the lowest
+  row of cells.
 
 **SPHERIC Test 2.** The box takes the place of the ball in the solver
 (`box` in the options: a fixed box with its faces along the axes, cut into
@@ -1035,38 +1107,52 @@ numbers of Amaro Jr et al. 2023, Table 2, so the measure is the same.
 
 | cells | step | impulse P1, P2, P3, difference from the experiment | P4 | P5 to P8 (top of the box) | depth RMS H1 to H4, mm | wall for 6 s of flow |
 |---|---|---|---|---|---|---|
-| 128x40x40, 25.2 mm | 1/240 s | +4.7%, +2.9%, -10.8% | -32% | -45%, -1%, -15%, -15% | 27, 26, 48, 17 | 11 s |
-| | 1/480 s | +6.1%, +5.2%, -9.5% | -34% | -39%, +1%, -10%, -8% | 24, 27, 49, 19 | 14 s |
-| | 1/960 s | +8.5%, +7.5%, -7.7% | -33% | -40%, -2%, -14%, -2% | 19, 25, 55, 17 | 23 s |
-| 256x80x80, 12.6 mm, 1.64 million | 1/240 s | +4.5%, +3.6%, -9.9% | -26% | +4%, +10%, +6%, +6% | 25, 28, 48, 20 | 52 s |
-| | 1/480 s | +5.7%, +4.9%, -8.8% | -26% | +4%, +12%, +2%, +1% | 21, 27, 52, 17 | 78 s |
-| | 1/960 s | +3.1%, +2.3%, -11.5% | -30% | +2%, +9%, +6%, +5% | 25, 32, 61, 19 | 139 s |
+| 128x40x40, 25.2 mm | 1/240 s | +6.4%, +4.7%, -9.3% | -31% | -42%, -8%, -20%, -22% | 25, 29, 57, 18 | 16 s |
+| | 1/480 s | +5.7%, +4.8%, -9.9% | -35% | -43%, -2%, -12%, -7% | 21, 32, 54, 18 | 15 s |
+| | 1/960 s | +9.1%, +8.1%, -6.4% | -31% | -40%, +4%, -7%, +5% | 22, 28, 53, 16 | 25 s |
+| 256x80x80, 12.6 mm, 1.64 million | 1/240 s | +8.7%, +8.0%, -5.6% | -22% | +6%, +17%, +8%, +11% | 19, 25, 46, 16 | 60 s |
+| | 1/480 s | +5.9%, +4.8%, -8.7% | -26% | +6%, +9%, +3%, +6% | 31, 33, 51, 19 | 88 s |
+| | 1/960 s | +4.1%, +3.1%, -10.1% | -29% | +3%, +12%, +6%, -1% | 22, 26, 54, 20 | 168 s |
+| 384x120x120, 8.4 mm, 5.53 million | 1/240 s | +5.2%, +4.6%, -8.2% | -18% | +3%, -2%, -11%, 0% | 22, 27, 33, 17 | 153 s |
 
 Wall times are on the Radeon 760M on mains, with a read-back of the
 probes 120 times a second at 1/240 s and 96 times a second otherwise.
+The largest of the three errors at P1, P2 and P3 is 9.1 to 9.9% on the
+first grid, 8.7 to 10.1% on the second and 8.2% on the third. The third
+grid has one step on this version. With the fluxes near the box counted
+in whole cells (the version before, see How it works) it gave +7.5%,
++7.7%, -4.9% in 159 s at 1/240 s, +5.9%, +5.8%, -6.9% in 233 s at
+1/480 s and +8.9%, +8.9%, -3.7% in 441 s at 1/960 s, and the first two
+grids 8.2 to 9.5% and 8.5 to 9.7%.
 
-- The impulses no longer depend on the step. With the transport before
-  this one every sensor read about 1000 Pa more at 1/960 s than at 1/480 s
-  (+38%, +51% and +45% at P1, P2 and P3), because that transport made
-  energy at small steps (see "The energy the earlier transport made"
-  above). Now the three steps differ by 2.6, 2.6 and 2.7 points at P1, P2
-  and P3 on the fine grid.
-- On 1.64 million cells the impulses at P1, P2 and P3 are within 9.9% of
-  the experiment in 52 s at 1/240 s, within 8.8% in 78 s at 1/480 s and
-  within 11.5% in 139 s at 1/960 s. The published particle results at 1.6
+- With the transport before this one every sensor read about 1000 Pa
+  more at 1/960 s than at 1/480 s (+38%, +51% and +45% at P1, P2 and P3),
+  because that transport made energy at small steps (see "The energy the
+  earlier transport made" above). Now the three steps differ by 4.6, 4.9
+  and 4.5 points at P1, P2 and P3 on 1.64 million cells.
+- On 1.64 million cells the impulses at P1, P2 and P3 are within 8.7% of
+  the experiment in 60 s at 1/240 s, within 8.7% in 88 s at 1/480 s and
+  within 10.1% in 168 s at 1/960 s. The published particle results at 1.6
   million particles (Amaro Jr et al. 2023, Table 2, the same three
   sensors and the same measure) are within 10.7% in 2 days 14 hours on a
-  20-core Xeon, and within 55% in 4 hours on a Tesla K40m. By wall time
-  that is 100 to 280 times faster than the published GPU run and 1600 to
-  4300 times faster than the CPU run, on a laptop's integrated GPU, with
-  the largest of the three errors the same size as the CPU run's. The
-  hardware is not the same, and only that paper's table was compared.
-- On 0.2 million cells they are within 10.8% in 11 s.
+  20-core Xeon, and within 55% in 4 hours on a Tesla K40m. At each of the
+  three steps the largest of the three errors is smaller than the CPU
+  run's, and by wall time the runs are 86 to 240 times faster than the
+  published GPU run and 1300 to 3700 times faster than the CPU run, on a
+  laptop's integrated GPU. The hardware is not the same, and only that
+  paper's table was compared.
+- On 5.53 million cells they are within 8.2% in 153 s at 1/240 s.
+- On 0.2 million cells they are within 9.9% in 15 to 25 s.
+- These runs take the sub-steps the fastest face asks for, which the
+  tools did not do before this version. With one pass in a step, and
+  before the carried mass and the uncut fraction, the runs on 1.64 million
+  cells took 52, 78 and 139 s and were within 9.9%, 8.8% and 11.5%.
 - What is not matched: P4, the highest sensor on the face towards the
-  water, is 26 to 34% low on both grids. The sensors on top of the box are
-  within 12% on the fine grid and up to 45% off on the coarse one, where
-  the box is 6.4 cells tall. The depth behind the box (H3) is 48 to 61 mm
-  off (RMS), against 17 to 32 mm at the other three probes.
+  water, is 31 to 35% low on the first grid, 22 to 29% on the second and
+  18% on the third. The sensors on top of the box are within 17% on the
+  two finer grids and up to 43% off on the first, where the box is
+  6.4 cells tall. The depth behind the box (H3) is 33 to 57 mm off (RMS),
+  against 16 to 33 mm at the other three probes.
 - The depths are named as the columns of the experiment's spreadsheet,
   where the water reaches H1 first and H3 last. The figure of the test's
   document numbers the three probes in the tank the other way round; with
@@ -1078,16 +1164,49 @@ probes 120 times a second at 1/240 s and 96 times a second otherwise.
 
 **Cost.** The new transport is slower than the one it replaces. On
 128×64×64 at 1/60 s (`tools/f-step.js`, on mains) a step in still water
-takes 6.04 ms against 5.75 ms at the last commit, and a step in a 3 s
-drag 9.50 ms (median; 7.4 to 13.1) against 7.42 ms. On 160×80×80 they
-take 11.2 and 19.4 ms (slowest 24.7). In the drag
-(`tools/f-prof.js --Q=high --DRAG=1`, two sub-steps a step, 8.48 ms a
-step): the transport 4.92 ms, the pressure solve 2.41 ms and the
-projection 0.63 ms. A sub-step is three passes over all cells, 0.62, 0.54
-and 0.74 ms along x, y and z, and for the cells near the ball three
-passes of 0.13 ms for the volume and three of 0.20 ms for the velocity,
-which is about 14 ns a cell against 1.2 ns in the passes over all cells.
-The table of the velocity around open air costs 0.10 ms.
+takes 6.3 ms against 5.75 ms at the last commit, and a step in a 3 s
+drag 9.9 ms (median; 8.3 to 13.6) against 7.42 ms. On 160×80×80 they
+take 11.7 and 20.1 ms (slowest 25.8; measured before the fluxes near the
+ball were counted in the cells' fluid volumes). Of that, the mass carried
+between the passes (8 bytes a cell where the fraction alone took 4) and the
+excess the solve expands cost 0.13 ms in still water and 0.6 ms in the
+drag (the version without them and this one run in turn: 6.18 and
+9.46 ms, 6.31 and 10.1 ms). In the drag
+(`tools/f-prof.js --Q=high --DRAG=1`, two sub-steps a step, 9.26 ms a
+step): the transport 5.40 ms, the pressure solve 2.72 ms and the
+projection 0.59 ms. A sub-step is three passes over all cells, 0.67, 0.67
+and 0.80 ms along x, y and z, and the passes for the cells near the ball,
+0.16 ms for the volume and 0.25 ms for the velocity, the three axes
+together (0.15 and 0.22 ms with the fluxes counted in whole cells). At
+1/120 s (`tools/f-step.js --HZ=120`) a step takes 6.3 ms in still water
+and 7.3 ms in the drag (6.8 to 9.5), with one sub-step.
+
+A pass over all cells is limited by memory traffic. Plain copies on
+128×64×64 run at 55 to 86 GB/s on this GPU, 0.23 ms for 32 bytes a cell,
+and 21 loads a cell from the same lines cost 0.03 ms more than one. A
+transport pass reads 24 bytes a cell and writes 20 (the velocity along
+the pass, fraction and mass, the three carried velocities), which is
+0.32 ms. With the velocity copied and not computed a pass takes 0.38 to
+0.40 ms, with all its loads 0.41 to 0.49 ms, in still water 0.52 to
+0.62 ms and in the drag 0.61 to 0.81 ms.
+
+Measured and not taken:
+
+- Sub-steps dispatched with sizes that the GPU writes
+  (`dispatchWorkgroupsIndirect`), so that the page would not have to
+  guess the count from an old reading. The sums of `tools/f-sum.js` were
+  the same to every digit, and a step took 8.7 ms where it takes 6.3 ms:
+  54 indirect dispatches a step cost about 45 µs each in Chromium.
+- A thread that takes 8 cells one after the other along the pass and
+  computes once what two neighbours share (each slope is otherwise
+  computed three times, each flux of momentum twice, and all but one load
+  of each line is the neighbour's). Same sums to every digit. Alone, the
+  pass along z went from 0.78 to 0.63 ms, the pass along y stayed at
+  0.64 ms and the pass along x took 1.38 ms, because the threads of a
+  workgroup then each read a different line of memory. A whole step did
+  not change: 6.25 ms in still water and 9.95 to 10.05 ms in the drag
+  with either.
+
 
 ## Limits
 
@@ -1095,18 +1214,24 @@ The table of the velocity around open air costs 0.10 ms.
   small bubbles and spray are missing on low and appear on high.
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
-- The transport is first order in time. A collapsing column that crosses
-  2.8 cells a pass has lost 11.9% of its energy by 0.4 s, 2.9% at 1.4
-  cells and 1.5% at 0.7 cells (see the dam break above). Nine tenths of
-  the loss is in the steps whose passes run z, y, x.
-- A film thinner than a cell gains energy: 1.63 to 1.75 times the
+- The step is first order in time. A collapsing column that crosses up
+  to 2.9 cells a pass has lost 2.7% of its energy by 0.4 s and 5.0% by
+  0.5 s, 1.1% and 1.9% at half the step and 0.5% and 0.8% at a quarter
+  (see the dam break above).
+- Water that crosses more than a cell in a step enters cells the last
+  solve did not cover, with a velocity continued from the water that has
+  divergence there. Away from the ball the next solve expands what
+  arrives above a cell's volume. Near the ball it is cut and returned
+  spread over the tank.
+- A film thinner than a cell gains energy: 1.63 to 1.77 times the
   column's starting energy in the film test, because a face is given half
   the water of each of its two cells wherever that water lies in them
   (see the dam break above).
 - A wave 16 cells long loses 0.6% of its height per half period on the low
   grid, and its period is 3% long (0.4513 s against 0.4383 s).
-- In SPHERIC Test 2 the highest sensor on the front of the box reads 26
-  to 34% low and the depth behind the box is 48 to 61 mm off.
+- In SPHERIC Test 2 the highest sensor on the front of the box reads 18
+  to 35% low (less on finer grids) and the depth behind the box is 33 to
+  57 mm off.
 - A run of 960 steps sent to the GPU as one submission lost the device
   twice (VK_ERROR_DEVICE_LOST on the Radeon 760M); the same steps in
   submissions of 240 complete. `tools/fprobe.mjs` sends at most 240 steps
@@ -1123,11 +1248,14 @@ The table of the velocity around open air costs 0.10 ms.
   that does not depend on the force applied to it
   (`tools/f-added-float.js --F=1` against `--F=100`). Its cause was not
   found.
-- 128×64×64 at more than 100 frames a second is not reached in a drag on
-  this GPU with the new transport: paced by a 120 Hz display it would need
-  a step and a drawing in 8.3 ms together, and the step alone takes 6.0 ms
-  in still water and 9.5 ms (median) in a drag. The frame rates of the
-  page reported under Measured are from before this change.
+- 128×64×64 at more than 100 frames a second is not reached on this GPU
+  with the new transport. Paced by a 120 Hz display a frame is one step of
+  1/120 s and a drawing in 8.3 ms. The step alone takes 6.3 ms in still
+  water and 7.3 ms (median) in a drag, and the drawing took 2.4 ms at
+  1280×720 when it was last measured. The passes are limited by memory
+  traffic (see Cost above), and the two changes of structure that were
+  tried did not shorten a step. The frame rates of the page reported
+  under Measured are from before this change.
 - Air mixed into the water below the cell size has no velocity of its own.
   Real bubbles of that size rise at about 0.2 m/s and are gone in two
   seconds; here the thin remainder stays for much longer. The cells that
