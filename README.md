@@ -219,10 +219,28 @@ not come from the equations.
 - The corrected velocity transport is limited to the range of the values
   around the point the fluid came from. Where the limit acts, the transport
   is first order as before.
-- The hand is a spring and a damper between the pointer and the ball
-  (500 N/m, and 30 N s/m on the ball's velocity relative to the pointer's,
-  at most 120 N and 5 m/s). The ball stops dead at a wall instead of
-  bouncing.
+- The hand is a damped spring to the pointer with a strength of 120 N and a
+  top speed of 5 m/s. Two rules give the rest: the spring reaches the
+  hand's strength when the ball is one radius from the pointer (1846 N/m
+  for the page's ball), and the damper is critical for the ball's mass
+  (65 N s/m), the fastest approach in air that does not pass the pointer.
+  The strength, the top speed and "one radius" are chosen. The damper's
+  force is part of the solve of ball and water: it belongs to the velocity
+  the step ends with, so the ball has the inertia M + dt c there.
+  `tools/f-hand.js` (low grid, the pointer reported once per 1/60 s at
+  uneven times and rounded to 2 mm) measures how the ball follows:
+
+  | | hand before (500 N/m, 30 N s/m) | now |
+  |---|---|---|
+  | pointer jumps 0.1 m under water: ball passes it by, is within 10 mm after | 7 mm, 0.18 s | 7 mm, 0.08 s |
+  | pointer goes 0.05 m back and forth at 2 Hz (0.63 m/s, 7.9 m/s²): ball's fastest, largest acceleration | 0.57 m/s, 7.7 m/s² | 0.68 m/s, 9.9 m/s² |
+  | pointer goes down at 2 m/s into the water: ball's speed when it touches, when it is under | 1.37, 1.37 m/s | 2.21, 1.99 m/s |
+  | the same at 4 m/s | 2.50, 1.51 m/s | 3.63, 3.43 m/s |
+
+  A damper on the ball's velocity relative to the pointer's (one commit)
+  followed a steady pointer without lag, but the ball ran 20% faster than
+  a pointer moving back and forth (0.76 m/s, 12.0 m/s² in the second row).
+  The ball stops dead at a wall instead of bouncing.
 - Open air is held at atmospheric pressure instead of being solved.
 - The transport places the water inside a cell with a tanh profile of
   steepness 2.3 per cell (the usual value for THINC).
@@ -627,8 +645,8 @@ Checks (`npm test`, more in `tools/`):
   water's absorption). At 0° to 60° from the top the map is within 0.3%,
   at 70° 0.9% low, at 80° 1.0% high.
 - A ball dragged by the hand spring (`tools/f-drag.js`) is at the same place
-  to 1 mm after 3 s on the low and medium grids at 1/120 s, and on the low,
-  medium and high grids at 1/60 s. The two time steps differ by 7 mm there.
+  to 1 mm after 5 s on the low and medium grids at 1/120 s, and on the low,
+  medium and high grids at 1/60 s. The two time steps differ by 6 mm there.
   The water volume stays within 0.005% of its start during the drag.
 - Changing the grid (`tools/f-adopt.js`): the water volume is the same to
   seven digits before and after a change, and is 259.2000 to 259.2001 l over

@@ -72,7 +72,7 @@ struct Body {
   pos: vec3f, radius: f32,
   vel: vec3f, mass: f32,
   force: vec3f, lift: f32,   // force: the fluid's force of the last solve, N; lift: see bodyHullWgsl
-  dv: vec3f, pad: f32,       // dv: change of velocity by that force
+  dv: vec3f, inertia: f32,   // dv: change of velocity by that force; inertia: see bodyMoveWgsl
 };
 fn idx(c: vec3i) -> i32 { return c.x + ${g.nx} * (c.y + ${g.ny} * c.z); }
 // Index of a cell in the fields of the pressure solve, which hold the cells
@@ -1379,7 +1379,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   var sum = 0.0;
   for (var k = 0; k < 256; k++) { sum += part[k]; }
   let lift = P.g * DX * DX * DX * sum;
-  bodies[0].vel.y = B.vel.y + P.dt * lift / B.mass;
+  bodies[0].vel.y = B.vel.y + P.dt * lift / B.inertia;
   bodies[0].lift = lift;
 }
 `;
@@ -1411,7 +1411,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   var sum = vec3f(0.0);
   if (P.nBodies > 0u) {
     for (var k = 0; k < 256; k++) { sum += pF[k]; }
-    sum *= DX * DX * DX / B.mass;
+    sum *= DX * DX * DX / B.inertia;
   }
   cgs[0] = vec4f(sum, 0.0);
 }
@@ -1966,7 +1966,6 @@ struct Control {
   target_pos: vec3f, grab: f32,
   reset_pos: vec3f, reset: f32,
   k_spring: f32, c_spring: f32, max_force: f32, max_speed: f32,
-  target_vel: vec3f, pad: f32,
 };
 `;
 // Start of a step: the body moves with the velocity of the last solve, then
@@ -1996,18 +1995,28 @@ fn main() {
   if (C.reset > 0.5) { B.pos = C.reset_pos; B.vel = vec3f(0.0); B.dv = vec3f(0.0); B.force = vec3f(0.0); }
   else { B.pos += B.vel * P.dt; }
   var Fe = vec3f(0.0, -B.mass * P.g, 0.0);
+  B.inertia = B.mass;
   if (C.grab > 0.5) {
-    // The hand: a spring and a damper between the pointer and the ball,
-    // with limited strength. The damper acts on the ball's velocity relative
-    // to the pointer's. (Acting on the ball's own velocity it held the ball
-    // back whenever the pointer moved: 60 N at 2 m/s, against about 13 N of
-    // drag from the water, and more than the hand's whole strength at 4 m/s.)
-    var Fs = C.k_spring * (C.target_pos - B.pos) + C.c_spring * (C.target_vel - B.vel);
+    // The hand: a damped spring to the pointer, with limited strength.
+    // The damper's force belongs to the velocity the step ends with, which
+    // the water's pressure decides together with the hand:
+    //   M v' = M v + dt (gravity + spring + pressure) - dt c v'
+    // so in this step and in the pressure solve the ball has the inertia
+    // M + dt c, and every other force on it is divided by that. (Solving
+    // the damper for the ball's mass alone, before the pressure, left the
+    // hand with a damping ratio of 0.58 in water where it should have 0.71:
+    // the ball passed a pointer that stopped by 13 mm and ran 13% faster
+    // than a pointer moving back and forth.)
+    let hold = C.k_spring * (C.target_pos - B.pos) - C.c_spring * B.vel;
+    let soft = B.mass + P.dt * C.c_spring;
+    // The hand's force if the water did not answer. Beyond the hand's
+    // strength it is that strength along the same line, a given force.
+    let Fs = hold - C.c_spring * P.dt * (Fe + hold) / soft;
     let m = length(Fs);
-    if (m > C.max_force) { Fs *= C.max_force / m; }
-    Fe += Fs;
+    if (m > C.max_force) { Fe += Fs * (C.max_force / m); }
+    else { Fe += hold; B.inertia = soft; }
   }
-  B.vel += P.dt * Fe / B.mass;
+  B.vel += P.dt * Fe / B.inertia;
   bodies[0] = B;
 }
 `;
@@ -2043,7 +2052,7 @@ fn main(@builtin(local_invocation_index) t: u32) {
   let C = ctl[0];
   var nb = B;
   ${g.box ? `// The fixed box keeps its velocity of zero; the force is recorded.
-  var v = B.vel + 0.0 * C.max_speed;` : `var v = B.vel + impulse / B.mass;
+  var v = B.vel + 0.0 * C.max_speed;` : `var v = B.vel + impulse / B.inertia;
   let sp = length(v);
   if (sp > C.max_speed) { v *= C.max_speed / sp; }
   // Walls: arrive exactly at the wall, then stay.
@@ -2279,7 +2288,7 @@ export class Fluid {
     this.volBuf = buf(16); this.fastBuf = buf(16);
     this.maxSpeed = 0;
     this.volTarget = 0;
-    this.ctlBuf = buf(MAX_BODIES * 64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.ctlBuf = buf(MAX_BODIES * 48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const tex = () => {
       const t = device.createTexture({
         size: [g.nx, g.ny, g.nz], dimension: '3d', format: 'rgba16float',
@@ -2320,7 +2329,7 @@ export class Fluid {
     bottom.S = buf(bottom.nx * bottom.ny * bottom.nz * 3 * 8);
 
     this.bodies = new Float32Array(MAX_BODIES * BODY_FLOATS);
-    this.ctl = new Float32Array(MAX_BODIES * 16);
+    this.ctl = new Float32Array(MAX_BODIES * 12);
     this.adoptJobs = new Map();
     if (o.defer) return;
     this.#build();
@@ -2670,7 +2679,7 @@ export class Fluid {
     const b = this.bodies, o = i * BODY_FLOATS;
     b.fill(0, o, o + BODY_FLOATS);
     b.set(pos, o); b[o + 3] = radius; b.set(vel, o + 4);
-    b[o + 7] = density * (4 / 3) * Math.PI * radius ** 3;
+    b[o + 7] = density * (4 / 3) * Math.PI * radius ** 3; b[o + 15] = b[o + 7];
     this.device.queue.writeBuffer(this.bodyBuf, 0, b);
     this.#retarget();
   }
@@ -2682,10 +2691,15 @@ export class Fluid {
     this.device.queue.writeBuffer(this.bodyBuf, 0, b);
     this.#retarget();
   }
-  // targetVel: the velocity of the pointer that moves the target.
-  setControl(i, { target = [0, 0, 0], targetVel = [0, 0, 0], grab = 0, resetPos = null, kSpring = 500, cSpring = 30, maxForce = 120, maxSpeed = this.opts.handSpeed }) {
-    const c = this.ctl, o = i * 16;
-    c.set(targetVel, o + 12);
+  // The hand has a strength (maxForce) and nothing else of its own. Its
+  // spring reaches that strength when the ball is one radius from the
+  // pointer, and its damper is critical for the ball's mass: the fastest
+  // approach that does not pass the pointer. In water, where the water that
+  // moves with the ball adds half the displaced mass, the damping ratio of
+  // the page's ball is 0.71, at which a ball still moves no further than
+  // its pointer at any frequency.
+  setControl(i, { target = [0, 0, 0], grab = 0, resetPos = null, maxForce = 120, kSpring = maxForce / (this.bodies[i * BODY_FLOATS + 3] || this.opts.maxRadius), cSpring = 2 * Math.sqrt(kSpring * this.bodies[i * BODY_FLOATS + 7]), maxSpeed = this.opts.handSpeed }) {
+    const c = this.ctl, o = i * 12;
     c.set(target, o); c[o + 3] = grab;
     this.held = grab > 0;
     c.set(resetPos || [0, 0, 0], o + 4); c[o + 7] = resetPos ? 1 : 0;
