@@ -325,7 +325,26 @@ not come from the equations.
   with six sub-steps (17.4 cells per step). The page dispatches the sub-steps
   from a velocity reading one or two frames old, doubled, and for a hand
   speed of 5 m/s while the ball is held; the solver uses as many of them as
-  the step needs.
+  the step needs. A capped face no longer has the velocity the pressure
+  solve gave it, and where such faces carry water the water does not stay
+  together: in a hand drag that moves the ball at 3 to 4 m/s on 128×64×64
+  (`tools/f-long.js --SPEED=2`), 16 000 to 17 000 cells hold a mixture
+  (fraction between 0.05 and 0.95) at steps of 1/120 s, where still water
+  has 14 000. At 1/50 s the cap is 8.2 m/s, faces sit on it, and up to
+  115 000 cells hold a mixture; at 1/30 s (cap 4.9 m/s) 245 000 of the
+  524 000, with 17% of the water above the surface, and it does not settle
+  after the hand lets go. The page took steps of up to 1/30 s when its
+  frames were that slow. It now takes no step longer than
+  6 × 2.9 cells / (the speed it dispatches for) or 1/50 s, and simulated
+  time runs slower than the clock where a frame is longer than that. With
+  that limit the same drag asked for at 1/30 s and at 1/60 s leaves 16 000
+  to 17 000 mixed cells, and on 160×80×80 at 1/60 s 26 000 to 27 000 against
+  22 000 at rest. The price: at one step per 1/60 s frame that drag takes
+  6.9 s of frames for 5.0 s of water on 128×64×64 and 8.3 s on 160×80×80,
+  because the fastest face read back during it reaches 30 to 38 m/s for
+  single steps and the limit is computed from twice that. At a fixed
+  1/120 s the fastest face of the same drag stays below 5 m/s at every
+  sample, so the long steps make those faces; why is not known.
 - The line a parcel's velocity is read from has a limited slope: that of
   the two neighbours, at most twice the smaller of the two one-sided
   differences, and none at an extremum (monotonized central). The limiter
@@ -651,7 +670,8 @@ each stretch without its first three frames). The drawing and the delay of
 the report are in both and leave the difference. The result is at most the
 loop's own time per step in either stretch. Three readings are taken after
 a change of grid and every 10 s, and at once when the loop is behind the
-display. With the step time the rules of the timed loop apply: the number
+display. (An iPhone reported an Apple GPU with timestamps, so this path is
+not the one it takes.) With the step time the rules of the timed loop apply: the number
 of steps per frame, the frame rate, leaving a grid at once when a step
 takes 1.5 times the longest frame allowed, and the grid kept for the next
 visit. Where the steps alone take 80% of the frame, the resolution goes to
@@ -668,6 +688,19 @@ the fewest steps.
 - A browser can take the GPU device away. The page then starts again when
   it is next visible. Reported lost three times within a minute, it started
   again twice and then showed a message.
+
+On the imitated slow device above, which draws about 30 frames a second,
+the page now takes steps of 1/50 s where it took 1/30 s.
+
+Two rules of the timed loop changed after that phone ran 160×80×80 and
+stalled in every drag. The time the loop has been below the lowest frame
+rate at the lowest resolution is counted less the time it has not, where it
+was set back to zero whenever the loop caught up: a device that is too slow
+in each drag and fast enough between drags now leaves the grid after 2 s of
+such time. And the display-paced loop takes a larger grid when the slowest
+step of the last 5 s would fit there, where it used the median of the last
+five, which is the step of still water unless a drag is going on. Neither
+was run on the phone.
 
 The readings panel lists the GPU, whether it has timestamps, the stalls of
 the last minute (frames that came 0.25 s or more after the one before) and

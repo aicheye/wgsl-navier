@@ -13,7 +13,7 @@ const arg = (k, d) => Number((process.argv.find((a) => a.startsWith(`--${k}=`)) 
 const only = arg('ONLY', 0);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const ready = (page) => page.waitForFunction(() => window.app && document.body.classList.contains('ready'), null, { timeout: 60000 });
-const state = (page) => page.evaluate(() => ({ step: +window.app.stepMs.toFixed(2), n: window.app.nSteps, timed: window.app.timed, stat: document.getElementById('stat').textContent, events: window.app.events.map((e) => `${(e[0] / 1000).toFixed(1)} s ${e[1]}`) }));
+const state = (page) => page.evaluate(() => ({ dt: Math.round(1 / window.app.sim.opts.dt), step: +window.app.stepMs.toFixed(2), n: window.app.nSteps, timed: window.app.timed, stat: document.getElementById('stat').textContent, events: window.app.events.map((e) => `${(e[0] / 1000).toFixed(1)} s ${e[1]}`) }));
 
 for (const q of only && only !== 1 ? [] : ['?q=low', '?q=low&notime']) {
   const { page, close } = await open('/index.html' + q, { width: 800, height: 500 });
@@ -39,7 +39,7 @@ if (!only || only === 2) {
   for (let t = 3; t <= T; t += 3) {
     await wait(3000);
     const s = await state(page);
-    console.log(`load x${load}, ${t} s: step ${s.step} ms, steps per frame ${s.n}, ${s.stat}, resolution ${await page.evaluate(() => Math.round(100 * window.app.renderer.hdr.width / document.getElementById('c').width))}%`);
+    console.log(`load x${load}, ${t} s: step ${s.step} ms, steps per frame ${s.n} of 1/${s.dt} s, ${s.stat}, resolution ${await page.evaluate(() => Math.round(100 * window.app.renderer.hdr.width / document.getElementById('c').width))}%`);
   }
   console.log('noted:', (await state(page)).events.join(' | '));
   await close();

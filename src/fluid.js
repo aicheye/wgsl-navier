@@ -3232,6 +3232,16 @@ export class Fluid {
     for (const j of this.jobs.wet) this.runJob(pass, j);
   }
 
+  // The speed the next step reckons with: twice the fastest face read back,
+  // and the hand's fastest motion while it holds the body.
+  reckoned() { return Math.max(2 * this.maxSpeed, this.held ? this.opts.handSpeed : 0); }
+  // The longest step the transport can follow at that speed: a sub-step
+  // moves a face cfl cells at most, and a step has maxThinc of them. Beyond
+  // it the fluxes are those of a slower face than the one the pressure solve
+  // made free of divergence. (At 1/30 s on 128x64x64 that speed is 4.9 m/s,
+  // and a hand drag reaching 4 m/s left 46% of the cells holding a mixture,
+  // where a step of 1/120 s leaves 3%: tools/f-long.js.)
+  maxDt() { const o = this.opts, v = this.reckoned(); return v > 0 ? o.maxThinc * o.cfl * this.grid.dx / v : Infinity; }
   // Advance n steps of length dt.
   // pass: an optional descriptor for the compute pass, to time it.
   step(encoder, n = 1, passDesc) {
@@ -3241,8 +3251,7 @@ export class Fluid {
     // frame read back (the reading is one or two frames old), and while the
     // hand holds the body for the fastest motion it can give it. The solver
     // uses as many of them as the velocity field of this step needs.
-    const speed = Math.max(2 * this.maxSpeed, this.held ? o.handSpeed : 0);
-    const k = o.autoThinc ? Math.min(o.maxThinc, Math.max(1, Math.ceil(speed * o.dt / (o.cfl * this.grid.dx)))) : o.thinc;
+    const k = o.autoThinc ? Math.min(o.maxThinc, Math.max(1, Math.ceil(this.reckoned() * o.dt / (o.cfl * this.grid.dx)))) : o.thinc;
     if (k !== this.dispatched) { this.dispatched = k; this.writeParams(); }
     const pass = encoder.beginComputePass(passDesc);
     for (let s = 0; s < n; s++) {

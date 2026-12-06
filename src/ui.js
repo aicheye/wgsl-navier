@@ -135,7 +135,7 @@ export function makeUi(canvas, query) {
         ['cells', `${(g.nx * g.ny * g.nz).toLocaleString('en-US')} of ${num(g.dx * 1000)} mm`],
         ['picture', `${Math.round(r.scale * 100)}% of the screen's pixels each way`],
         ['step', `${r.stepMs > 0 ? num(r.stepMs) + (r.timed ? ' ms on the GPU' : ' ms, from the frames\' times') : 'not timed yet'}, ${r.steps} a frame`],
-        ['time step', `${num(dt * 1000)} ms, ${r.sim.dispatched || 1} transport ${r.sim.dispatched > 1 ? 'passes' : 'pass'}`],
+        ['time step', `${num(dt * 1000)} ms${r.limited ? ', shorter than the frame allows: time runs slow' : ''}, ${r.sim.dispatched || 1} transport ${r.sim.dispatched > 1 ? 'passes' : 'pass'}`],
         ['fastest face', `${num(fast)} m/s, ${num(fast * dt / g.dx)} cells a step`],
         ['ball', `${num(len(4))} m/s, ${num(len(8))} N from the water`],
         ['time', `${r.time.toFixed(1)} s simulated${view.rate < 1 ? `, at ${RATES[rateNo][1]} of the clock` : ''}`],

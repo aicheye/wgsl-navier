@@ -392,7 +392,10 @@ const ctl = {
 const NEED = timer ? 5 : 3;
 const GROW = (a, b) => (cellsOf(b) / cellsOf(a)) ** 0.64;
 const mMax = () => Math.max(1, Math.floor(hz / FLOOR_FPS));
-const nMinAt = (m) => Math.max(1, Math.ceil(50 * m / hz));   // keeps the step at 1/50 s or shorter
+// The longest step the page takes. Below that many steps a second simulated
+// time runs slower than the clock.
+const LONGEST = 1 / 50;
+const nMinAt = (m) => Math.max(1, Math.ceil(m / (hz * LONGEST)));   // steps a frame that keep the step at LONGEST or shorter
 const nMin = () => nMinAt(ctl.m);
 const budget = () => 0.55 * 1000 / hz;
 const median = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
@@ -433,7 +436,10 @@ function reading(ms) {
   }
   if (k < ORDER.length - 1 && !bestOf(k + 1)) {
     let go;
-    if (ctl.capped) go = dwelt && ctl.m === 1 && !ctl.late && fits(stepMs * cellsOf(k + 1) / cellsOf(k));
+    // The display-paced loop goes by the slowest step of the last DOWN_MS,
+    // which is the step of a drag if there was one.
+    const slowest = Math.max(stepMs, ...ctl.samples.map((v) => v[1]));
+    if (ctl.capped) go = dwelt && ctl.m === 1 && !ctl.late && fits(slowest * cellsOf(k + 1) / cellsOf(k));
     else go = fits(stepMs * (ctl.ratio[k] ? 1.1 * ctl.ratio[k] : GROW(k, k + 1)));
     if (go) { change(k + 1, `a step takes ${stepMs.toFixed(1)} ms`); return; }
   }
@@ -622,7 +628,10 @@ if (!query.has('manual')) {
     // Slower than the lowest frame rate with nothing left to give up. Uneven
     // frames alone do not send the page to a smaller grid.
     ctl.slow = scale <= MIN_SCALE && (capped ? ctl.m >= mMax() && behind > 1.1 * interval : ema > 1000 / FLOOR_FPS);
-    slowFor = ctl.slow && now - ctl.since > DOWN_MS ? slowFor + ms : 0;
+    // The time the loop has been that slow, less the time it has not: a
+    // device that is too slow in every drag and fast enough between them
+    // leaves the grid as one that is too slow throughout.
+    slowFor = now - ctl.since > DOWN_MS ? Math.max(0, slowFor + (ctl.slow ? ms : -ms)) : 0;
     if (slowFor > 2000 && !fixed && !ctl.busy && cur.k > 0) { slowFor = 0; ctl.best[cur.k] = [1e6, Date.now()]; change(cur.k - 1, `${(1000 / behind).toFixed(0)} frames a second at the lowest resolution`); }
     if (ctl.fullScale) { ctl.fullScale = false; if (!fixedScale) { scale = 1; ceiling = 1; ceilingUntil = 0; } }
     if (capped && !fixedSteps) {
@@ -636,9 +645,18 @@ if (!query.has('manual')) {
     // length of the last one.
     const paused = ui.view.paused;
     const steps = paused ? (ui.takeStep() ? 1 : 0) : capped ? pacedSteps(now, ms, behind > 1.1 * interval) : probeSteps(now, ms);
-    // Below 30 loops a second the simulation runs slower than real time. In
-    // slow motion a step is that share of the time between frames.
-    if (!paused) sim.setDt(ui.view.rate * Math.min(1 / 30, Math.max(1 / 2000, ema / 1000 / steps)));
+    // A step is the time between frames over the steps of a frame, and at
+    // most LONGEST and what the solver's transport can follow at the speed
+    // of the water (maxDt): where a frame is longer than its steps may be,
+    // simulated time runs slower than the clock. (With steps of up to 1/30 s
+    // a drag on a device that drew 30 frames a second left the water as a
+    // mixture all through the tank.) In slow motion a step is that share of
+    // it.
+    if (!paused) {
+      const want = ema / 1000 / steps, most = Math.min(LONGEST, sim.maxDt());
+      ctl.limited = want > 1.05 * most;
+      sim.setDt(ui.view.rate * Math.max(1 / 2000, Math.min(most, want)));
+    }
     ui.frame(sim, renderer);
     frame(steps, capped && !timer ? servedFor(paused ? null : paced.tag) : null);
     // Resolution follows the loop time: it drops when the loop cannot keep up
@@ -699,7 +717,7 @@ if (!query.has('manual')) {
       // The frame rate that nine in ten frames keep: of the loop, of the
       // GPU's ends of frames, and of their gaps in whole refreshes.
       ctl.gap90 = gap90; ctl.cadence = cadence; ctl.need = need;
-      ui.show({ sim, fps: 1000 / Math.max(behind, gap90), hz, every: ctl.m, scale, stepMs, steps: nSteps, time: state.time, now, gpu, timed: !!timer, events, stalls: ctl.stalls });
+      ui.show({ sim, fps: 1000 / Math.max(behind, gap90), hz, every: ctl.m, scale, stepMs, steps: nSteps, time: state.time, limited: ctl.limited, now, gpu, timed: !!timer, events, stalls: ctl.stalls });
     }
   };
   // A message is delivered as its own task, so input is handled between loops.
