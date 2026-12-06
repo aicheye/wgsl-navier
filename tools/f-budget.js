@@ -49,7 +49,7 @@ const run = async (first) => {
   if (first) {
     sim.phi0 = null;
     // The sub-steps the fastest speed of the last step asks for, as step() dispatches them.
-    const fast = (await sim.read(sim.fastBuf, Uint32Array))[0] / 1000;
+    const fast = (await sim.read(sim.fastBuf, Uint32Array, 4))[0] / 1000;
     const k = o.autoThinc ? Math.min(o.maxThinc, Math.max(1, Math.ceil(2 * fast * dt / (o.cfl * dx)))) : o.thinc;
     if (k !== sim.dispatched) { sim.dispatched = k; sim.writeParams(); }
     enc = device.createCommandEncoder(); pass = enc.beginComputePass();

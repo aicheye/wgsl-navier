@@ -11,7 +11,11 @@ const flags = Object.fromEntries(rest.map((a) => a.replace(/^--/, '').split('=')
 const { page, close } = await open();
 const share = Math.min(1, Math.max(0.05, +process.env.GPU_SHARE || 1));
 const out = await page.evaluate(async ({ src, flags, share }) => {
-  const { Fluid, QUALITY_GRIDS } = await import('/src/fluid.js');
+  const { Fluid: Base, QUALITY_GRIDS } = await import('/src/fluid.js');
+  // --SET={"airBand":3}: solver options that replace the tool's own, to run
+  // any check with a change.
+  const set = flags.SET ? JSON.parse(flags.SET) : null;
+  const Fluid = set ? class extends Base { constructor(device, opts) { super(device, { ...opts, ...set }); } } : Base;
   const adapter = await navigator.gpu.requestAdapter();
   // Grids above 8 million cells have buffers past the default limit of 128 MB.
   const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize } });
@@ -25,7 +29,7 @@ const out = await page.evaluate(async ({ src, flags, share }) => {
   // it is read before every submission. (Without it a tool ran one sub-step
   // whatever the speed, and a face faster than 2.9 cells a step was moved
   // 2.9 cells.)
-  const pace = async (sim) => { if (sim.opts.autoThinc) sim.maxSpeed = (await sim.read(sim.fastBuf, Uint32Array))[0] / 1000; };
+  const pace = async (sim) => { if (sim.opts.autoThinc) sim.maxSpeed = (await sim.read(sim.fastBuf, Uint32Array, 4))[0] / 1000; };
   const run = async (sim, n, per = 8) => {
     if (share >= 1) {
       // At most 240 steps in one submission: one of 960 steps lost the device.

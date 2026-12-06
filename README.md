@@ -93,6 +93,14 @@ Simulation (`src/fluid.js`), all in compute shaders:
 - Air connected to the top of the tank is found by a bit-packed flood fill and
   held at atmospheric pressure. Enclosed air is solved, so a bubble keeps its
   volume.
+- Open air that fast water can reach is solved. The projection records, for
+  each run of 8 cells, how many cells the faces that carry water cross in a
+  step. Open air within that many cells, less one, of a cell of the pressure
+  system joins the system for the step, so water that crosses several cells
+  lands in cells whose faces the solve made free of divergence. Three passes
+  over words of 32 cells build that band after the flood fill. Where water
+  crosses less than a cell a step the band is empty and the system is the
+  one above (see "Open air" under the dam break).
 - The ball and the water are one linear system. Newton's law for the ball,
   `M dV = dt F_ext + integral of p over its surface`, is substituted into the
   pressure equation, which removes the ball's velocity as an unknown and
@@ -272,7 +280,10 @@ not come from the equations.
   uncut ball came back up to 0.458 m, or to 0.499 m when the water of a
   flux is limited to the volume that crossed, against 0.465 m with the
   cut either way. The cut removes that water and the volume count returns
-  it spread over the tank.
+  it spread over the tank. Solving the air around the splash does not
+  change this: with all open air within 3 cells of the water solved the
+  cut ball came back to 0.462 m and the uncut one to 0.469 m, and within
+  6 cells to 0.466 and 0.513 m.
 - Speed limit: velocities are capped at what the volume transport can follow
   with six sub-steps (17.4 cells per step). The page dispatches the sub-steps
   from a velocity reading one or two frames old, doubled, and for a hand
@@ -334,7 +345,11 @@ not come from the equations.
   followed a steady pointer without lag, but the ball ran 20% faster than
   a pointer moving back and forth (0.76 m/s, 12.0 m/s² in the second row).
   The ball stops dead at a wall instead of bouncing.
-- Open air is held at atmospheric pressure instead of being solved.
+- Open air is held at atmospheric pressure instead of being solved, except
+  within reach of water that crosses more than a cell a step. With the air
+  within 3 cells of the water solved everywhere, or all of it, the air above
+  still water moves at 0.03 to 0.07 m/s after 8 s and the water at 1 to
+  2 mm/s (7e-6 m/s with the air held).
 - The transport places the water inside a cell with a tanh profile of
   steepness 2.3 per cell (the usual value for THINC).
 - The ball's cut: the piece of the sphere inside a cut cell is given the
@@ -740,11 +755,13 @@ Checks (`npm test`, more in `tools/`):
   cell centres.
 - A ball dropped onto the water (`tools/f-bob.js`): the heights of its first
   three bobs are 0.443, 0.415 and 0.393 m on the low grid, 0.449, 0.426 and
-  0.408 on medium and 0.456, 0.428 and 0.408 on high at a step of 1/120 s
-  (13, 13 and 15 mm apart, the two finer grids 7, 2 and 0 mm). On the low
-  grid the first bob is 0.427 m at 1/60 s, 0.443 at 1/120 and 0.445 at
-  1/240. On the high grid it is 0.456 m at 1/120 s and 0.465 at 1/240, so
-  the entry has not converged in the step there. The bobbing loses most of
+  0.406 on medium and 0.452, 0.425 and 0.405 on high at a step of 1/120 s
+  (9, 10 and 12 mm apart, the two finer grids 3, 1 and 1 mm). On the low
+  grid the first bob is 0.429 m at 1/60 s, 0.443 at 1/120 and 0.445 at
+  1/240. On the high grid it is 0.452 m at 1/120 s and 0.465 at 1/240, so
+  the entry has not converged in the step there. Without the band of
+  solved air the bobs at 1/120 s are 0.449, 0.426 and 0.407 m on medium
+  and 0.455, 0.429 and 0.409 m on high, and the low grid's are the same. The bobbing loses most of
   its height in three cycles
   by making waves, and afterwards the ball rides the waves that the tank
   reflects back.
@@ -917,6 +934,56 @@ the water's velocity one cell into the air per step, so water that crossed
 more than a cell in a step entered faces that held none of it: a collapsing
 column lost 38% of its energy at 1.16 cells per step.
 
+The table gives those faces the water's velocity, and nothing makes them
+free of divergence. Water that crosses more than a cell in a step lands in
+cells the solve did not cover, and such a cell can end with more water
+than its volume: up to 54 cell volumes in 123 cells in the column of
+Martin and Moyce below at 1/240 s. The solve therefore covers the open air that water passes through
+before the next solve. The projection records, for each run of 8 cells
+along x, r = ceil(cells the fastest face with water on either side crosses
+in a step) - 1; the one cell is the cell next to the system, which the
+solved faces already feed. A cell of open air joins the system when a cell
+of the system lies within R cells of it along every axis, where R is the
+largest r recorded within 2 r + 1 cells (the water has moved up to r + 1
+cells since r was read). R is taken at the cell that joins and not at the
+water that moves, which keeps the three passes separable; it is never
+smaller than the r of water that can reach the cell. Where no face crosses
+more than a cell a step, r is 0 and the system is unchanged: still water,
+the standing wave and the dropped ball on the low grid give the same
+digits as before.
+
+In that column at 1/240 s (`tools/f-over.js`, read every 0.05 s) the water above
+a cell's volume is at most 1.3 cell volumes in 32 cells, at 0.2 s while one
+pass crosses 2.9 cells, and at most 0.16 after that; without the band it is
+4.5 at 0.2 s and 54 at 0.45 s. The energy at 0.4 and 0.5 s is 0.985 and
+0.980 against 0.973 and 0.950, and the front's RMS distance from the
+measured one 0.58 against 0.92 (table below). At 1/960 s, where the
+fastest face crosses 1.1 cells at most, the energies are the same to three
+digits. Faces of the band with less than a quarter of a cell of water move
+at up to 3.3 m/s where the water moves at 2.3 m/s (at 0.35 s), so the
+fastest face crosses 4.8 cells a step where it crossed 4.1.
+
+Three forms were measured before this one:
+
+- The band around the whole system, R cells wide for the fastest face of
+  the tank: energy 0.986 and 0.984. In a drag on 128×64×64 a V cycle took
+  1.30 ms against 0.92 ms and a step 9.7 ms against 8.2 to 8.7 ms
+  (`tools/f-prof.js --Q=high --DRAG=1`, three runs each), because the
+  smoother's cells with air and water in them cost more than plain water.
+  With R per run of 8 cells the V cycle takes 0.92 to 0.94 ms and the step
+  8.8 to 8.9 ms, and the band adds 6000 to 10 300 cells of air to the
+  system of 524 288 cells at three moments of a drag (`tools/f-band.js`
+  with `--DRAG=0.4`, `1.6` and `2.4`, the fastest face at 2.5 to 3.2 cells
+  a step).
+- R read by a pass of its own over the velocity and the fraction: 3.1 ms a
+  step. The projection has both in hand, and the band's three passes take
+  0.03 to 0.06 ms.
+- r = ceil(cells crossed), one cell more, wherever the tank has a face
+  that crosses more than a cell: energy 0.986 and 0.985, no water above a
+  cell's volume at 0.4 s. As a rule for every step it would put a layer of
+  solved air on all water that moves at all, and solved air above still
+  water does not stay still (see "What is not first principles").
+
 A cell of open air belongs to the air when the air in it outweighs the
 water (a fraction below rhoA / (rhoA + rhoW) = 0.12%), and to the pressure
 system otherwise. This replaces a threshold of 2% that was a chosen number.
@@ -982,13 +1049,13 @@ in the projection alone, as the version before did, puts one mass in the
 projection and another in the transport: a wave 16 cells long then gains
 1.4% of its energy per period.)
 
-**Energy of a fast collapse, and the two causes that were removed.** The
+**Energy of a fast collapse, and the three causes that were removed.** The
 Martin and Moyce column below at 1/240 s crosses up to 2.9 cells in a
-pass and 4.4 cells in a step by 0.4 s. `tools/f-budget.js` runs the step
+pass and 4.8 cells in a step by 0.4 s. `tools/f-budget.js` runs the step
 in its two parts and reads the energy between them. With the transport
 as it was first written the column had lost 13.5% of its energy by 0.4 s
 (11.9% with one pass in a step: 0.111 of the starting energy in the
-transport, 0.099 of that in the steps whose passes ran z, y, x). Two
+transport, 0.099 of that in the steps whose passes ran z, y, x). Three
 causes were found and removed:
 
 - The mass of a cell between the passes. The second and third pass
@@ -1006,12 +1073,17 @@ causes were found and removed:
   and the next solve expands the cell. Loss by 0.4 s: 3.0%, or 2.7% when
   the kinetic energy counts the water above a cell's volume, as the table
   below does.
+- Cells the solve did not cover. The next solve expanded the water above
+  a cell's volume, but the water had already crossed faces that no solve
+  had made free of divergence. The solve now covers the open air that the
+  water passes through (see "Open air" above). Loss by 0.4 s: 1.5%.
 
-What remains at 1/240 s is 0.021 of the starting energy taken by the
-transport, almost all after 0.25 s when the tongue is one to two cells
-thick, and 0.006 in the exchange between potential and kinetic energy.
+What remains at 1/240 s is 0.006 of the starting energy taken by the
+transport, half of it between 0.35 and 0.4 s, and 0.008 in the exchange
+between potential and kinetic energy (0.021 and 0.006 before the band).
 At 1/480 s and 1/960 s the transport takes 0.001 and the exchange 0.010
-and 0.004. The exchange is first order in time: the water is moved with
+and 0.004 (measured before the band; the totals at those steps did not
+move). The exchange is first order in time: the water is moved with
 the velocity it has at the start of the step and gravity acts after. In
 the first 0.06 s, while the column falls, the sum of the two energies is
 above 1 by 0.010, 0.005, 0.002 and 0.001 at 1/240, 1/480, 1/960 and
@@ -1028,8 +1100,8 @@ one start, at 2.7 s; 0.6 m/s in the other three) and 0.13 to 0.31 m/s
 most of the time. With the transport before this one it was 0.7 to 3.8 m/s in the
 first 0.7 s and up to 1.6 m/s after.
 
-The Lobovský and SPHERIC Test 2 tables below were run again with this
-version.
+The Lobovský and SPHERIC Test 2 tables below were run again with the band
+of solved air, except the 5.53 million cell row.
 
 Lobovský, 0 < t sqrt(g/H) < 6. Levels: RMS difference from the mean of the
 experiment's two repeats at the four probes, in % of H (the two repeats
@@ -1039,24 +1111,28 @@ difference from the median of 100 repeats in units of rho g H, the share
 of the time it is inside the experiment's 2.5% to 97.5% band, and its peak
 (median peak 2.66). The experiment's clock starts when the gate starts to
 move and the run has no gate. Wall time is for 1.45 s of flow on the
-Radeon 760M on mains with a read-back 240 times a second.
+Radeon 760M on mains with a read-back 240 times a second, at the commit
+before the band of solved air (c47b2f0); the runs of this version were
+limited to 35% of the GPU and their wall time says nothing.
 
 | cells | step | levels H1, H2, H3, H4 | all | front | P1 RMS, in the band, peak | wall |
 |---|---|---|---|---|---|---|
-| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.0, 1.9, 4.5 | 2.8 | 0.15 H | 0.21, 69%, 2.7 | 14.1 s |
+| 160x64x16, 10.1 mm | 1/240 s | 1.9, 2.0, 1.9, 4.5 | 2.8 | 0.15 H | 0.27, 68%, 3.0 | 14.1 s |
 | | 1/480 s | 1.9, 2.1, 2.0, 3.6 | 2.5 | 0.16 H | 0.21, 65%, 2.2 | 8.1 s |
 | | 1/960 s | 1.9, 2.1, 2.1, 3.4 | 2.4 | 0.16 H | 0.21, 65%, 2.2 | 11.0 s |
 | | 1/1920 s | 1.9, 2.1, 2.1, 3.2 | 2.4 | 0.16 H | 0.22, 65%, 2.2 | 13.3 s |
-| 352x160x32, 4.6 mm | 1/480 s | 1.9, 2.0, 2.0, 4.1 | 2.7 | 0.18 H | 0.27, 63%, 3.1 | 41.7 s |
-| | 1/960 s | 1.9, 2.0, 2.0, 3.5 | 2.4 | 0.18 H | 0.32, 61%, 4.8 | 50.8 s |
+| 352x160x32, 4.6 mm | 1/480 s | 1.9, 2.0, 2.0, 4.0 | 2.7 | 0.18 H | 0.25, 59%, 2.4 | 41.7 s |
+| | 1/960 s | 1.9, 2.0, 2.0, 3.5 | 2.4 | 0.18 H | 0.89, 57%, 13.2 | 50.8 s |
 
 - The levels at H1, H2 and H3 are 1.9 to 2.1% of H at all six settings
   (1.5 to 3.0 with the transport before this one). H4, next to the end
   wall, is 3.2 to 4.5 and falls with the step on both grids.
 - The front is 0.15 to 0.18 H from the measured one at every setting.
-- The pressure peak is 2.2 to 3.1 against 2.66 at five settings and 4.8 on
-  the fine grid at 1/960 s. The pressure is inside the experiment's band
-  61 to 69% of the time.
+- The pressure peak is 2.2 to 3.0 against 2.66 at five settings. On the
+  fine grid at 1/960 s three of the 349 samples read 7.3, 8.1 and 13.2
+  between 1.06 and 1.10 s, when the returning wave closes on the end
+  wall, and the RMS is 0.89 (peak 4.8 and RMS 0.32 at the commit before).
+  The pressure is inside the experiment's band 57 to 69% of the time.
 - No ranking against other codes follows from the record. The one table
   of computing time for this case (Zhang, Rezavand and Hu 2019,
   arXiv 1905.12302, Table 1: 583 s, 10 408 s and 187 314 s of CPU time on
@@ -1078,22 +1154,24 @@ The second row forces three (`--OPTS={"autoThinc":false,"thinc":3}`).
 
 | step | passes along each axis in a step | cells the fastest face crosses in a pass, to 0.4 s | energy at 0.4 s, 0.5 s | front RMS, mean |
 |---|---|---|---|---|
-| 1/240 s | 1, then 2 | 2.9 | 0.973, 0.950 | 0.92, +0.75 |
-| 1/240 s | 3 | 1.5 | 0.980, 0.967 | 0.83, +0.69 |
-| 1/480 s | 1 | 1.9 | 0.989, 0.981 | 0.73, +0.63 |
-| 1/960 s | 1 | 1.0 | 0.995, 0.992 | 0.73, +0.64 |
+| 1/240 s | 1, then 2 | 2.9 | 0.985, 0.980 | 0.58, +0.50 |
+| 1/240 s | 3 | 1.4 | 0.981, 0.982 | 0.59, +0.52 |
+| 1/480 s | 1 | 1.9 | 0.989, 0.982 | 0.74, +0.64 |
+| 1/960 s | 1 | 1.0 | 0.995, 0.992 | 0.74, +0.64 |
 | 1/1920 s | 1 | 0.45 | 0.999, 0.994 | 0.91, +0.75 |
 
-- The energy at 0.4 s rises towards 1 as the step falls: 2.7%, 1.1%, 0.5%
-  and 0.1% are lost. At 1/240 s it was 0.865 before the two causes above
-  were removed, and 0.959 with the transport before this one. In the
-  first 0.06 s the sum is above 1 by up to 0.010 at 1/240 s (see above).
-- Between 0.4 and 0.5 s every run loses more (0.3 to 2.3 points), when
-  the tongue is one to two cells thick.
-- The front is ahead of the measurement by 0.63 to 0.75 a. Computations
+- The energy at 0.4 s rises towards 1 as the step falls: 1.5%, 1.1%, 0.5%
+  and 0.1% are lost. At 1/240 s it was 0.865 before the three causes above
+  were removed, 0.959 with the transport before this one and 0.973 before
+  the band of solved air (0.950 at 0.5 s, front RMS 0.92). In the first
+  0.06 s the sum is above 1 by up to 0.010 at 1/240 s (see above).
+- Between 0.4 and 0.5 s the runs lose 0.3 to 0.7 points more, when the
+  tongue is one to two cells thick; the run with three passes gains 0.1.
+- The front is ahead of the measurement by 0.50 to 0.75 a. Computations
   without viscosity are known to lead this experiment. The RMS does not
-  fall with the step. The front is read from the 0.5 level of the lowest
-  row of cells.
+  fall with the step: it is smallest at the largest step, whose error
+  slows the front, so the 0.58 is not a sign of convergence. The front is
+  read from the 0.5 level of the lowest row of cells.
 
 **SPHERIC Test 2.** The box takes the place of the ball in the solver
 (`box` in the options: a fixed box with its faces along the axes, cut into
@@ -1107,19 +1185,32 @@ numbers of Amaro Jr et al. 2023, Table 2, so the measure is the same.
 
 | cells | step | impulse P1, P2, P3, difference from the experiment | P4 | P5 to P8 (top of the box) | depth RMS H1 to H4, mm | wall for 6 s of flow |
 |---|---|---|---|---|---|---|
-| 128x40x40, 25.2 mm | 1/240 s | +6.4%, +4.7%, -9.3% | -31% | -42%, -8%, -20%, -22% | 25, 29, 57, 18 | 16 s |
-| | 1/480 s | +5.7%, +4.8%, -9.9% | -35% | -43%, -2%, -12%, -7% | 21, 32, 54, 18 | 15 s |
-| | 1/960 s | +9.1%, +8.1%, -6.4% | -31% | -40%, +4%, -7%, +5% | 22, 28, 53, 16 | 25 s |
-| 256x80x80, 12.6 mm, 1.64 million | 1/240 s | +8.7%, +8.0%, -5.6% | -22% | +6%, +17%, +8%, +11% | 19, 25, 46, 16 | 60 s |
-| | 1/480 s | +5.9%, +4.8%, -8.7% | -26% | +6%, +9%, +3%, +6% | 31, 33, 51, 19 | 88 s |
-| | 1/960 s | +4.1%, +3.1%, -10.1% | -29% | +3%, +12%, +6%, -1% | 22, 26, 54, 20 | 168 s |
+| 128x40x40, 25.2 mm | 1/240 s | +10.2%, +9.3%, -4.9% | -28% | -38%, -1%, -14%, -6% | 24, 32, 56, 19 | 16 s |
+| | 1/480 s | +6.2%, +5.5%, -9.4% | -35% | -41%, +3%, -8%, -1% | 20, 28, 53, 14 | 15 s |
+| | 1/960 s | +9.8%, +9.0%, -5.7% | -30% | -40%, +3%, -6%, +6% | 23, 27, 53, 17 | 25 s |
+| 256x80x80, 12.6 mm, 1.64 million | 1/240 s | +8.7%, +8.4%, -5.2% | -24% | +3%, +7%, 0%, +2% | 17, 30, 41, 16 | 60 s |
+| | 1/480 s | +6.1%, +5.3%, -8.3% | -26% | +5%, +13%, +3%, 0% | 19, 28, 44, 21 | 88 s |
+| | 1/960 s | +4.2%, +3.1%, -10.7% | -28% | +2%, +17%, +7%, +4% | 22, 27, 51, 18 | 168 s |
 | 384x120x120, 8.4 mm, 5.53 million | 1/240 s | +5.2%, +4.6%, -8.2% | -18% | +3%, -2%, -11%, 0% | 22, 27, 33, 17 | 153 s |
 
-Wall times are on the Radeon 760M on mains, with a read-back of the
-probes 120 times a second at 1/240 s and 96 times a second otherwise.
-The largest of the three errors at P1, P2 and P3 is 9.1 to 9.9% on the
-first grid, 8.7 to 10.1% on the second and 8.2% on the third. The third
-grid has one step on this version. With the fluxes near the box counted
+The first two grids were run with the band of solved air. Their runs were
+limited to 35% of the GPU, so the wall times are those of the commit
+before the band (c47b2f0), on the Radeon 760M on mains, with a read-back
+of the probes 120 times a second at 1/240 s and 96 times a second
+otherwise. Limited alike, the first grid at 1/240 s takes 46.5 s with the
+band and 46.4 s without, and at 1/480 s 87.1 s with and 86.9 s without
+(one run each). The third grid's row is the run of that commit.
+
+The largest of the three errors at P1, P2 and P3 is 9.4 to 10.2% on the
+first grid, 8.3 to 10.7% on the second and 8.2% on the third. At the
+commit before the band the first two grids gave +6.4%, +4.7%, -9.3%,
+then +5.7%, +4.8%, -9.9% and +9.1%, +8.1%, -6.4%, and +8.7%, +8.0%,
+-5.6%, then +5.9%, +4.8%, -8.7% and +4.1%, +3.1%, -10.1%. At 1/960 s a
+face would need 24 m/s on the first grid and 12 m/s on the second to
+cross a cell in a step, so the band is empty there, and those rows still
+moved by up to 0.9 points. A difference below a point between two rows
+means nothing. (Two runs of the same code were not compared.) With the
+fluxes near the box counted
 in whole cells (the version before, see How it works) it gave +7.5%,
 +7.7%, -4.9% in 159 s at 1/240 s, +5.9%, +5.8%, -6.9% in 233 s at
 1/480 s and +8.9%, +8.9%, -3.7% in 441 s at 1/960 s, and the first two
@@ -1128,31 +1219,34 @@ grids 8.2 to 9.5% and 8.5 to 9.7%.
 - With the transport before this one every sensor read about 1000 Pa
   more at 1/960 s than at 1/480 s (+38%, +51% and +45% at P1, P2 and P3),
   because that transport made energy at small steps (see "The energy the
-  earlier transport made" above). Now the three steps differ by 4.6, 4.9
-  and 4.5 points at P1, P2 and P3 on 1.64 million cells.
+  earlier transport made" above). Now the three steps differ by 4.5, 5.3
+  and 5.5 points at P1, P2 and P3 on 1.64 million cells.
 - On 1.64 million cells the impulses at P1, P2 and P3 are within 8.7% of
-  the experiment in 60 s at 1/240 s, within 8.7% in 88 s at 1/480 s and
-  within 10.1% in 168 s at 1/960 s. The published particle results at 1.6
-  million particles (Amaro Jr et al. 2023, Table 2, the same three
-  sensors and the same measure) are within 10.7% in 2 days 14 hours on a
-  20-core Xeon, and within 55% in 4 hours on a Tesla K40m. At each of the
-  three steps the largest of the three errors is smaller than the CPU
-  run's, and by wall time the runs are 86 to 240 times faster than the
+  the experiment at 1/240 s, within 8.3% at 1/480 s and within 10.7% at
+  1/960 s. The published particle results at 1.6 million particles (Amaro
+  Jr et al. 2023, Table 2, the same three sensors and the same measure)
+  are within 10.7% in 2 days 14 hours on a 20-core Xeon, and within 55% in
+  4 hours on a Tesla K40m. At 1/240 and 1/480 s the largest of the three
+  errors is smaller than the CPU run's, and at 1/960 s it is the same to
+  the digit that table gives. At the commit before the band the three
+  runs took 60, 88 and 168 s, which is 86 to 240 times faster than the
   published GPU run and 1300 to 3700 times faster than the CPU run, on a
-  laptop's integrated GPU. The hardware is not the same, and only that
-  paper's table was compared.
-- On 5.53 million cells they are within 8.2% in 153 s at 1/240 s.
-- On 0.2 million cells they are within 9.9% in 15 to 25 s.
+  laptop's integrated GPU; the wall time of this version at full GPU was
+  not measured. The hardware is not the same, and only that paper's table
+  was compared.
+- On 5.53 million cells they are within 8.2% in 153 s at 1/240 s (the
+  commit before the band).
+- On 0.2 million cells they are within 10.2%.
 - These runs take the sub-steps the fastest face asks for, which the
   tools did not do before this version. With one pass in a step, and
   before the carried mass and the uncut fraction, the runs on 1.64 million
   cells took 52, 78 and 139 s and were within 9.9%, 8.8% and 11.5%.
 - What is not matched: P4, the highest sensor on the face towards the
-  water, is 31 to 35% low on the first grid, 22 to 29% on the second and
+  water, is 28 to 35% low on the first grid, 24 to 28% on the second and
   18% on the third. The sensors on top of the box are within 17% on the
-  two finer grids and up to 43% off on the first, where the box is
-  6.4 cells tall. The depth behind the box (H3) is 33 to 57 mm off (RMS),
-  against 16 to 33 mm at the other three probes.
+  two finer grids and up to 41% off on the first, where the box is
+  6.4 cells tall. The depth behind the box (H3) is 33 to 56 mm off (RMS),
+  against 14 to 32 mm at the other three probes.
 - The depths are named as the columns of the experiment's spreadsheet,
   where the water reaches H1 first and H3 last. The figure of the test's
   document numbers the three probes in the tank the other way round; with
@@ -1179,7 +1273,11 @@ and 0.80 ms along x, y and z, and the passes for the cells near the ball,
 0.16 ms for the volume and 0.25 ms for the velocity, the three axes
 together (0.15 and 0.22 ms with the fluxes counted in whole cells). At
 1/120 s (`tools/f-step.js --HZ=120`) a step takes 6.3 ms in still water
-and 7.3 ms in the drag (6.8 to 9.5), with one sub-step.
+and 7.3 ms in the drag (6.8 to 9.5), with one sub-step. These times are
+from the commit before the band of solved air and were measured at full
+GPU. With the GPU limited to 35%, the same profile gives a step of 8.8 to
+8.9 ms with the band and 8.2 to 8.7 ms without (two and three runs), and
+the band's three passes take 0.03 to 0.06 ms.
 
 A pass over all cells is limited by memory traffic. Plain copies on
 128×64×64 run at 55 to 86 GB/s on this GPU, 0.23 ms for 32 bytes a cell,
@@ -1215,14 +1313,18 @@ Measured and not taken:
 - Waves in the tank last a long time, because nothing but the numerical
   scheme damps them.
 - The step is first order in time. A collapsing column that crosses up
-  to 2.9 cells a pass has lost 2.7% of its energy by 0.4 s and 5.0% by
-  0.5 s, 1.1% and 1.9% at half the step and 0.5% and 0.8% at a quarter
+  to 2.9 cells a pass has lost 1.5% of its energy by 0.4 s and 2.0% by
+  0.5 s, 1.1% and 1.8% at half the step and 0.5% and 0.8% at a quarter
   (see the dam break above).
-- Water that crosses more than a cell in a step enters cells the last
-  solve did not cover, with a velocity continued from the water that has
-  divergence there. Away from the ball the next solve expands what
-  arrives above a cell's volume. Near the ball it is cut and returned
-  spread over the tank.
+- The solve covers the open air that water passes through in a step, and
+  not the cell it lands in last, whose other faces take a velocity
+  continued from the water. In the collapsing column at 1/240 s up to 1.3
+  cell volumes of water are above their cells' volume at one time (54
+  without the band). Away from the ball the next solve expands that
+  water. Near the ball it is cut and returned spread over the tank.
+- The band of solved air is built from the velocity of the step before.
+  On the high grid at 1/120 s the dropped ball's first bob is 0.452 m with
+  the band and 0.455 m without, and 0.465 m at 1/240 s either way.
 - A film thinner than a cell gains energy: 1.63 to 1.77 times the
   column's starting energy in the film test, because a face is given half
   the water of each of its two cells wherever that water lies in them
@@ -1231,7 +1333,10 @@ Measured and not taken:
   grid, and its period is 3% long (0.4513 s against 0.4383 s).
 - In SPHERIC Test 2 the highest sensor on the front of the box reads 18
   to 35% low (less on finer grids) and the depth behind the box is 33 to
-  57 mm off.
+  56 mm off.
+- On the fine Lobovský grid at 1/960 s the pressure on the end wall has
+  three samples of 7 to 13 rho g H where the experiment's median peak is
+  2.66.
 - A run of 960 steps sent to the GPU as one submission lost the device
   twice (VK_ERROR_DEVICE_LOST on the Radeon 760M); the same steps in
   submissions of 240 complete. `tools/fprobe.mjs` sends at most 240 steps

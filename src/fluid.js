@@ -1003,13 +1003,17 @@ const floodPackWgsl = (g) => head(g) + floodHead(g) + /* wgsl */ `
 // What each cell holds above its volume, in cells, for residWgsl (in the
 // buffer of the residual, which that pass then overwrites).
 @group(0) @binding(6) var<storage, read_write> ex: array<f32>;
+// The cells that hold more air than water by mass (see coefWgsl), for
+// floodBandWgsl.
+@group(0) @binding(7) var<storage, read_write> mostly: array<u32>;
+fn airByMass(f: f32) -> bool { return f * P.rhoW < (1.0 - f) * P.rhoA; }
 ${bodyAt(g, 5)}
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let c = vec3i(gid);
   if (c.x >= WX || c.y >= NY || c.z >= NZ) { return; }
   let base = 32 * c.x + ${g.nx} * (c.y + NY * c.z);
-  var m = 0u; var sum = 0.0;
+  var m = 0u; var sum = 0.0; var ma = 0u;
   // Near the ball a cell counts the water in the share the ball leaves it,
   // and a cell the ball fills holds no fluid and is not air.
   var near = false;
@@ -1020,9 +1024,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     near = dot(rel, rel) < reach * reach;
   }
   if (near) {
-    for (var b = 0; b < 32; b++) { let u = vec3i(32 * c.x + b, c.y, c.z); let f = phi[base + b]; let t = share(u); sum += f * t; m |= u32(f < 0.5 && t > 0.0) << u32(b); ex[sidx(u)] = t * max(f - 1.0, 0.0); }
-  } else { for (var b = 0; b < 32; b++) { let f = phi[base + b]; sum += f; m |= u32(f < 0.5) << u32(b); ex[sidx(vec3i(32 * c.x + b, c.y, c.z))] = max(f - 1.0, 0.0); } }
-  air[widx(c.x, c.y, c.z)] = m;
+    for (var b = 0; b < 32; b++) { let u = vec3i(32 * c.x + b, c.y, c.z); let f = phi[base + b]; let t = share(u); sum += f * t; m |= u32(f < 0.5 && t > 0.0) << u32(b); ma |= u32(airByMass(f)) << u32(b); ex[sidx(u)] = t * max(f - 1.0, 0.0); }
+  } else { for (var b = 0; b < 32; b++) { let f = phi[base + b]; sum += f; m |= u32(f < 0.5) << u32(b); ma |= u32(airByMass(f)) << u32(b); ex[sidx(vec3i(32 * c.x + b, c.y, c.z))] = max(f - 1.0, 0.0); } }
+  air[widx(c.x, c.y, c.z)] = m; mostly[widx(c.x, c.y, c.z)] = ma;
   // Total water volume: vol[0] counts 1/64 of a cell and vol[1] what is left
   // of each sum in units of 2^-22 cell, so the total is known to about 1e-10
   // of itself. A 32-bit float would hold it to 1e-7.
@@ -1033,6 +1037,121 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let part = u32((q - whole) * 65536.0 + 0.5);
   let before = atomicAdd(&vol[1], part);
   atomicAdd(&vol[0], u32(whole) + select(0u, 65536u, before + part < before));
+}
+`;
+// The air that the pressure solve covers (option airBand).
+// Open air is held at p = 0 and has no velocity of its own, so water that
+// crosses more than a cell in a step arrives in cells whose faces the solve
+// did not make free of divergence, and such a cell can end with more water
+// than its volume. The solve therefore covers the air that water can reach
+// before the next solve: the open air within r cells, along every axis, of
+// a cell of the system, where r is the number of cells that the faces
+// carrying water there cross in a step, less the one cell next to the
+// system that the solved faces already feed. Where water crosses less than
+// a cell a step r is 0 and nothing changes.
+//
+// The projection records r for each run of 8 cells along x (projectWgsl),
+// from the velocity that then moves the water, so by the time of this
+// solve the water of a run is up to r + 1 cells from where r was read.
+// Three passes over the words of 32 cells follow the flood fill. A cell
+// that is open and air by mass (it would be held at p = 0) is taken out
+// when another cell lies within R cells of it, where R is the largest r
+// recorded within 2 r + 1 cells of the cell's own run:
+//   x:  the largest r along x
+//   xy: the largest across rows, and the cells with another within R in
+//       their layer
+//   z:  the largest across layers, and the cells with another within R
+//       layers. The result (band) is the open air that coefWgsl reads.
+// R is taken at the cell that leaves and not at the cell that moves the
+// water, so the passes stay separable. It is never smaller than the r of
+// water that can reach the cell, so the band holds every cell of the rule
+// above, and more only within reach of the fastest face.
+const BAND_HEAD = (RMAX) => /* wgsl */ `
+@group(0) @binding(0) var<storage, read> sub: array<f32>;   // [2]: cells the fastest face of the tank crosses in a step
+// No run reaches further than the fastest face of the last projection.
+fn reachAll() -> i32 { return clamp(i32(ceil(sub[2])) - 1, 0, ${RMAX}); }
+fn bytes(v: u32) -> vec4u { return (vec4u(v) >> vec4u(0u, 8u, 16u, 24u)) & vec4u(255u); }
+fn word4(v: vec4u) -> u32 { return v.x | (v.y << 8u) | (v.z << 16u) | (v.w << 24u); }
+const ONES = 0xffffffffu;
+`;
+const floodReachWgsl = (g, RMAX) => floodHead(g) + BAND_HEAD(RMAX) + /* wgsl */ `
+@group(0) @binding(1) var<storage, read_write> fast: array<atomic<u32>>;   // [1 + run]: r of the run
+@group(0) @binding(2) var<storage, read_write> radius: array<u32>;
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = vec3i(gid);
+  if (c.x >= WX || c.y >= NY || c.z >= NZ) { return; }
+  let RG = reachAll();
+  if (RG == 0) { return; }
+  let N = 2 * RG + 1;
+  // The runs of this word and of two words on either side. Runs b and q
+  // are 8 |q - b| - 7 cells apart.
+  var run: array<u32, 20>;
+  for (var k = 0; k < 5; k++) {
+    let w = c.x + k - 2;
+    for (var b = 0; b < 4; b++) {
+      var v = 0u;
+      if (w >= 0 && w < WX) { v = atomicLoad(&fast[1 + 4 * widx(w, c.y, c.z) + b]); }
+      run[4 * k + b] = v;
+    }
+  }
+  var R = vec4u(0u);
+  for (var b = 0; b < 4; b++) {
+    for (var q = 0; q < 20; q++) { if (8 * abs(q - 8 - b) - 7 <= N) { R[b] = max(R[b], run[q]); } }
+  }
+  radius[widx(c.x, c.y, c.z)] = word4(min(R, vec4u(u32(RG))));
+}
+`;
+const floodBandWgsl = (g, RMAX, last) => floodHead(g) + BAND_HEAD(RMAX) + /* wgsl */ `
+@group(0) @binding(1) var<storage, read> open: array<u32>;
+@group(0) @binding(2) var<storage, read> mostly: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(4) var<storage, read> radius: array<u32>;
+${last ? `@group(0) @binding(5) var<storage, read> part: array<u32>;
+@group(0) @binding(6) var<storage, read_write> fast: array<atomic<u32>>;` : `@group(0) @binding(5) var<storage, read_write> wider: array<u32>;`}
+// Beyond the walls of the tank there is nothing that takes a cell out.
+fn word(w: i32, y: i32, z: i32) -> u32 {
+  if (w < 0 || w >= WX || y < 0 || y >= NY || z < 0 || z >= NZ) { return ONES; }
+  let i = widx(w, y, z);
+  return ${last ? 'part[i]' : 'open[i] & mostly[i]'};
+}
+${last ? `// The cells of the word that stay: those that stay in every layer within R.
+fn stay(c: vec3i, R: i32) -> u32 {
+  var e = ONES;
+  for (var dz = -R; dz <= R; dz++) { e &= word(c.x, c.y, c.z + dz); }
+  return e;
+}` : `// The cells of the word that stay: those with no other cell within R along
+// x in the rows within R.
+fn stay(c: vec3i, R: i32) -> u32 {
+  var a = ONES; var lo = ONES; var hi = ONES;
+  for (var dy = -R; dy <= R; dy++) { a &= word(c.x, c.y + dy, c.z); lo &= word(c.x - 1, c.y + dy, c.z); hi &= word(c.x + 1, c.y + dy, c.z); }
+  var e = a;
+  for (var s = 1u; s <= u32(R); s++) { e &= (a >> s) | (hi << (32u - s)); e &= (a << s) | (lo >> (32u - s)); }
+  return e;
+}`}
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let c = vec3i(gid);
+  if (c.x >= WX || c.y >= NY || c.z >= NZ) { return; }
+  let RG = reachAll();
+  let i = widx(c.x, c.y, c.z);
+  if (RG == 0) { ${last ? 'dst[i] = open[i];' : ''} return; }
+  let N = 2 * RG + 1;
+  // R of each of the word's four runs.
+  var R = vec4u(0u);
+  for (var d = -N; d <= N; d++) {
+    let q = c.${last ? 'z' : 'y'} + d;
+    if (q < 0 || q >= ${last ? 'NZ' : 'NY'}) { continue; }
+    R = max(R, bytes(radius[widx(c.x, ${last ? 'c.y, q' : 'q, c.z'})]));
+  }
+  var out = 0u; var e = 0u;
+  for (var b = 0; b < 4; b++) {
+    if (b == 0 || R[b] != R[b - 1]) { e = stay(c, i32(R[b])); }
+    out |= e & (255u << u32(8 * b));
+  }
+  ${last ? `dst[i] = open[i] & (~mostly[i] | out);
+  // The next projection records r anew.
+  for (var b = 0; b < 4; b++) { atomicStore(&fast[1 + 4 * i + b], 0u); }` : `dst[i] = out; wider[i] = word4(R);`}
 }
 `;
 const floodInitWgsl = (g) => floodHead(g) + /* wgsl */ `
@@ -1421,13 +1540,16 @@ fn velComp(i: i32, d: i32) -> f32 { if (d == 0) { return velX[i]; } if (d == 1) 
 // fluid through its open part and the body through the rest, is divergence
 // free and carries the volume fraction. Momentum transport takes u itself, so
 // the body's surface does not drag the water along it.
-const projectWgsl = (g) => head(g) + /* wgsl */ `
+const projectWgsl = (g, band) => head(g) + /* wgsl */ `
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> p: array<f32>;
 @group(0) @binding(2) var<storage, read> phi: array<f32>;
 @group(0) @binding(3) var<storage, read_write> velX: array<f32>;
 @group(0) @binding(4) var ut: texture_storage_3d<rgba32float, write>;   // the fluid's velocity, for momWgsl
-@group(0) @binding(5) var<storage, read_write> fastest: atomic<u32>;
+// [0]: the fastest face, in mm/s. [1 + run]: for each run of 8 cells along
+// x, the cells its faces that carry water cross in a step, less one (see
+// floodBandWgsl).
+@group(0) @binding(5) var<storage, read_write> fast: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read> bodies: array<Body, ${MAX_BODIES}>;
 @group(0) @binding(7) var<storage, read_write> velY: array<f32>;
 @group(0) @binding(8) var<storage, read_write> velZ: array<f32>;
@@ -1447,7 +1569,7 @@ fn cell(c: vec3i) -> Share {
   let f0 = phi[i];
   let pi = p[sidx(c)];
   var rho = vec3f(mix(P.rhoA, P.rhoW, clamp(f0, 0.0, 1.0)));
-  var uf = vec3f(0.0);
+  var uf = vec3f(0.0); var wet = 0.0;
   for (var d = 0; d < 3; d++) {
     if (c[d] == 0) { w[d] = 0.0; continue; }
     let nb = i - STR[d];
@@ -1459,12 +1581,18 @@ fn cell(c: vec3i) -> Share {
     if (s.x > 0.0) { u = clamp(w[d] - (pi - p[sidx(c - unit(d))]) / (P.pk * rho[d]), -P.vmax, P.vmax); }
     uf[d] = u;
     w[d] = s.x * u + (1.0 - s.x) * s.yzw[d];
+    if (f0 > 0.0 || phi[nb] > 0.0) { wet = max(wet, abs(w[d])); }
   }
   velX[i] = w.x; velY[i] = w.y; velZ[i] = w.z;
   // Largest velocity component in mm/s, read back to choose the number of
   // transport sub-steps.
   let sp = u32(max(abs(w.x), max(abs(w.y), abs(w.z))) * 1000.0);
-  if (sp > atomicLoad(&fastest)) { atomicMax(&fastest, sp); }
+  if (sp > atomicLoad(&fast[0])) { atomicMax(&fast[0], sp); }
+  ${band ? `let reach = i32(ceil(wet * P.dt * INV_DX)) - 1;
+  if (reach > 0) {
+    let k = 1 + (c.x >> 3) + ${g.nx / 8} * (c.y + ${g.ny} * c.z);
+    if (u32(reach) > atomicLoad(&fast[k])) { atomicMax(&fast[k], u32(reach)); }
+  }` : ''}
   textureStore(ut, c, vec4f(uf, 0.0));
   // The table's textures hold 16-bit floats, and a GPU may round towards
   // zero when it stores into them (a Radeon 760M does). Both numbers are
@@ -2268,6 +2396,8 @@ fn main() {
   var n = P.subs;
   if (n == 0.0) { n = clamp(ceil((f32(atomicLoad(&fastest)) + 1.0) * 0.001 * P.dt * INV_DX / ${fl(g.cfl)}), 1.0, P.maxSubs); }
   sub[0] = P.dt / n * INV_DX; sub[1] = n;
+  // For the band of air that the solve covers (floodBandWgsl).
+  sub[2] = (f32(atomicLoad(&fastest)) + 1.0) * 0.001 * P.dt * INV_DX;
   atomicStore(&vol[0], 0u); atomicStore(&vol[1], 0u); atomicStore(&fastest, 0u);
   // The box of the option box is fixed: it does not move and takes no force.
   if (P.nBodies == 0u${g.box ? ' || true' : ''}) { return; }
@@ -2529,7 +2659,7 @@ export class Fluid {
       nx: 64, ny: 32, nz: 32, lx: 1.2, depth: 0.36,
       dt: 1 / 120, g: 9.81, rhoW: 998, rhoA: 1.2,
       thinc: 2, cycles: 2, pre: 2, post: 2, cgIters: 4, cgThreads: 64, bottomCells: 260, near: 1.1, volGain: 1, fieldCentre: 6,
-      autoThinc: false, maxThinc: 6, cfl: 2.9, omega: 1, handSpeed: 5, nBodies: 1, maxRadius: 0.08, box: null, ...opts,
+      autoThinc: false, maxThinc: 6, airBand: true, cfl: 2.9, omega: 1, handSpeed: 5, nBodies: 1, maxRadius: 0.08, box: null, ...opts,
     };
     // box: [hx, hy, hz], half the size in metres of a fixed box with its faces
     // along the axes, which takes the place of the ball (setBox places it).
@@ -2569,7 +2699,7 @@ export class Fluid {
     this.dispatched = 1;
     this.flag = buf(n);
     const words = (g.nx / 32) * g.ny * g.nz;
-    this.open = buf(words * 4); this.air = buf(words * 4);
+    this.open = buf(words * 4); this.air = buf(words * 4); this.mostly = buf(words * 4); this.band = buf(words * 4); this.radius = [buf(words * 4), buf(words * 4)];
     this.coef = buf(n * 16);
     this.kind = buf(n / 2);
     // Pressure, and the vectors of the conjugate gradient solve: residual r,
@@ -2584,7 +2714,9 @@ export class Fluid {
     this.cgs = buf(64, S | GPUBufferUsage.UNIFORM);
     this.bodyBuf = buf(MAX_BODIES * BODY_FLOATS * 4, S | GPUBufferUsage.UNIFORM);
     this.paramBuf = buf(64, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    this.volBuf = buf(16); this.fastBuf = buf(16);
+    this.volBuf = buf(16);
+    // The fastest face, and behind it the reach of every run of 8 cells (projectWgsl).
+    this.fastBuf = buf(16 + n / 2);
     this.maxSpeed = 0;
     this.volTarget = 0;
     this.ctlBuf = buf(MAX_BODIES * 48, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
@@ -2746,13 +2878,20 @@ export class Fluid {
     const fX = job(this.#pipe(floodXWgsl(g), 'flood-x'), [this.air, this.open], c8(g.ny, g.nz));
     const fY = job(this.#pipe(floodScanWgsl(g, 1), 'flood-y'), [this.air, this.open], c8(WX, g.nz));
     const fZ = job(this.#pipe(floodScanWgsl(g, 2), 'flood-z'), [this.air, this.open], c8(WX, g.ny));
-    J.flood = [0, 1].map((k) => [job(pPack, [this.phi[k], this.air, this.volBuf, P, this.bodyBuf, this.cutView, this.r], [Math.ceil(WX / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)]), fInit, fX, fZ, fY, fX, fZ]);
+    const w4 = [Math.ceil(WX / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)];
+    // The widest band of air the solve covers: what the fastest face crosses
+    // in a step with every sub-step (the shifts of a word allow 31).
+    const RB = o.airBand === false ? 0 : Math.min(31, Math.ceil(o.maxThinc * o.cfl));
+    const band = RB > 0 ? [job(this.#pipe(floodReachWgsl(g, RB), 'flood-reach'), [this.subBuf, this.fastBuf, this.radius[0]], w4),
+      job(this.#pipe(floodBandWgsl(g, RB, false), 'flood-band-xy'), [this.subBuf, this.open, this.mostly, this.air, this.radius[0], this.radius[1]], w4),
+      job(this.#pipe(floodBandWgsl(g, RB, true), 'flood-band-z'), [this.subBuf, this.open, this.mostly, this.band, this.radius[1], this.air, this.fastBuf], w4)] : [];
+    J.flood = [0, 1].map((k) => [job(pPack, [this.phi[k], this.air, this.volBuf, P, this.bodyBuf, this.cutView, this.r, this.mostly], [Math.ceil(WX / 4), Math.ceil(g.ny / 4), Math.ceil(g.nz / 4)]), fInit, fX, fZ, fY, fX, fZ, ...band]);
 
     const pc = this.#pipe(coefWgsl(g), 'coef');
     const half = this.half;
-    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, ct[0], ...level(this.wetSum, 0), this.cutView], rows));
+    J.coef = [0, 1].map((k) => job(pc, [P, this.phi[k], RB > 0 ? this.band : this.open, this.sampler, this.bodyBuf, this.coef, ...this.vel, this.p, this.kind, ct[0], ...level(this.wetSum, 0), this.cutView], rows));
     J.resid = job(this.#pipe(residWgsl(g), 'resid'), [this.vel[0], this.coef, this.p, this.r, P, this.volBuf, this.bodyBuf, this.cgs, this.kind, this.vel[1], this.vel[2], this.cutView], cells);
-    const pp = this.#pipe(projectWgsl(g), 'project');
+    const pp = this.#pipe(projectWgsl(g, RB > 0), 'project');
     J.project = [0, 1].map((k) => job(pp, [P, this.p, this.phi[k], this.vel[0], ct[0], this.fastBuf, this.bodyBuf, this.vel[1], this.vel[2], this.cutView, this.kind, ...this.wet.map((t) => t.createView({ baseMipLevel: 0, mipLevelCount: 1 }))], cells));
 
     // The multigrid cycle works on z with right-hand side r.
@@ -3118,8 +3257,7 @@ export class Fluid {
 
   get phiBuf() { return this.phi[this.phiCur]; }
 
-  async read(buffer, Type = Float32Array) {
-    const size = buffer.size;
+  async read(buffer, Type = Float32Array, size = buffer.size) {
     const staging = this.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const enc = this.device.createCommandEncoder();
     enc.copyBufferToBuffer(buffer, 0, staging, 0, size);
@@ -3139,7 +3277,7 @@ export class Fluid {
   readBodies() {
     if (this.reading) return;
     this.reading = true;
-    Promise.all([this.read(this.bodyBuf), this.read(this.fastBuf, Uint32Array)]).then(([b, f]) => {
+    Promise.all([this.read(this.bodyBuf), this.read(this.fastBuf, Uint32Array, 4)]).then(([b, f]) => {
       this.bodies.set(b); this.maxSpeed = f[0] / 1000; this.reading = false;
     });
   }
