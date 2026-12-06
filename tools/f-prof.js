@@ -34,12 +34,16 @@ const time = async (jobs, reps) => {
 const g = sim.grid; print(q, `${g.nx}x${g.ny}x${g.nz}`, 'levels', lv.map((L) => `${L.nx}x${L.ny}x${L.nz}`).join(' '), 'pre/post', o.pre, o.post, 'cycles', o.cycles);
 // A whole step as the page runs it: the sum of its passes, each counted as often as it runs.
 const per = {};
+// --ONLY=coef,flood: time these groups alone.
+const only = flags.ONLY ? String(flags.ONLY).split(',') : null;
 for (const [name, jobs] of Object.entries(groups)) {
+  if (only && !only.includes(name)) continue;
   await time(jobs, 5);
   const a = await time(jobs, 20), b = await time(jobs, 100);
   per[name] = (b - a) / 80;
   print(name.padEnd(10), per[name].toFixed(3), 'ms');
 }
+if (only) return;
 const K = sim.dispatched, c = o.cycles;
 const vc = per.smoothFirst + (o.pre - 1 + o.post) * per.smooth0x2 + per.restrict0 + per.prolong0 + (o.pre + o.post) * (per.smooth1x2 || 0) + (per.restrict1 || 0) + (per.prolong1 || 0) + (o.pre + o.post) * (per.smooth2x2 || 0) + per.cg;
 const parts = { transport: K * per.thinc3 + per.flood + per.coef, build: per.build, pressure: per.resid + 2 * (vc + per.reduce) + per.matvecFirst + per.matvecLast + per.updateTwo + per.updateLast, project: per.project + per.bodySolve + per.bodySlip + per.wet, field: per.field };

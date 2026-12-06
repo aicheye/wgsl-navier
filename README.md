@@ -551,6 +551,19 @@ prolongation to the fine grid writes the cells of colour 0 only (0.08 to
 0.04 ms per cycle): the sweep after it is on colour 1 and overwrites those
 cells from their neighbours.
 
+Where a step's time goes now (128×64×64, still water, step of 1/120 s,
+`tools/f-prof.js --Q=high --DT=120`, one run with the GPU held to 35% of
+its time, where its clocks vary): one transport sub-step 1.63 ms (the three
+passes 0.52, 0.54 and 0.65, the passes over the cells at the ball 0.33),
+flood fill 0.25, coefficients 0.53, coarse operators 0.25, residual 0.22,
+two V cycles 1.12, matvecs and updates 0.57, projection 0.46, the field for
+the drawing 0.28 per frame. A sub-step the step does not use costs 0.09 ms.
+The flood fill read 0.46 to 0.54 ms in three later runs of that group alone,
+so numbers of this size are known to a factor of two under that limit.
+Measured and not taken: the cell kinds written with one plain store in
+place of two atomic operations per cell left the coefficient pass at 0.50
+and 0.54 ms against 0.54 and 0.55 ms (`--ONLY=coef`, two runs each).
+
 The round after that changed the arithmetic: exact face areas at the ball,
 the water fraction as a share of the fluid, the face density of the
 control volume and the hull force (see How it works). On 128×64×64 a step
