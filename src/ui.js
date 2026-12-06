@@ -27,7 +27,7 @@ const RATES = [[1, '1×'], [1 / 4, '¼×'], [1 / 16, '1⁄16×']];
 
 export function makeUi(canvas, query) {
   const view = { mode: 0, cut: 0, paused: false, range: 1, rate: 1 };
-  const stat = $('stat'), info = $('info'), rows = $('rows'), tip = $('tip'), legend = $('legend');
+  const stat = $('stat'), info = $('info'), rows = $('rows'), tip = $('tip'), legend = $('legend'), log = $('log');
   const mode = $('mode'), cut = $('cut'), pause = $('pause'), step = $('step'), rate = $('rate');
   let once = false, last = null, shownRange = 0, shownMode = -1, rateNo = 0;
   // The end of each mode's scale, and what it was measured for.
@@ -134,13 +134,19 @@ export function makeUi(canvas, query) {
         ['display', `${r.hz} Hz${r.every > 1 ? `, a frame every ${r.every} refreshes` : ''}`],
         ['cells', `${(g.nx * g.ny * g.nz).toLocaleString('en-US')} of ${num(g.dx * 1000)} mm`],
         ['picture', `${Math.round(r.scale * 100)}% of the screen's pixels each way`],
-        ['step', `${r.stepMs > 0 ? num(r.stepMs) + ' ms on the GPU' : 'not timed yet'}, ${r.steps} a frame`],
+        ['step', `${r.stepMs > 0 ? num(r.stepMs) + (r.timed ? ' ms on the GPU' : ' ms, from the frames\' times') : 'not timed yet'}, ${r.steps} a frame`],
         ['time step', `${num(dt * 1000)} ms, ${r.sim.dispatched || 1} transport ${r.sim.dispatched > 1 ? 'passes' : 'pass'}`],
         ['fastest face', `${num(fast)} m/s, ${num(fast * dt / g.dx)} cells a step`],
         ['ball', `${num(len(4))} m/s, ${num(len(8))} N from the water`],
         ['time', `${r.time.toFixed(1)} s simulated${view.rate < 1 ? `, at ${RATES[rateNo][1]} of the clock` : ''}`],
+        ['GPU', `${r.gpu}, ${r.timed ? 'with' : 'without'} timestamps`],
+        ['stalls', r.stalls.length ? `${r.stalls.length} in the last minute, the longest ${(Math.max(...r.stalls.map((v) => v[1])) / 1000).toFixed(1)} s` : 'none in the last minute'],
       ];
       rows.innerHTML = list.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+      // What the page did, newest first, with how long ago.
+      const ago = (t) => { const v = (r.now - t) / 1000; return v < 90 ? `${v.toFixed(0)} s` : `${(v / 60).toFixed(0)} min`; };
+      log.hidden = r.events.length === 0;
+      log.textContent = r.events.slice().reverse().map(([t, text]) => `${ago(t)} ago: ${text}`).join('\n');
     },
   };
 }

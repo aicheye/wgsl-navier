@@ -2797,7 +2797,7 @@ export class Fluid {
     if (still) f.reset();
     return f;
   }
-  destroy() { for (const r of this.resources) r.destroy(); }
+  destroy() { for (const r of this.resources) r.destroy(); this.bodyOut?.destroy(); }
 
   #module(code, label) {
     const module = this.device.createShaderModule({ code, label });
@@ -3273,12 +3273,23 @@ export class Fluid {
     this.opts.dt = dt;
     this.writeParams();
   }
-  // Latest body state and fastest velocity, one or two frames old.
+  // The bodies and the fastest face, read back into this.bodies and
+  // this.maxSpeed when the GPU has them, one or two frames old. One buffer is kept for the reading
+  // and mapped again each time: a reading is taken every frame, and a new
+  // buffer per reading was a new piece of shared memory per frame.
   readBodies() {
     if (this.reading) return;
     this.reading = true;
-    Promise.all([this.read(this.bodyBuf), this.read(this.fastBuf, Uint32Array, 4)]).then(([b, f]) => {
-      this.bodies.set(b); this.maxSpeed = f[0] / 1000; this.reading = false;
-    });
+    const n = this.bodyBuf.size;
+    const staging = this.bodyOut ??= this.device.createBuffer({ size: n + 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder();
+    enc.copyBufferToBuffer(this.bodyBuf, 0, staging, 0, n);
+    enc.copyBufferToBuffer(this.fastBuf, 0, staging, n, 4);
+    this.device.queue.submit([enc.finish()]);
+    staging.mapAsync(GPUMapMode.READ).then(() => {
+      const range = staging.getMappedRange();
+      this.bodies.set(new Float32Array(range, 0, n / 4)); this.maxSpeed = new Uint32Array(range, n, 1)[0] / 1000;
+      staging.unmap(); this.reading = false;
+    }, () => { /* the buffer was destroyed with the grid */ });
   }
 }

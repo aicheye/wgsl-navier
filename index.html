@@ -26,13 +26,17 @@
   [hidden] { display: none !important; }
   /* Nothing is shown before the first frame, and nothing with ?ui=0 or after H. */
   #top, #bar, #src { visibility: hidden; }
+  /* Until then: what the page is doing. */
+  #load { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); padding: 5px 9px; color: #c8d2de; }
+  body.ready #load, body.bare #load { display: none; }
   body.ready #top, body.ready #bar, body.ready #src { visibility: visible; }
   body.bare #top, body.bare #bar, body.bare #src { display: none; }
 
   /* Top left: one line that opens the readings. */
   #top { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); max-width: calc(100vw - 20px); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: none; }
   #top > * { pointer-events: auto; }
-  #info { padding: 8px 10px; max-width: min(340px, calc(100vw - 42px)); }
+  #info { padding: 8px 10px; max-width: min(340px, calc(100vw - 42px)); max-height: calc(100vh - 130px); max-height: calc(100dvh - 130px); overflow-y: auto; }
+  #log { white-space: pre-line; }
   #rows { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
   #rows dt { color: #9fb0c3; }
   #rows dd { margin: 0; }
@@ -61,11 +65,13 @@
 </head>
 <body>
 <canvas id="c"></canvas>
+<div id="load" class="plate">Compiling the shaders</div>
 <div id="top">
   <button id="stat" class="plate" aria-expanded="false" aria-controls="info" title="Readings"></button>
   <div id="tip" class="plate">Drag the ball or the lamp</div>
   <div id="info" class="plate" hidden>
     <dl id="rows"></dl>
+    <p id="log" hidden></p>
     <p>Drag the ball or the lamp. Drag elsewhere to turn the view, pinch or scroll to zoom.</p>
     <p id="keys">Keys: 1 to 5 view, C cut, T slow motion, Space pause, . step, H hide</p>
     <p><a href="https://github.com/aicheye/wgsl-navier" target="_blank" rel="noopener">Source and measurements on GitHub</a></p>

@@ -31,7 +31,8 @@ view (7.0 mrad per pixel at 900 pixels) and Babylon.js 1 mrad per pixel.
 
 The page shows one line, the frame rate and the grid. Pressing it opens the
 readings: cells and cell size, GPU time of a step, time step, fastest face,
-the ball's speed and the water's force on it. The control at the bottom left
+the ball's speed and the water's force on it, the GPU, stalls, and what the
+page last did (changes of grid and resolution with their reasons). The control at the bottom left
 picks what is drawn (keys 1 to 5):
 
 - **Photo**: the rendered tank.
@@ -619,6 +620,49 @@ another (four round trips) and are now fetched together. It reads the GPU time o
 its own steps and drawing from timestamp queries while it runs. The loop is
 paced by the display and draws a frame every m-th refresh, where m is the
 smallest number for which the steps fit in 80% of the frame.
+
+### Devices without GPU timestamps
+
+Without timestamp queries the display-paced loop had no step time. It ran
+two steps a frame at 60 Hz however long they took, lowered the resolution by
+a tenth a second until it was at its lowest, and only then left the grid,
+and it did not keep the grid it ended on for the next visit: each visit
+began again on 128×64×64.
+
+The loop now times its steps there too. The browser reports when the work
+of a frame is done; the GPU had that frame from the time it was sent, or
+from the end of the frame before it if that is later. The loop draws 8
+frames with the fewest steps a frame may have and 8 with one more, and the
+step time is the difference between the two in that time (the median of
+each stretch without its first three frames). The drawing and the delay of
+the report are in both and leave the difference. The result is at most the
+loop's own time per step in either stretch. Three readings are taken after
+a change of grid and every 10 s, and at once when the loop is behind the
+display. With the step time the rules of the timed loop apply: the number
+of steps per frame, the frame rate, leaving a grid at once when a step
+takes 1.5 times the longest frame allowed, and the grid kept for the next
+visit. Where the steps alone take 80% of the frame, the resolution goes to
+its lowest at once. Before the first reading a loop that is behind takes
+the fewest steps.
+
+`node tools/phone.mjs`, on 64×32×32 in headless Chromium at 60 Hz:
+
+- The step time read this way is 3.3 ms where the timestamps give 3.0 ms.
+- With every step run 20 times and no timestamps, the page takes one step
+  a frame from the start, reads a step of 22 to 23 ms within 6 s, and is at
+  35% resolution at 8.4 s, showing 30 to 44 frames a second. (It was on its
+  smallest grid, so the change of grid itself was not part of this run.)
+- A browser can take the GPU device away. The page then starts again when
+  it is next visible. Reported lost three times within a minute, it started
+  again twice and then showed a message.
+
+The readings panel lists the GPU, whether it has timestamps, the stalls of
+the last minute (frames that came 0.25 s or more after the one before) and
+the last eight things the page did: changes of grid with the measured
+reason, changes of resolution and of the frame rate, and stalls.
+
+The solver's reading of the ball each frame uses one buffer that is mapped
+again, where it made two buffers and two submissions a frame.
 
 A browser's frame callbacks keep their rhythm when the GPU finishes frames
 late, so a frame rate counted from them reads 60 while frames reach the
@@ -1411,9 +1455,13 @@ Measured and not taken:
   the resolution for that.
 - Firefox was tested on a compositor without a screen, not on a physical
   display. A page opened in a background tab starts when it is shown.
-- Without GPU timestamps the display-paced loop cannot time its steps. It
-  then only lowers the frame rate (m) or the grid when refreshes are missed.
-  This path was tested only with `?notime` in Chromium.
-- The phone was not tested on this version.
+- Without GPU timestamps the display-paced loop times its steps from the
+  times at which the browser reports frames as done (see "Devices without
+  GPU timestamps"). This path was tested only with `?notime` in headless
+  Chromium on a Radeon 760M, on 64×32×32, with a slow device imitated by
+  running every step 20 times. It was not run on a phone: which phones have
+  timestamps, how promptly their browsers report finished work, and how long
+  they take to compile a grid's shaders are not known here. The readings
+  panel shows what the page measured and did on the device.
 - `src/waves` and `tools/waves` hold an earlier spectral wave solver that the
   page no longer uses.

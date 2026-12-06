@@ -17,6 +17,10 @@ if (!navigator.gpu) {
 }
 const marks = [['script', Math.round(performance.now())]];
 const mark = (name) => marks.push([name, Math.round(performance.now())]);
+// What the page did and what happened to it, for the readings: [ms, text],
+// the last 8.
+const events = [];
+const note = (text) => { events.push([performance.now(), text]); if (events.length > 8) events.shift(); };
 const adapter = await (window.gpuAdapter || navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }));
 if (!adapter) fail('WebGPU is available but no graphics adapter was found.');
 // GPU timestamps give the time of a step directly. Without them it is taken
@@ -24,6 +28,28 @@ if (!adapter) fail('WebGPU is available but no graphics adapter was found.');
 const canTime = adapter.features.has('timestamp-query') && !query.has('notime');
 const device = await adapter.requestDevice({ requiredFeatures: canTime ? ['timestamp-query'] : [] });
 device.addEventListener('uncapturederror', (e) => console.error('GPU error:', e.error.message));
+// A browser can take the GPU device away (the GPU process restarted, the
+// page was in the background, memory ran out). Nothing is drawn after that,
+// so the page starts again, when it is next visible. Three losses within a
+// minute stop that with a message.
+let lost = false;
+const onLost = (info) => {
+  if (lost || info.reason === 'destroyed') return;
+  lost = true;
+  const KEY = 'navier-lost', now = Date.now();
+  let times = [];
+  try { times = JSON.parse(sessionStorage.getItem(KEY) || '[]').filter((t) => now - t < 60e3); } catch { /* storage is off */ }
+  if (times.length >= 2) {
+    try { sessionStorage.removeItem(KEY); } catch { /* storage is off */ }
+    msg.style.display = 'flex'; msg.textContent = 'The browser took the graphics device away three times in a minute. Reload the page to try again.';
+    return;
+  }
+  try { sessionStorage.setItem(KEY, JSON.stringify([...times, now])); } catch { /* storage is off */ }
+  if (document.hidden) document.addEventListener('visibilitychange', () => location.reload(), { once: true });
+  else location.reload();
+};
+device.lost.then(onLost);
+const gpu = [adapter.info?.vendor, adapter.info?.architecture || adapter.info?.device].filter(Boolean).join(' ') || 'unknown';
 const context = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
 context.configure({ device, format, alphaMode: 'opaque' });
@@ -260,8 +286,14 @@ const readTimer = (encoder, t, then) => {
   }));
 };
 const stepTiming = (t) => ({ timestampWrites: { querySet: t.set, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } });
-// steps: simulation steps to take before drawing.
-function frame(steps = nSteps) {
+// Without GPU timestamps: how long the GPU had a frame, from the times at
+// which the browser reports submitted work as done. The GPU has a frame from
+// the time it is sent, or from the end of the frame before it if that is
+// later.
+let doneAt = 0;
+// steps: simulation steps to take before drawing. served(ms), if given,
+// gets the time the GPU had the frame.
+function frame(steps = nSteps, served = null) {
   resize();
   const encoder = device.createCommandEncoder();
   const tm = timer && timers.find((t) => !t.busy);
@@ -310,6 +342,10 @@ function frame(steps = nSteps) {
     });
   }
   device.queue.submit([encoder.finish()]);
+  if (served) {
+    const sent = performance.now();
+    device.queue.onSubmittedWorkDone().then(() => { const done = performance.now(); served(done - Math.max(sent, doneAt)); doneAt = done; });
+  }
   sim.readBodies();
 }
 
@@ -349,7 +385,7 @@ function frame(steps = nSteps) {
 const SETTLE_MS = 250, DOWN_MS = 5000, DAY_MS = 86400e3, FLOOR_FPS = 45, MIN_SCALE = 0.35;
 const ctl = {
   samples: [], draws: [], drawFull: 0, drawFixed: 0, drawPixels: 0, since: performance.now(), busy: false, next: null, trial: null, from: null, changes: 0, capped: true, late: false,
-  m: 1, wantM: 0, slow: false, zeros: [], tooks: [], works: [], gaps: [], ended: null, why: [],
+  m: 1, wantM: 0, slow: false, zeros: [], tooks: [], works: [], gaps: [], ended: null, why: [], stalls: [],
   ratio: Array.isArray(saved.ratio) ? saved.ratio.slice(0, ORDER.length - 1) : [],
   best: saved.best && typeof saved.best === 'object' ? saved.best : {},   // grid -> [step ms, when]
 };
@@ -386,7 +422,7 @@ function reading(ms) {
     let j = k - 1;
     while (j > 0 && stepMs / GROW(j, k) > 0.8 * longest) j--;
     ctl.best[k] = [1e6, Date.now()];
-    change(j); return;
+    change(j, `a step takes ${stepMs.toFixed(0)} ms`); return;
   }
   if (ctl.capped) {
     let m = 1;
@@ -399,16 +435,17 @@ function reading(ms) {
     let go;
     if (ctl.capped) go = dwelt && ctl.m === 1 && !ctl.late && fits(stepMs * cellsOf(k + 1) / cellsOf(k));
     else go = fits(stepMs * (ctl.ratio[k] ? 1.1 * ctl.ratio[k] : GROW(k, k + 1)));
-    if (go) { change(k + 1); return; }
+    if (go) { change(k + 1, `a step takes ${stepMs.toFixed(1)} ms`); return; }
   }
   if (saved.k !== k || saved.hz !== hz) remember();
 }
 // Build grid j beside the running one. A larger grid is timed first where
 // the GPU has timestamps. The loop moves the state over at the start of a
 // frame.
-async function change(j) {
+async function change(j, why = 'asked') {
   ctl.busy = true;
   mark('wanted ' + ORDER[j]);
+  note(`${QUALITY_GRIDS[ORDER[cur.k]].nx} to ${QUALITY_GRIDS[ORDER[j]].nx} cells: ${why}`);
   const from = cur;
   const next = await build(j, false, true);
   await next.sim.prepareAdopt(from.sim);
@@ -422,6 +459,7 @@ function tried(ms) {
   const t = median(trial.samples.slice(1));
   ctl.trial = null;
   ctl.ratio[cur.k] = t / stepMs;
+  if (t > budget()) note(`${QUALITY_GRIDS[ORDER[trial.next.k]].nx} cells not taken: a step takes ${t.toFixed(1)} ms`);
   mark(`tried ${ORDER[trial.next.k]} ${t.toFixed(2)}`);
   if (t <= budget()) { ctl.next = trial.next; return; }
   ctl.best[trial.next.k] = [t, Date.now()];
@@ -445,7 +483,7 @@ function swap() {
 }
 
 const app = {
-  device, camera, lamp, state, frame, viewFor, ctl, marks, change, ui, setScale: (v) => { scale = v; },
+  device, camera, lamp, state, frame, viewFor, ctl, marks, events, change, ui, onLost, timed: !!canTime, setScale: (v) => { scale = v; },
   get sim() { return sim; }, get renderer() { return renderer; }, get quality() { return ORDER[cur.k]; },
   get hz() { return hz; }, get nSteps() { return nSteps; }, get stepMs() { return stepMs; },
 };
@@ -462,6 +500,7 @@ window.app = app;
 if (!query.has('manual')) {
   let last = performance.now(), ema = 1000 / hz, shown = 0, ceiling = 1, ceilingUntil = 0, lastProbe = 0, lastDrop = 0, frames = 0, changes = 0, hold = 0, slowFor = 0;
   const fixedScale = query.has('scale'), fixedSteps = query.has('n');
+  const REASONS = { fit: 'what the GPU has time for', over: 'the GPU needs more than a frame', uneven: 'uneven frames', dropped: 'dropped frames', slow: 'the loop is behind', up: 'the GPU has time to spare' };
   const isCapped = () => !query.has('free');
   // Step time without GPU timestamps, in the free loop: the loop takes two
   // steps of half the length per frame for 12 frames, and the step time is
@@ -492,8 +531,46 @@ if (!query.has('manual')) {
     if (--probe.left <= 0 && hzKnown) { probe.left = 3; probe.at = now + 10000; }
     return 1;
   };
+  // Step time without GPU timestamps, in the display-paced loop: 8 frames
+  // with the fewest steps a frame may have (lo) and 8 with one more, each
+  // step of the length that keeps simulated time. The step time is the
+  // difference between the two stretches in the time the GPU had a frame
+  // (see frame), the median of each stretch without its first three frames:
+  // the drawing and the delay of the browser's report are in both and leave
+  // the difference. It is at most the loop's own time per step in either
+  // stretch, which holds whatever the browser reports. Readings come three
+  // in a row after a change of grid and every 10 s, and at once when the
+  // loop falls behind the display, as in the free loop.
+  const LEN = 8, SKIP = 3;
+  const paced = { phase: 0, n: 0, a: [], b: [], ta: 0, tb: 0, left: 3, at: 0, run: 0, lo: 1, tag: null };
+  const pacedSteps = (now, ms, lagging) => {
+    paced.tag = null;
+    if (timer || fixedSteps) return nSteps;
+    if (paced.phase === 0) {
+      if (lagging && now > paced.at - 8000) paced.at = Math.min(paced.at, now);
+      if (now < paced.at || now - ctl.since < SETTLE_MS || ctl.busy) return nSteps;
+      paced.phase = 1; paced.n = 0; paced.a = []; paced.b = []; paced.ta = paced.tb = 0; paced.run++; paced.lo = nMin();
+    }
+    if (paced.phase < 3) {
+      const second = paced.phase === 2, n = ++paced.n;
+      if (n > SKIP) { if (second) paced.tb += ms / (LEN - SKIP); else paced.ta += ms / (LEN - SKIP); }
+      paced.tag = { run: paced.run, into: second ? paced.b : paced.a, use: n > SKIP };
+      if (n >= LEN) { paced.phase++; paced.n = 0; }
+      return paced.lo + (second ? 1 : 0);
+    }
+    // The times of the last frames are still on their way.
+    const need = LEN - SKIP;
+    if ((paced.a.length >= need && paced.b.length >= need) || ++paced.n > 30) {
+      if (paced.a.length >= 3 && paced.b.length >= 3) reading(Math.min(median(paced.b) - median(paced.a), paced.ta / paced.lo, paced.tb / (paced.lo + 1)));
+      paced.phase = 0;
+      if (--paced.left <= 0) { paced.left = 3; paced.at = now + 10000; }
+    }
+    return nSteps;
+  };
+  const servedFor = (tag) => (tag ? (ms) => { if (tag.use && tag.run === paced.run) tag.into.push(ms); } : () => {});
   const tick = (now, capped) => {
-    if (!started) { mark('first frame sent'); device.queue.onSubmittedWorkDone().then(() => mark('first frame done')); }
+    const first = !started;
+    if (first) { mark('first frame sent'); device.queue.onSubmittedWorkDone().then(() => mark('first frame done')); }
     started = true;
     if (ctl.next) swap();
     if (!capped) ctl.m = 1;
@@ -501,12 +578,15 @@ if (!query.has('manual')) {
     // resolution has fallen to half and refreshes are still missed.
     if (capped && !timer && !ctl.wantM && ctl.m < mMax() && scale <= 0.5 && ema > 1.1 * ctl.m * 1000 / hz && now > hold) ctl.wantM = ctl.m + 1;
     if (ctl.wantM) {
-      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; ctl.tooks.length = ctl.works.length = ctl.gaps.length = 0; }
+      if (capped && ctl.wantM !== ctl.m) { ctl.m = Math.min(mMax(), ctl.wantM); note(`a frame every ${ctl.m} refresh${ctl.m > 1 ? 'es' : ''}`); ctl.fullScale = true; ema = ctl.m * 1000 / hz; hold = now + 2000; ctl.tooks.length = ctl.works.length = ctl.gaps.length = 0; }
       ctl.wantM = 0;
     }
     // interval: the time a frame is meant to take.
     const interval = ctl.m * 1000 / hz;
     const ms = now - last; last = now;
+    // A frame that came a quarter of a second or more after the one before.
+    if (!first && frames > 30 && ms >= 250) { ctl.stalls.push([now, ms]); note(`stall of ${(ms / 1000).toFixed(1)} s${ctl.busy ? ' while a grid was built' : ''}`); }
+    while (ctl.stalls.length && now - ctl.stalls[0][0] > 60e3) ctl.stalls.shift();
     ema += (Math.min(ms, 100) - ema) * 0.05;
     ctl.worst = Math.max(ctl.worst || 0, ms);
     // The browser's frame callbacks keep their rhythm when the GPU finishes
@@ -543,21 +623,24 @@ if (!query.has('manual')) {
     // frames alone do not send the page to a smaller grid.
     ctl.slow = scale <= MIN_SCALE && (capped ? ctl.m >= mMax() && behind > 1.1 * interval : ema > 1000 / FLOOR_FPS);
     slowFor = ctl.slow && now - ctl.since > DOWN_MS ? slowFor + ms : 0;
-    if (slowFor > 2000 && !fixed && !ctl.busy && cur.k > 0) { slowFor = 0; ctl.best[cur.k] = [1e6, Date.now()]; change(cur.k - 1); }
+    if (slowFor > 2000 && !fixed && !ctl.busy && cur.k > 0) { slowFor = 0; ctl.best[cur.k] = [1e6, Date.now()]; change(cur.k - 1, `${(1000 / behind).toFixed(0)} frames a second at the lowest resolution`); }
     if (ctl.fullScale) { ctl.fullScale = false; if (!fixedScale) { scale = 1; ceiling = 1; ceilingUntil = 0; } }
     if (capped && !fixedSteps) {
       nSteps = Math.max(nMin(), Math.round(120 * ctl.m / hz));
       while (nSteps > nMin() && nSteps * stepMs > 0.55 * interval) nSteps--;
+      // Before any step has been timed, a loop that is behind takes the
+      // fewest steps.
+      if (!(stepMs > 0) && behind > 1.1 * interval) nSteps = nMin();
     }
     // Paused: the picture is still drawn, and Step takes one step of the
     // length of the last one.
     const paused = ui.view.paused;
-    const steps = paused ? (ui.takeStep() ? 1 : 0) : capped ? nSteps : probeSteps(now, ms);
+    const steps = paused ? (ui.takeStep() ? 1 : 0) : capped ? pacedSteps(now, ms, behind > 1.1 * interval) : probeSteps(now, ms);
     // Below 30 loops a second the simulation runs slower than real time. In
     // slow motion a step is that share of the time between frames.
     if (!paused) sim.setDt(ui.view.rate * Math.min(1 / 30, Math.max(1 / 2000, ema / 1000 / steps)));
     ui.frame(sim, renderer);
-    frame(steps);
+    frame(steps, capped && !timer ? servedFor(paused ? null : paced.tag) : null);
     // Resolution follows the loop time: it drops when the loop cannot keep up
     // with the display. A scale that failed is not tried again for 20
     // seconds. The resolution is left alone for DOWN_MS after the start and
@@ -565,8 +648,8 @@ if (!query.has('manual')) {
     // and while a second grid is being timed or the step time is being
     // probed, and for a second after either. The loop time of the first 30
     // frames includes pipeline compilation and is not used.
-    if (changes !== ctl.changes) { changes = ctl.changes; probe.left = 3; probe.at = 0; }
-    if (ctl.trial || probe.phase) hold = Math.max(hold, now + 1000);
+    if (changes !== ctl.changes) { changes = ctl.changes; probe.left = 3; probe.at = 0; paced.left = 3; paced.at = 0; paced.phase = 0; paced.run++; }
+    if (ctl.trial || probe.phase || paced.phase) hold = Math.max(hold, now + 1000);
     hold = Math.max(hold, ctl.since + DOWN_MS);
     // The frames of that time are not counted afterwards either.
     if (now <= hold) ctl.tooks.length = ctl.works.length = ctl.gaps.length = 0;
@@ -594,12 +677,18 @@ if (!query.has('manual')) {
           const fit = Math.sqrt(Math.max(scale * scale + (0.9 * interval - need) / ctl.drawPixels, 0));
           // The frames of the SETTLE_MS after a change are not counted: the
           // new drawing target is made in them.
-          const cap = now < ceilingUntil ? ceiling : 1, reset = (why) => { hold = now + SETTLE_MS; ctl.why.push(why + Math.round(scale * 100)); if (ctl.why.length > 12) ctl.why.shift(); };
+          const cap = now < ceilingUntil ? ceiling : 1, reset = (why) => { hold = now + SETTLE_MS; ctl.why.push(why + Math.round(scale * 100)); if (ctl.why.length > 12) ctl.why.shift(); note(`resolution ${Math.round(scale * 100)}%: ${REASONS[why]}`); };
           if (fit * 1.06 <= scale && scale > MIN_SCALE) { scale = Math.max(MIN_SCALE, fit); ema = interval; reset('fit'); lastProbe = lastDrop = now; }
           else if ((late || slowLoop) && scale > MIN_SCALE && now - lastDrop > 1000) { ceiling = scale * 0.95; ceilingUntil = now + 20000; scale = Math.max(MIN_SCALE, scale * 0.9); ema = interval; reset(need > interval ? 'over' : late ? 'uneven' : dropping ? 'dropped' : 'slow'); lastProbe = lastDrop = now; }
           else if (!late && !slowLoop && Math.min(cap, fit) >= 1.06 * scale && now - lastProbe > 2500) { scale = Math.min(cap, fit); reset('up'); lastProbe = now; }
         }
-      } else if (ema > (capped ? 1.1 : 1.17) * interval && scale > MIN_SCALE && now - lastDrop > 1000) { ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = Math.max(MIN_SCALE, scale * 0.9); ema = interval; lastProbe = lastDrop = now; }
+      } else if (ema > (capped ? 1.1 : 1.17) * interval && scale > MIN_SCALE && now - lastDrop > 1000) {
+        // Where the steps alone take 80% of the frame, no resolution but the
+        // lowest can make the frame fit, and the resolution goes there at once.
+        const stepsAlone = capped && stepMs > 0 && nMin() * stepMs > 0.8 * interval;
+        ceiling = scale * 0.9; ceilingUntil = now + 20000; scale = stepsAlone ? MIN_SCALE : Math.max(MIN_SCALE, scale * 0.9); ema = interval; lastProbe = lastDrop = now;
+        note(`resolution ${Math.round(scale * 100)}%: the loop is behind`);
+      }
       else if (ema < (capped ? 1.055 : 0.9) * interval && now - lastProbe > 2500 && scale < 1) {
         const cap = now < ceilingUntil ? ceiling : 1;
         scale = Math.min(cap, scale * 1.06); lastProbe = now;
@@ -610,7 +699,7 @@ if (!query.has('manual')) {
       // The frame rate that nine in ten frames keep: of the loop, of the
       // GPU's ends of frames, and of their gaps in whole refreshes.
       ctl.gap90 = gap90; ctl.cadence = cadence; ctl.need = need;
-      ui.show({ sim, fps: 1000 / Math.max(behind, gap90), hz, every: ctl.m, scale, stepMs, steps: nSteps, time: state.time });
+      ui.show({ sim, fps: 1000 / Math.max(behind, gap90), hz, every: ctl.m, scale, stepMs, steps: nSteps, time: state.time, now, gpu, timed: !!timer, events, stalls: ctl.stalls });
     }
   };
   // A message is delivered as its own task, so input is handled between loops.
@@ -624,6 +713,7 @@ if (!query.has('manual')) {
   const depth = Number(query.get('depth')) || 2, queued = [];
   (async () => {
     for (;;) {
+      if (lost) return;
       while (document.hidden) { await shownAgain(); last = performance.now(); }
       app.capped = isCapped();
       if (app.capped) {
