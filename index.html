@@ -11,26 +11,83 @@
 <link rel="modulepreload" href="./src/render.js">
 <link rel="modulepreload" href="./src/shaders.js">
 <link rel="modulepreload" href="./src/camera.js">
+<link rel="modulepreload" href="./src/ui.js">
 <script>window.gpuAdapter = navigator.gpu && navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });</script>
 <style>
   html, body { margin: 0; height: 100%; background: #05070b; overflow: hidden; }
-  body { font: 13px/1.4 system-ui, sans-serif; color: #dfe6ee; -webkit-user-select: none; user-select: none; }
+  body { font: 12px/1.35 system-ui, sans-serif; color: #f2f5f8; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
   canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
   /* Pale text on a dark plate: readable over the bright room and over the water alike. */
-  #hud { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); max-width: calc(100vw - 20px); box-sizing: border-box;
-         padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 18, 0.72); color: #f2f5f8; pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre-wrap; }
-  #hud:empty { display: none; }
-  /* The link to the source, in the corner the HUD does not use. */
-  #src { position: fixed; right: max(10px, env(safe-area-inset-right)); bottom: max(10px, env(safe-area-inset-bottom)); padding: 6px 10px; border-radius: 8px;
-         background: rgba(8, 12, 18, 0.72); color: #f2f5f8; text-decoration: none; }
-  #src:hover, #src:focus-visible { background: rgba(8, 12, 18, 0.92); text-decoration: underline; }
+  .plate { background: rgba(8, 12, 18, 0.74); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; color: inherit; font: inherit; font-variant-numeric: tabular-nums; }
+  button.plate, select.plate, a.plate { margin: 0; padding: 5px 9px; cursor: pointer; text-decoration: none; -webkit-appearance: none; appearance: none; color-scheme: dark; }
+  button.plate:hover, select.plate:hover, a.plate:hover { background: rgba(8, 12, 18, 0.92); }
+  .plate:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 1px; }
+  button[aria-pressed="true"] { border-color: #8ab4f8; }
+  [hidden] { display: none !important; }
+  /* Nothing is shown before the first frame, and nothing with ?ui=0 or after H. */
+  #top, #bar, #src { visibility: hidden; }
+  body.ready #top, body.ready #bar, body.ready #src { visibility: visible; }
+  body.bare #top, body.bare #bar, body.bare #src { display: none; }
+
+  /* Top left: one line that opens the readings. */
+  #top { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); max-width: calc(100vw - 20px); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: none; }
+  #top > * { pointer-events: auto; }
+  #info { padding: 8px 10px; max-width: min(340px, calc(100vw - 42px)); }
+  #rows { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
+  #rows dt { color: #9fb0c3; }
+  #rows dd { margin: 0; }
+  #info p { margin: 8px 0 0; color: #9fb0c3; }
+  #info a { color: #c9dcff; }
+  #tip { padding: 4px 9px; color: #c8d2de; pointer-events: none; }
+  @media (hover: none) { #keys { display: none; } }
+
+  /* Bottom left: what is drawn, and the scale of the field. */
+  #bar { position: fixed; left: max(10px, env(safe-area-inset-left)); bottom: max(10px, env(safe-area-inset-bottom)); max-width: calc(100vw - 20px); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+  #ctl { display: flex; flex-wrap: wrap; gap: 6px; }
+  select.plate { padding-right: 24px; background-image: linear-gradient(45deg, transparent 50%, #c8d2de 50%), linear-gradient(135deg, #c8d2de 50%, transparent 50%); background-position: calc(100% - 13px) 55%, calc(100% - 9px) 55%; background-size: 4px 4px; background-repeat: no-repeat; }
+  #legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 9px; pointer-events: none; }
+  #legend i { width: 96px; height: 8px; border-radius: 2px; }
+  #legend b { width: 9px; height: 9px; border-radius: 2px; }
+  #legend b + span { margin-right: 6px; }
+  #legend em { font-style: normal; color: #9fb0c3; }
+  /* A finger needs more to press than a pointer. */
+  @media (pointer: coarse) { button.plate, select.plate { min-height: 36px; padding-left: 12px; } select.plate { padding-right: 28px; } button.plate { padding-right: 12px; } }
+
+  /* The link to the source: in the corner on a wide screen, in the readings on a narrow one. */
+  #src { position: fixed; right: max(10px, env(safe-area-inset-right)); bottom: max(10px, env(safe-area-inset-bottom)); color: #c8d2de; }
+  @media (max-width: 640px) { #src { display: none; } }
   #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 16px; background: rgba(5, 7, 11, 0.82); color: #f2f5f8; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hud"></div>
-<a id="src" href="https://github.com/aicheye/wgsl-navier" target="_blank" rel="noopener">Source on GitHub</a>
+<div id="top">
+  <button id="stat" class="plate" aria-expanded="false" aria-controls="info" title="Readings"></button>
+  <div id="tip" class="plate">Drag the ball or the lamp</div>
+  <div id="info" class="plate" hidden>
+    <dl id="rows"></dl>
+    <p>Drag the ball or the lamp. Drag elsewhere to turn the view, pinch or scroll to zoom.</p>
+    <p id="keys">Keys: 1 to 5 view, C cut, T slow motion, Space pause, . step, H hide</p>
+    <p><a href="https://github.com/aicheye/wgsl-navier" target="_blank" rel="noopener">Source and measurements on GitHub</a></p>
+  </div>
+</div>
+<div id="bar">
+  <div id="legend" class="plate" hidden></div>
+  <div id="ctl">
+    <select id="mode" class="plate" aria-label="What is drawn">
+      <option value="0">Photo</option>
+      <option value="1">Speed</option>
+      <option value="2">Pressure</option>
+      <option value="3">Vorticity</option>
+      <option value="4">Solver cells</option>
+    </select>
+    <button id="cut" class="plate" title="The plane of the cut through the ball" hidden></button>
+    <button id="rate" class="plate" aria-pressed="false" title="Slow motion"></button>
+    <button id="pause" class="plate" aria-pressed="false"></button>
+    <button id="step" class="plate" title="One time step" hidden>Step</button>
+  </div>
+</div>
+<a id="src" class="plate" href="https://github.com/aicheye/wgsl-navier" target="_blank" rel="noopener">Source</a>
 <div id="msg"></div>
 <script type="module" src="./src/main.js"></script>
 </body>

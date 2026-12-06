@@ -2,9 +2,9 @@
 import { Fluid, QUALITY_GRIDS } from './fluid.js';
 import { Renderer, RENDER_PRESETS } from './render.js';
 import { OrbitCamera, v3 } from './camera.js';
+import { makeUi } from './ui.js';
 
 const canvas = document.getElementById('c');
-const hud = document.getElementById('hud');
 const msg = document.getElementById('msg');
 const query = new URLSearchParams(location.search);
 const fail = (text) => { msg.style.display = 'flex'; msg.textContent = text; throw new Error(text); };
@@ -115,6 +115,7 @@ camera.yaw = 0.5; camera.pitch = 0.42; camera.dist = 2.15 * TS;
 const lamp = { pos: [LX * 0.62, 1.15 * TS, LZ * 0.35], intensity: 4.5 * TS * TS };
 
 let scale = Number(query.get('scale')) || 1;
+const ui = makeUi(canvas, query);
 const state = { grab: null, target: [0, 0, 0], time: 0, exposure: 0.32 };
 
 function resize() {
@@ -279,7 +280,7 @@ function frame(steps = nSteps) {
     }
   }
   const view = viewFor(canvas.width / canvas.height);
-  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: tm.set, first: 2, last: 3, scene: 4 } : null);
+  renderer.draw(encoder, view, lamp, context.getCurrentTexture().createView(), canvas.width, canvas.height, state.time, state.exposure, timed ? { querySet: tm.set, first: 2, last: 3, scene: 4 } : null, ui.cut(sim));
   if (timed) {
     const drawn = scale, sent = performance.now();
     readTimer(encoder, tm, ([step, draw, pixels], start, end) => {
@@ -444,7 +445,7 @@ function swap() {
 }
 
 const app = {
-  device, camera, lamp, state, frame, viewFor, ctl, marks, change, setScale: (v) => { scale = v; },
+  device, camera, lamp, state, frame, viewFor, ctl, marks, change, ui, setScale: (v) => { scale = v; },
   get sim() { return sim; }, get renderer() { return renderer; }, get quality() { return ORDER[cur.k]; },
   get hz() { return hz; }, get nSteps() { return nSteps; }, get stepMs() { return stepMs; },
 };
@@ -548,9 +549,14 @@ if (!query.has('manual')) {
       nSteps = Math.max(nMin(), Math.round(120 * ctl.m / hz));
       while (nSteps > nMin() && nSteps * stepMs > 0.55 * interval) nSteps--;
     }
-    const steps = capped ? nSteps : probeSteps(now, ms);
-    // Below 30 loops a second the simulation runs slower than real time.
-    sim.setDt(Math.min(1 / 30, Math.max(1 / 2000, ema / 1000 / steps)));
+    // Paused: the picture is still drawn, and Step takes one step of the
+    // length of the last one.
+    const paused = ui.view.paused;
+    const steps = paused ? (ui.takeStep() ? 1 : 0) : capped ? nSteps : probeSteps(now, ms);
+    // Below 30 loops a second the simulation runs slower than real time. In
+    // slow motion a step is that share of the time between frames.
+    if (!paused) sim.setDt(ui.view.rate * Math.min(1 / 30, Math.max(1 / 2000, ema / 1000 / steps)));
+    ui.frame(sim, renderer);
     frame(steps);
     // Resolution follows the loop time: it drops when the loop cannot keep up
     // with the display. A scale that failed is not tried again for 20
@@ -601,11 +607,10 @@ if (!query.has('manual')) {
     }
     if (now - shown > 400) {
       shown = now;
-      const g = sim.grid;
       // The frame rate that nine in ten frames keep: of the loop, of the
       // GPU's ends of frames, and of their gaps in whole refreshes.
       ctl.gap90 = gap90; ctl.cadence = cadence; ctl.need = need;
-      hud.textContent = `${(1000 / Math.max(behind, gap90)).toFixed(0)} fps   display ${hz} Hz   ${g.nx}×${g.ny}×${g.nz} cells   ${Math.round(scale * 100)}% resolution\ndrag the ball or the lamp, drag elsewhere to orbit`;
+      ui.show({ sim, fps: 1000 / Math.max(behind, gap90), hz, every: ctl.m, scale, stepMs, steps: nSteps, time: state.time });
     }
   };
   // A message is delivered as its own task, so input is handled between loops.

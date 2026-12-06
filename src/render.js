@@ -1,6 +1,6 @@
 // Draws a Fluid: coarse occupancy blocks, light rays from the lamp, the floor
 // irradiance they produce, the ray-marched view, and tone mapping.
-import { volumeWgsl, rangesWgsl, foldsWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
+import { volumeWgsl, rangesWgsl, foldsWgsl, photonWgsl, ballPhotonWgsl, causticWgsl, ballCausticWgsl, sceneWgsl, sliceWgsl, sliceScaleWgsl, SLICE_BINS, BLUR_WGSL, POST_WGSL, LAMP_POINT } from './shaders.js';
 
 export const RENDER_PRESETS = {
   low: { photons: [256, 128], caustic: [256, 128] },
@@ -73,7 +73,7 @@ export class Renderer {
     else made.push(...await Promise.all(keys.map(make)));
     return new Renderer(device, format, sim, opts, Object.fromEntries(keys.map((k, i) => [k, made[i]])));
   }
-  destroy() { this.gone = true; this.directPipe = null; for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
+  destroy() { this.gone = true; this.directPipe = null; this.slice = null; for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
 
   constructor(device, format, sim, opts = {}, pipes = null) {
     const o = this.opts = { ...DEFAULTS, ...opts };
@@ -116,12 +116,15 @@ export class Renderer {
     this.blurBuf = [0, 1].map(() => device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
     this.sceneBuf = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.postBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.sliceBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.histBuf = device.createBuffer({ size: 4 * SLICE_BINS, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     this.lin = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
 
     const bind = (pipeline, entries) => device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: entries.map((r, i) => ({ binding: i, resource: r instanceof GPUBuffer ? { buffer: r } : r })),
     });
+    this.bind = bind;
     const field = this.volTex.createView(), coarse = this.coarseTex.createView();
     this.volumePipe = pipes.volume;
     this.volumeGroup = bind(this.volumePipe, [sim.fieldBuf, field, this.coarseRaw.createView()]);
@@ -164,9 +167,30 @@ export class Renderer {
       if (this.gone) return;
       this.directGroup = bind(pipe, sceneViews); this.directPipe = pipe;
     }, (e) => console.error('[scene-direct]', e.message));
-    this.resources = [this.coarseRaw, this.coarseTex, this.volTex, this.photonBuf, this.foldArgs, this.foldList, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf,
+    this.resources = [this.coarseRaw, this.coarseTex, this.volTex, this.photonBuf, this.foldArgs, this.foldList, this.causticRaw, this.causticTmp, this.causticTex, ...this.blurBuf, this.sceneBuf, this.postBuf, this.sliceBuf, this.histBuf,
       this.ballPhotonBuf, this.ballDirBuf, this.boxBuf, this.ballRaw, this.ballTmp, this.ballTex, ...this.ballBlurBuf];
     this.hdr = null;
+  }
+
+  // The cut through the solver's fields (sliceWgsl) and the pass that
+  // measures its scale. The pipelines are compiled the first time a cut is
+  // asked for, and the cut is drawn once they are there.
+  cutPass() {
+    if (this.slice !== undefined) return this.slice;
+    this.slice = null;
+    const sim = this.sim, device = this.device;
+    const module = device.createShaderModule({ code: sliceWgsl(sim), label: 'slice' });
+    const blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } };
+    Promise.all([
+      device.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format: this.format, blend }] } }),
+      device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code: sliceScaleWgsl(sim), label: 'slice-scale' }), entryPoint: 'main' } }),
+    ]).then(([pipe, scalePipe]) => {
+      if (this.gone) return;
+      // The volume fraction is in one of two buffers, by turns.
+      const fields = (phi) => [this.sliceBuf, phi, ...sim.vel, sim.p, sim.kind];
+      this.slice = { pipe, scalePipe, groups: sim.phi.map((phi) => this.bind(pipe, fields(phi))), scaleGroups: sim.phi.map((phi) => this.bind(scalePipe, [...fields(phi), this.histBuf])) };
+    }, (e) => console.error('[slice]', e.message));
+    return null;
   }
 
   // HDR target of the given size in pixels.
@@ -185,7 +209,12 @@ export class Renderer {
   // view: from OrbitCamera.view(). lamp: { pos, intensity }. target: canvas view.
   // timing: { querySet, first, last } writes a GPU timestamp at the start of
   // the first pass and at the end of the last one.
-  draw(encoder, view, lamp, target, outW, outH, time = 0, exposure = 1, timing = null) {
+  // cut: { mode, axis, plane, range } draws a plane of the solver's cells over
+  // the picture (see sliceWgsl): mode 1 to 4, the axis the plane is normal
+  // to, where it lies along that axis in metres, and the value at the end of
+  // the scale. this.hist then holds, a few frames later, how the values of
+  // that cut are spread: { mode, axis, bins } (see sliceScaleWgsl).
+  draw(encoder, view, lamp, target, outW, outH, time = 0, exposure = 1, timing = null, cut = null) {
     const u = new Float32Array(24);
     const tanY = Math.tan(view.fovY / 2), tanX = tanY * view.aspect;
     u.set(view.camPos, 0); u[3] = time;
@@ -258,20 +287,45 @@ export class Renderer {
     // timing.scene: the start of the passes whose time goes with the number of pixels.
     const stamp = (first, last) => timing ? { timestampWrites: { querySet: timing.querySet, ...(first !== undefined ? { beginningOfPassWriteIndex: first } : {}), ...(last !== undefined ? { endOfPassWriteIndex: last } : {}) } } : {};
     const to = (v) => [{ view: v, loadOp: 'clear', clearValue: [0, 0, 0, 1], storeOp: 'store' }];
+    // The cut is the last pass when it is drawn, and the last timestamp is its end.
+    const slice = cut && cut.mode > 0 ? this.cutPass() : null, end = slice ? undefined : timing?.last;
     if (this.directPipe && this.hdr.width === outW && this.hdr.height === outH) {
-      const sp = encoder.beginRenderPass({ colorAttachments: to(target), ...stamp(timing?.scene, timing?.last) });
+      const sp = encoder.beginRenderPass({ colorAttachments: to(target), ...stamp(timing?.scene, end) });
       sp.setPipeline(this.directPipe); sp.setBindGroup(0, this.directGroup);
       sp.draw(3);
       sp.end();
-      return;
-    }
-    const sp = encoder.beginRenderPass({ colorAttachments: to(this.hdrView), ...(timing?.scene !== undefined ? stamp(timing.scene) : {}) });
-    sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup);
-    sp.draw(3);
-    sp.end();
+    } else {
+      const sp = encoder.beginRenderPass({ colorAttachments: to(this.hdrView), ...(timing?.scene !== undefined ? stamp(timing.scene) : {}) });
+      sp.setPipeline(this.scenePipe); sp.setBindGroup(0, this.sceneGroup);
+      sp.draw(3);
+      sp.end();
 
-    const pp = encoder.beginRenderPass({ colorAttachments: to(target), ...stamp(undefined, timing?.last) });
-    pp.setPipeline(this.postPipe); pp.setBindGroup(0, this.postGroup); pp.draw(3);
-    pp.end();
+      const pp = encoder.beginRenderPass({ colorAttachments: to(target), ...stamp(undefined, end) });
+      pp.setPipeline(this.postPipe); pp.setBindGroup(0, this.postGroup); pp.draw(3);
+      pp.end();
+    }
+    if (!slice) return;
+    const s = new Float32Array(20);
+    s.set(view.camPos, 0); s[3] = cut.mode;
+    s.set(view.right, 4); s[7] = tanX;
+    s.set(view.up, 8); s[11] = tanY;
+    s.set(view.fwd, 12); s[15] = cut.axis;
+    s[16] = outW; s[17] = outH; s[18] = cut.plane; s[19] = cut.range;
+    this.device.queue.writeBuffer(this.sliceBuf, 0, s);
+    // The spread of the cut's values, counted when the last count has been read.
+    if (cut.mode < 4 && !this.counting) {
+      this.counting = true;
+      this.device.queue.writeBuffer(this.histBuf, 0, new Uint32Array(SLICE_BINS));
+      const g = this.sim.grid, n = Math.ceil(Math.max(g.nx, g.ny, g.nz) / 8);
+      const hp = encoder.beginComputePass();
+      hp.setPipeline(slice.scalePipe); hp.setBindGroup(0, slice.scaleGroups[this.sim.phiCur]); hp.dispatchWorkgroups(n, n);
+      hp.end();
+      const { mode, axis } = cut;
+      // Read after this frame's commands have been submitted.
+      queueMicrotask(() => (this.gone ? Promise.reject() : this.sim.read(this.histBuf, Uint32Array)).then((bins) => { this.hist = { mode, axis, bins }; this.counting = false; }, () => { this.counting = false; }));
+    }
+    const cp2 = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }], ...stamp(undefined, timing?.last) });
+    cp2.setPipeline(slice.pipe); cp2.setBindGroup(0, slice.groups[this.sim.phiCur]); cp2.draw(3);
+    cp2.end();
   }
 }

@@ -1243,3 +1243,163 @@ fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
   return display(textureSampleLevel(hdr, lin, fc.xy / R.xy, 0.0).rgb, fc.xy);
 }
 ` + DISPLAY;
+
+// ---- a cut through the solver's fields ---------------------------------------
+// One plane of cells, drawn over the picture: the cells along the camera ray's
+// meeting with the plane, each in one colour, so the grid is what is seen.
+//   mode 1: speed, from the mean of a cell's opposite faces
+//   mode 2: pressure less the weight of the still water above the cell
+//   mode 3: the component of the vorticity normal to the plane, at the cell's
+//           lower edge, which is where the faces' differences lie
+//   mode 4: how the pressure solve treats the cell
+// Open air is held at atmospheric pressure and is not drawn. Colours are the
+// display's own values; nothing here is lit. The scale of modes 1 to 3 is
+// measured from the cut's own cells (sliceScaleWgsl).
+export const SLICE_STOPS = { low: [0.23, 0.30, 0.75], mid: [0.87, 0.87, 0.87], high: [0.71, 0.02, 0.15] };
+export const SLICE_KINDS = { water: [0.17, 0.42, 0.69], mixed: [0.22, 0.70, 0.67], air: [0.93, 0.54, 0.21], ball: [0.62, 0.66, 0.72] };
+// Viridis as a polynomial (coefficients for red, green, blue from the constant up).
+export const VIRIDIS = [
+  [0.2777273272234177, 0.005407344544966578, 0.3340998053353061],
+  [0.1050930431085774, 1.404613529898575, 1.384590162594685],
+  [-0.3308618287255563, 0.214847559468213, 0.09509516302823659],
+  [-4.634230498983486, -5.799100973351585, -19.33244095627987],
+  [6.228269936347081, 14.17993336680509, 56.69055260068105],
+  [4.776384997670288, -13.74514537774601, -65.35303263337234],
+  [-5.435455855934631, 4.645852612178535, 26.3124352495832],
+];
+// The lowest value of the scale's histogram for each mode (m/s, Pa, 1/s), and
+// its bins per factor of two.
+export const SLICE_FLOOR = [0, 1e-3, 1, 1e-2];
+export const SLICE_BINS = 64, SLICE_PER_OCTAVE = 4;
+const sliceHead = (sim) => {
+  const g = sim.grid, o = sim.opts, [lx, ly, lz] = sim.size, v3 = (a) => `vec3f(${a.map(fl).join(', ')})`;
+  return /* wgsl */ `
+const SIZE = ${v3([lx, ly, lz])};
+const DX = ${fl(g.dx)};
+const IDIMS = vec3i(${g.nx}, ${g.ny}, ${g.nz});
+const HX = ${g.nx / 2};
+const HALF = ${(g.nx * g.ny * g.nz) / 2};
+const DEPTH = ${fl(o.depth)};
+const RHO = ${fl(o.rhoW)};
+const GRAVITY = ${fl(o.g)};
+const TO_PA = ${fl(g.dx * 120)};   // the solver's unknown is pressure times (1/120 s) / dx
+struct View {
+  camPos: vec3f, mode: f32,
+  right: vec3f, tanX: f32,
+  up: vec3f, tanY: f32,
+  fwd: vec3f, axis: f32,
+  res: vec2f, plane: f32, range: f32,   // range: the value at the end of the scale, in the mode's unit
+};
+@group(0) @binding(0) var<uniform> U: View;
+@group(0) @binding(1) var<storage, read> phi: array<f32>;
+@group(0) @binding(2) var<storage, read> velX: array<f32>;
+@group(0) @binding(3) var<storage, read> velY: array<f32>;
+@group(0) @binding(4) var<storage, read> velZ: array<f32>;
+@group(0) @binding(5) var<storage, read> p: array<f32>;
+@group(0) @binding(6) var<storage, read> kind: array<u32>;
+fn inside(c: vec3i) -> bool { return all(c >= vec3i(0)) && all(c < IDIMS); }
+fn idx(c: vec3i) -> i32 { return c.x + ${g.nx} * (c.y + ${g.ny} * c.z); }
+fn sidx(c: vec3i) -> i32 { return ((c.x + c.y + c.z) & 1) * HALF + (c.x >> 1u) + HX * (c.y + ${g.ny} * c.z); }
+fn unit(d: i32) -> vec3i { var e = vec3i(0); e[d] = 1; return e; }
+fn kindOf(c: vec3i) -> u32 { return (kind[(c.x >> 3u) + ${g.nx / 8} * (c.y + ${g.ny} * c.z)] >> (4u * u32(c.x & 7))) & 3u; }
+// The velocity through the lower face of cell c along d. Beyond the grid:
+// other.
+fn face(d: i32, c: vec3i, other: f32) -> f32 {
+  if (!inside(c)) { return other; }
+  let i = idx(c);
+  if (d == 0) { return velX[i]; }
+  if (d == 1) { return velY[i]; }
+  return velZ[i];
+}
+// What modes 1 to 3 show in cell c, in m/s, Pa and 1/s, for a plane normal
+// to the axis a.
+fn value(c: vec3i, mode: i32, a: i32) -> f32 {
+  if (mode == 1) {
+    var u = vec3f(0.0);
+    for (var k = 0; k < 3; k++) { u[k] = 0.5 * (face(k, c, 0.0) + face(k, c + unit(k), 0.0)); }
+    return length(u);
+  }
+  if (mode == 2) {
+    let y = (f32(c.y) + 0.5) * DX;
+    return p[sidx(c)] * TO_PA - RHO * GRAVITY * max(DEPTH - y, 0.0);
+  }
+  // At a wall the velocity along it does not change across it.
+  let b = (a + 1) % 3; let e = (a + 2) % 3;
+  let ue = face(e, c, 0.0); let ub = face(b, c, 0.0);
+  return ((ue - face(e, c - unit(b), ue)) - (ub - face(b, c - unit(e), ub))) / DX;
+}
+`;
+};
+// The scale of a cut: how many of its cells of water hold each size of the
+// value shown, in bins of a quarter of a factor of two from SLICE_FLOOR up.
+// The page ends the scale where 98 in 100 of them lie below.
+export const sliceScaleWgsl = (sim) => sliceHead(sim) + /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> hist: array<atomic<u32>, ${SLICE_BINS}>;
+const FLOOR = array<f32, 4>(${SLICE_FLOOR.map(fl).join(', ')});
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let a = i32(U.axis); let b = (a + 1) % 3; let e = (a + 2) % 3; let mode = i32(U.mode);
+  var c = vec3i(0);
+  c[b] = i32(gid.x); c[e] = i32(gid.y);
+  c[a] = clamp(i32(floor(U.plane / DX)), 0, IDIMS[a] - 1);
+  if (!inside(c) || mode < 1 || mode > 3) { return; }
+  let kd = kindOf(c);
+  if (kd == 0u || kd == 3u || phi[idx(c)] < 0.5) { return; }
+  let v = abs(value(c, mode, a)) / FLOOR[mode];
+  let bin = clamp(i32(floor(${fl(SLICE_PER_OCTAVE)} * log2(max(v, 1.0)))), 0, ${SLICE_BINS - 1});
+  atomicAdd(&hist[bin], 1u);
+}
+`;
+export const sliceWgsl = (sim) => {
+  const v3 = (a) => `vec3f(${a.map(fl).join(', ')})`;
+  return sliceHead(sim) + /* wgsl */ `
+fn viridis(t: f32) -> vec3f {
+  return ${VIRIDIS.slice(0, -1).map((c) => `${v3(c)} + t * (`).join('')}${v3(VIRIDIS.at(-1))}${')'.repeat(VIRIDIS.length - 1)};
+}
+// t from -1 to 1.
+fn twoSided(t: f32) -> vec3f {
+  let s = clamp(t, -1.0, 1.0);
+  return mix(${v3(SLICE_STOPS.mid)}, select(${v3(SLICE_STOPS.low)}, ${v3(SLICE_STOPS.high)}, s > 0.0), abs(s));
+}
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
+  let uv = fc.xy / U.res * 2.0 - 1.0;
+  let d = normalize(U.fwd + U.right * (uv.x * U.tanX) - U.up * (uv.y * U.tanY));
+  let a = i32(U.axis); let b = (a + 1) % 3; let e = (a + 2) % 3;
+  if (abs(d[a]) < 1e-5) { discard; }
+  let t = (U.plane - U.camPos[a]) / d[a];
+  if (!(t > 0.0)) { discard; }
+  let x = U.camPos + t * d;
+  // The width of a pixel on the plane, in metres.
+  let px = t * 2.0 * U.tanY / U.res.y;
+  let edge = min(min(x[b], SIZE[b] - x[b]), min(x[e], SIZE[e] - x[e]));
+  if (edge < -px) { discard; }
+  // The outline of the plane.
+  if (edge < px) { return vec4f(1.0, 1.0, 1.0, 0.55); }
+  var c = vec3i(floor(x / DX));
+  c[a] = clamp(i32(floor(U.plane / DX)), 0, IDIMS[a] - 1);
+  c = clamp(c, vec3i(0), IDIMS - 1);
+  let kd = kindOf(c);
+  let mode = i32(U.mode);
+  var col = ${v3(SLICE_KINDS.ball)};
+  if (kd == 0u) { discard; }
+  if (kd != 3u) {
+    if (mode == 4) {
+      col = select(select(${v3(SLICE_KINDS.air)}, ${v3(SLICE_KINDS.mixed)}, phi[idx(c)] >= 0.5), ${v3(SLICE_KINDS.water)}, kd == 1u);
+    } else {
+      let v = value(c, mode, a) / U.range;
+      if (mode == 1) { col = viridis(clamp(v, 0.0, 1.0)); } else { col = twoSided(v); }
+    }
+  }
+  // The lines of the grid, where a cell is wide enough on the screen to show them.
+  let q = vec2f(x[b], x[e]) / DX; let r = min(fract(q), 1.0 - fract(q));
+  let cell = DX / px;
+  let line = (1.0 - smoothstep(0.5, 1.5, min(r.x, r.y) * cell)) * smoothstep(7.0, 14.0, cell);
+  return vec4f(col * (1.0 - 0.22 * line), 0.94);
+}
+`;
+};

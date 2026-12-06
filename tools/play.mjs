@@ -13,7 +13,7 @@ const ballXY = () => page.evaluate(() => {
   const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
   return [(0.5 + 0.5 * (m[0] * x + m[4] * y + m[8] * z + m[12]) / cw) * c.clientWidth, (0.5 - 0.5 * (m[1] * x + m[5] * y + m[9] * z + m[13]) / cw) * c.clientHeight, b[0], b[1], b[2]];
 });
-const hud = () => page.evaluate(() => document.getElementById('hud').textContent.split('\n')[0]);
+const hud = () => page.evaluate(() => document.getElementById('stat').textContent);
 let n = 0;
 const snap = async (label) => { await page.screenshot({ path: `tools/out/${name}-${String(n++).padStart(2, '0')}-${label}.png` }); };
 await sleep(2500);

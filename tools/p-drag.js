@@ -7,7 +7,7 @@
   const med = (a, q = 0.5) => { const s = [...a].sort((x, y) => x - y); return s.length ? +s[Math.floor(q * (s.length - 1))].toFixed(2) : null; };
   const read = () => {
     const c = app.ctl;
-    return { hud: document.getElementById('hud').textContent.split('\n')[0], hidden: document.hidden, m: c.m, stepMs: +app.stepMs.toFixed(2),
+    return { hud: document.getElementById('stat').textContent, hidden: document.hidden, m: c.m, stepMs: +app.stepMs.toFixed(2),
       drawFixed: +c.drawFixed.toFixed(2), drawPixels: +c.drawPixels.toFixed(2), work10: med(c.works, 0.1), work50: med(c.works), took50: med(c.tooks), why: c.why.slice(-4).join(' ') };
   };
   const out = { still: read() };

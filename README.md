@@ -27,6 +27,42 @@ the near corner of the tank moved 2.8 times as fast as the pointer on a
 window 1000 pixels tall. three.js and model-viewer turn 2π per height of the
 view (7.0 mrad per pixel at 900 pixels) and Babylon.js 1 mrad per pixel.
 
+### Views
+
+The page shows one line, the frame rate and the grid. Pressing it opens the
+readings: cells and cell size, GPU time of a step, time step, fastest face,
+the ball's speed and the water's force on it. The control at the bottom left
+picks what is drawn (keys 1 to 5):
+
+- **Photo**: the rendered tank.
+- **Speed, Pressure, Vorticity**: one plane of the solver's cells through the
+  ball's centre, drawn over the tank, a colour per cell. Speed is the mean of
+  a cell's opposite faces. Pressure is the solved pressure less
+  ρ g (depth − y), the weight of the water at rest. Vorticity is the
+  component normal to the plane, from the differences of the faces.
+- **Solver cells**: how the pressure solve treats each cell of the plane:
+  water, cells of the system that are mostly water, and the air it solves
+  (the band the fast water passes through). Air held at atmospheric pressure
+  is not drawn.
+
+`cut` (C) turns the plane between side, end and level. `1×` (T) runs time at
+1, 1/4 or 1/16 of the clock by shortening the step, with the same number of
+steps per frame. Pause (Space) stops the steps and Step (.) takes one. H or
+`?ui=0` hides the controls.
+
+The scale of a view ends where 98 in 100 of the plane's cells of water lie
+below, rounded up to 1, 2 or 5 times a power of ten. It is counted on the GPU
+every few frames. The scales do not go below 0.05 m/s, 10 Pa and 1 /s, so
+that water at rest is drawn without colour.
+
+Checked with `node tools/ui-check.mjs` on 64×32×32, with the ball held in the
+air and the water left for 20 s: the pressure view is below 4 Pa in 98 in 100
+cells of the plane at steps of 1/120, 1/480 and 1/1920 s, where ρ g depth is
+3525 Pa, and simulated time runs at 0.998, 0.2496 and 0.0624 of the clock at
+the three rates. The plane adds 0.2 ms of GPU time to the drawing on a
+1280 by 720 window and 0.06 ms on 390 by 844 (Radeon 760M, 64×32×32,
+`node tools/ui-shots.mjs`). It was not timed on the larger grids.
+
 URL options: `?q=low|medium|high|ultra` fixes the grid, `?hz=120` the refresh
 rate, `?scale=0.5` the render resolution and `?n=2` the steps per frame.
 `?free` runs the loop free of the display, `?depth=2` sets how many frames

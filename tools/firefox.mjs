@@ -69,7 +69,7 @@ if (flags.display) {
   }
 }
 await sleep(Number(flags.wait || 6000));
-const ev = await send('script.evaluate', { expression: `JSON.stringify({ gpu: !!navigator.gpu, app: !!window.app, quality: window.app && window.app.quality, nSteps: window.app && window.app.nSteps, stepMs: window.app && window.app.stepMs, hud: document.getElementById('hud').textContent, canvas: [document.getElementById('c').width, document.getElementById('c').height], dpr: devicePixelRatio, hz: window.app && window.app.hz, hidden: document.hidden, msg: document.getElementById('msg').textContent })`, target: { context }, awaitPromise: false });
+const ev = await send('script.evaluate', { expression: `JSON.stringify({ gpu: !!navigator.gpu, app: !!window.app, quality: window.app && window.app.quality, nSteps: window.app && window.app.nSteps, stepMs: window.app && window.app.stepMs, hud: document.getElementById('stat').textContent, canvas: [document.getElementById('c').width, document.getElementById('c').height], dpr: devicePixelRatio, hz: window.app && window.app.hz, hidden: document.hidden, msg: document.getElementById('msg').textContent })`, target: { context }, awaitPromise: false });
 console.log('page:', ev.result?.result?.value ?? JSON.stringify(ev));
 const info = await send('script.evaluate', { expression: `navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then((a) => JSON.stringify({ vendor: a.info.vendor, architecture: a.info.architecture, device: a.info.device, description: a.info.description, fallback: a.info.isFallbackAdapter }))`, target: { context }, awaitPromise: true });
 console.log('adapter:', info.result?.result?.value ?? JSON.stringify(info).slice(0, 300));
