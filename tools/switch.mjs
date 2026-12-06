@@ -12,7 +12,8 @@ await new Promise((r) => setTimeout(r, 1000));
 const before = await worst();
 await page.evaluate((k) => { window.app.change(k); }, ['low', 'medium', 'high', 'ultra'].indexOf(to));
 const during = [];
-for (let i = 0; i < 30; i++) { await new Promise((r) => setTimeout(r, 100)); during.push(`${(await page.evaluate(() => window.app.quality))[0]}${await worst()}`); }
+for (let i = 0; i < (Number(process.argv[4]) || 30); i++) { await new Promise((r) => setTimeout(r, 100)); during.push(`${(await page.evaluate(() => window.app.quality))[0]}${await worst()}`); }
 console.log(`${from} -> ${to}: longest frame in the second before ${before} ms; per 100 ms after asking:`, during.join(' '));
 console.log(await page.evaluate(() => window.app.marks.slice(-3).map((m) => m.join(' ')).join(', ') + ' | ' + document.getElementById('stat').textContent));
+console.log('noted:', await page.evaluate(() => window.app.events.map((e) => e[1]).join(' | ')));
 await close();

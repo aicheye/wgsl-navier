@@ -2783,12 +2783,22 @@ export class Fluid {
   // gentle: the pipelines are made one after another, so that a page that is
   // drawing meanwhile shares the browser's GPU process with one shader at a
   // time instead of with all of them.
+  // A browser that compiles a pipeline in the process that also runs the
+  // page's frames holds the frames up for that long, so gentle may be a
+  // function: it is awaited between two pipelines (the page passes one that
+  // waits for a frame to be drawn). f.built lists [label, ms] per pipeline
+  // of a gentle build.
   static async create(device, opts = {}, still = true, gentle = false) {
     const f = new Fluid(device, { ...opts, defer: true });
     f.pipes = new Map(); f.collecting = true;
     f.#build();
     const keys = [...f.pipes.keys()], made = [];
-    if (gentle) for (const make of f.pipes.values()) made.push(await make());
+    f.built = [];
+    if (gentle) for (const make of f.pipes.values()) {
+      const t = performance.now(), pipe = await make();
+      made.push(pipe); f.built.push([pipe.label, performance.now() - t]);
+      if (typeof gentle === 'function') await gentle();
+    }
     else made.push(...await Promise.all([...f.pipes.values()].map((make) => make())));
     keys.forEach((k, i) => f.pipes.set(k, made[i]));
     f.collecting = false;
@@ -2959,7 +2969,8 @@ export class Fluid {
     const b = new ArrayBuffer(64), f = new Float32Array(b), u = new Uint32Array(b);
     f[0] = o.dt; f[1] = o.g; f[2] = o.rhoW; f[3] = o.rhoA;
     f[4] = this.dispatched; f[5] = o.autoThinc ? 0 : o.thinc;
-    f[6] = 2.9 * g.dx * (o.autoThinc ? o.maxThinc : o.thinc) / o.dt;     // fastest speed the phi transport can follow
+    // opts.vmax replaces it, to measure what the cap holds back.
+    f[6] = o.vmax ?? 2.9 * g.dx * (o.autoThinc ? o.maxThinc : o.thinc) / o.dt;     // fastest speed the phi transport can follow
     u[7] = this.nBodies;
     f[8] = this.volTarget; f[9] = o.volGain; f[10] = DT_REF / o.dt; f[11] = 1 / o.rhoW;
     u[12] = Math.floor(this.volTarget * 64); u[13] = Math.round((this.volTarget * 64 - u[12]) * 65536);
@@ -3286,16 +3297,20 @@ export class Fluid {
   // this.maxSpeed when the GPU has them, one or two frames old. One buffer is kept for the reading
   // and mapped again each time: a reading is taken every frame, and a new
   // buffer per reading was a new piece of shared memory per frame.
-  readBodies() {
+  // encoder: the copies go into it, and the caller submits it before the
+  // next task; a frame is then one command buffer. Without one the copies
+  // are submitted here.
+  readBodies(encoder = null) {
     if (this.reading) return;
     this.reading = true;
     const n = this.bodyBuf.size;
     const staging = this.bodyOut ??= this.device.createBuffer({ size: n + 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-    const enc = this.device.createCommandEncoder();
+    const enc = encoder ?? this.device.createCommandEncoder();
     enc.copyBufferToBuffer(this.bodyBuf, 0, staging, 0, n);
     enc.copyBufferToBuffer(this.fastBuf, 0, staging, n, 4);
-    this.device.queue.submit([enc.finish()]);
-    staging.mapAsync(GPUMapMode.READ).then(() => {
+    if (!encoder) this.device.queue.submit([enc.finish()]);
+    // The buffer is mapped after the encoder has been submitted.
+    Promise.resolve().then(() => staging.mapAsync(GPUMapMode.READ)).then(() => {
       const range = staging.getMappedRange();
       this.bodies.set(new Float32Array(range, 0, n / 4)); this.maxSpeed = new Uint32Array(range, n, 1)[0] / 1000;
       staging.unmap(); this.reading = false;

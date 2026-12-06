@@ -344,7 +344,11 @@ not come from the equations.
   because the fastest face read back during it reaches 30 to 38 m/s for
   single steps and the limit is computed from twice that. At a fixed
   1/120 s the fastest face of the same drag stays below 5 m/s at every
-  sample, so the long steps make those faces; why is not known.
+  sample, so the long steps make those faces; why is not known. Without
+  the cap (`--SET={"vmax":1e9}`) the same drag at a fixed 1/30 s has faces
+  of 80 to 1200 m/s and 244 000 mixed cells, and at a fixed 1/60 s the
+  fastest face reaches 1e9 m/s within 3 s: at these steps the cap is what
+  keeps the velocities finite.
 - The line a parcel's velocity is read from has a limited slope: that of
   the two neighbours, at most twice the smaller of the two one-sided
   differences, and none at an extremum (monotonized central). The limiter
@@ -705,10 +709,41 @@ was run on the phone.
 The readings panel lists the GPU, whether it has timestamps, the stalls of
 the last minute (frames that came 0.25 s or more after the one before) and
 the last eight things the page did: changes of grid with the measured
-reason, changes of resolution and of the frame rate, and stalls.
+reason, the time a grid took to build with its slowest shader, changes of
+resolution and of the frame rate, and stalls. A stall is listed with what
+the page waited for: the GPU to finish the frame before, or the browser to
+ask for a frame. Time the page spent off the screen is listed as that and
+is not a stall; before, coming back from another app counted as one.
+"Copy readings" puts the readings, the browser's name and the last 30 of
+those lines on the clipboard.
 
-The solver's reading of the ball each frame uses one buffer that is mapped
-again, where it made two buffers and two submissions a frame.
+### One frame in flight, one command buffer a frame
+
+That phone still stopped for seconds after the changes above, at a step of
+5.1 ms on the GPU. Its readings showed stalls of 3.4 s and 11.5 s, which
+may include time off the screen. The cause on the phone is not established.
+WebKit bug 311598 reports that Safari on iOS stops for seconds ("the wait
+on the queue gets stuck, repeatedly timing out") with as few as two command
+buffers in flight, and its developers recommend one command buffer at a
+time. The page sent two a frame (the frame, and the reading of the ball and
+of the fastest face) and sent a frame at every refresh whether or not the
+GPU had finished the one before. Now:
+
+- A frame is one command buffer: the reading's two copies are in the
+  frame's encoder.
+- The display-paced loop sends a frame when the display asks for one and
+  the GPU has finished the last (`onSubmittedWorkDone`). A frame sent
+  behind an unfinished one is shown no sooner, and it adds its length to
+  the delay between the hand and the picture.
+- A grid built beside the running one compiles one shader, waits for a
+  frame to be drawn, and compiles the next.
+
+In headless Chromium on the low grid (`tools/phone.mjs`,
+`tools/switch.mjs low low`): 60 frames a second with and without
+timestamps, as before; on the imitated slow device 23 to 35 frames a second
+(28 to 41 before); the 73 shaders of a second grid take 1.4 s with no frame
+longer than 17 ms (0.2 s before, with Chromium's cache holding the same
+shaders). None of this was run in Safari.
 
 A browser's frame callbacks keep their rhythm when the GPU finishes frames
 late, so a frame rate counted from them reads 60 while frames reach the

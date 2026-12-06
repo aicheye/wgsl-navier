@@ -20,7 +20,7 @@ const mark = (name) => marks.push([name, Math.round(performance.now())]);
 // What the page did and what happened to it, for the readings: [ms, text],
 // the last 8.
 const events = [];
-const note = (text) => { events.push([performance.now(), text]); if (events.length > 8) events.shift(); };
+const note = (text) => { events.push([performance.now(), text]); if (events.length > 30) events.shift(); };
 const adapter = await (window.gpuAdapter || navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }));
 if (!adapter) fail('WebGPU is available but no graphics adapter was found.');
 // GPU timestamps give the time of a step directly. Without them it is taken
@@ -341,12 +341,14 @@ function frame(steps = nSteps, served = null) {
       if (steps > 0) reading(step / steps);
     });
   }
+  // The readings of the ball and the fastest face go in the same encoder: a
+  // frame is one command buffer.
+  sim.readBodies(encoder);
   device.queue.submit([encoder.finish()]);
   if (served) {
     const sent = performance.now();
     device.queue.onSubmittedWorkDone().then(() => { const done = performance.now(); served(done - Math.max(sent, doneAt)); doneAt = done; });
   }
-  sim.readBodies();
 }
 
 // ---- grid choice ------------------------------------------------------------
@@ -390,6 +392,9 @@ const ctl = {
   best: saved.best && typeof saved.best === 'object' ? saved.best : {},   // grid -> [step ms, when]
 };
 const NEED = timer ? 5 : 3;
+// Resolves when the GPU has finished the next frame the loop sends.
+ctl.waiters = [];
+const afterFrame = () => new Promise((resolve) => ctl.waiters.push(resolve));
 const GROW = (a, b) => (cellsOf(b) / cellsOf(a)) ** 0.64;
 const mMax = () => Math.max(1, Math.floor(hz / FLOOR_FPS));
 // The longest step the page takes. Below that many steps a second simulated
@@ -452,10 +457,15 @@ async function change(j, why = 'asked') {
   ctl.busy = true;
   mark('wanted ' + ORDER[j]);
   note(`${QUALITY_GRIDS[ORDER[cur.k]].nx} to ${QUALITY_GRIDS[ORDER[j]].nx} cells: ${why}`);
-  const from = cur;
-  const next = await build(j, false, true);
+  const from = cur, t0 = performance.now();
+  // A frame is drawn between two pipelines: a browser that compiles in the
+  // process that runs the frames (Safari) then holds up one frame per
+  // pipeline and not all of them in a row.
+  const next = await build(j, false, afterFrame);
   await next.sim.prepareAdopt(from.sim);
   mark('built ' + ORDER[j]);
+  const made = [...next.sim.built, ...next.renderer.built].sort((a, b) => b[1] - a[1]);
+  note(`${QUALITY_GRIDS[ORDER[j]].nx} cells built in ${((performance.now() - t0) / 1000).toFixed(1)} s: ${made.length} shaders, the slowest ${made[0][0]} ${made[0][1].toFixed(0)} ms, ${made.filter((v) => v[1] >= 100).length} of 100 ms or more`);
   if (timer && !ctl.capped && j > from.k) ctl.trial = { next, samples: [], started: false }; else ctl.next = next;
 }
 function tried(ms) {
@@ -574,7 +584,13 @@ if (!query.has('manual')) {
     return nSteps;
   };
   const servedFor = (tag) => (tag ? (ms) => { if (tag.use && tag.run === paced.run) tag.into.push(ms); } : () => {});
-  const tick = (now, capped) => {
+  // The page left the screen (another tab or app, the lock screen) since
+  // the last frame: the time until the next frame is not a stall.
+  let away = false;
+  for (const [target, name] of [[document, 'visibilitychange'], [window, 'pagehide'], [window, 'pageshow'], [window, 'blur'], [window, 'focus']]) target.addEventListener(name, () => { away = true; });
+  // waited: how long the loop waited for the GPU to finish the last frame
+  // after the display asked for this one.
+  const tick = (now, capped, waited = 0) => {
     const first = !started;
     if (first) { mark('first frame sent'); device.queue.onSubmittedWorkDone().then(() => mark('first frame done')); }
     started = true;
@@ -589,9 +605,14 @@ if (!query.has('manual')) {
     }
     // interval: the time a frame is meant to take.
     const interval = ctl.m * 1000 / hz;
-    const ms = now - last; last = now;
-    // A frame that came a quarter of a second or more after the one before.
-    if (!first && frames > 30 && ms >= 250) { ctl.stalls.push([now, ms]); note(`stall of ${(ms / 1000).toFixed(1)} s${ctl.busy ? ' while a grid was built' : ''}`); }
+    const gone = away, gap = now - last, ms = gone ? Math.min(gap, interval) : gap; last = now;
+    away = false;
+    // A frame that came a quarter of a second or more after the one before,
+    // and which of the two the page waited for.
+    if (!first && frames > 30 && gap >= 250) {
+      if (gone) note(`off the screen for ${(gap / 1000).toFixed(1)} s`);
+      else { ctl.stalls.push([now, gap]); note(`stall of ${(gap / 1000).toFixed(1)} s, ${waited > 0.5 * gap ? `${(waited / 1000).toFixed(1)} s of it waiting for the GPU to finish a frame` : 'the browser asked for no frame'}${ctl.busy ? ', while a grid was built' : ''}`); }
+    }
     while (ctl.stalls.length && now - ctl.stalls[0][0] > 60e3) ctl.stalls.shift();
     ema += (Math.min(ms, 100) - ema) * 0.05;
     ctl.worst = Math.max(ctl.worst || 0, ms);
@@ -729,6 +750,15 @@ if (!query.has('manual')) {
   // while the last is still running, so the GPU does not idle while the
   // browser reports the last one as done. ?depth=1 waits for each frame.
   const depth = Number(query.get('depth')) || 2, queued = [];
+  // The GPU's end of the frame just sent. It also ends the waits of
+  // afterFrame.
+  let inFlight = false, wake = null;
+  const sent = () => {
+    const waiters = ctl.waiters.splice(0);
+    inFlight = true;
+    const end = () => { inFlight = false; for (const w of waiters) w(); if (wake) { wake(); wake = null; } };
+    return device.queue.onSubmittedWorkDone().then(end, end);
+  };
   (async () => {
     for (;;) {
       if (lost) return;
@@ -740,10 +770,18 @@ if (!query.has('manual')) {
         queued.length = 0;
         let t = await nextFrame();
         while (t - last < (ctl.m - 0.5) * 1000 / hz) t = await nextFrame();
-        tick(t, true); continue;
+        // One frame in flight: a frame is sent when the display asks for
+        // one and the GPU has finished the last. A frame sent behind an
+        // unfinished one is shown no sooner and adds its length to the
+        // delay between the hand and the picture; and Safari on iOS stops
+        // for seconds with more than one command buffer in flight (WebKit
+        // bug 311598).
+        let waited = 0;
+        if (inFlight) { await new Promise((resolve) => { wake = resolve; }); waited = performance.now() - t; t = performance.now(); }
+        tick(t, true, waited); sent(); continue;
       }
       tick(performance.now(), false);
-      queued.push(device.queue.onSubmittedWorkDone());
+      queued.push(sent());
       if (queued.length >= depth) await queued.shift();
       await yieldTask();
     }

@@ -69,9 +69,16 @@ export class Renderer {
     const d = pipelineDescs(device, format, sim, { ...DEFAULTS, ...opts });
     const keys = Object.keys(d), made = [];
     const make = (k) => d[k][0] === 'compute' ? device.createComputePipelineAsync(d[k][1]()) : device.createRenderPipelineAsync(d[k][1]());
-    if (gentle) for (const k of keys) made.push(await make(k));
+    const built = [];
+    if (gentle) for (const k of keys) {
+      const t = performance.now();
+      made.push(await make(k)); built.push([k, performance.now() - t]);
+      if (typeof gentle === 'function') await gentle();
+    }
     else made.push(...await Promise.all(keys.map(make)));
-    return new Renderer(device, format, sim, opts, Object.fromEntries(keys.map((k, i) => [k, made[i]])));
+    const r = new Renderer(device, format, sim, opts, Object.fromEntries(keys.map((k, i) => [k, made[i]])));
+    r.built = built;
+    return r;
   }
   destroy() { this.gone = true; this.directPipe = null; this.slice = null; for (const r of this.resources) r.destroy(); this.hdr?.destroy(); }
 

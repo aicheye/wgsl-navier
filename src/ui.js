@@ -29,7 +29,8 @@ export function makeUi(canvas, query) {
   const view = { mode: 0, cut: 0, paused: false, range: 1, rate: 1 };
   const stat = $('stat'), info = $('info'), rows = $('rows'), tip = $('tip'), legend = $('legend'), log = $('log');
   const mode = $('mode'), cut = $('cut'), pause = $('pause'), step = $('step'), rate = $('rate');
-  let once = false, last = null, shownRange = 0, shownMode = -1, rateNo = 0;
+  let once = false, last = null, shownRange = 0, shownMode = -1, rateNo = 0, report = '';
+  const copy = $('copy');
   // The end of each mode's scale, and what it was measured for.
   const ranges = LEAST.slice(); let measured = null;
 
@@ -72,6 +73,11 @@ export function makeUi(canvas, query) {
     tip.remove();
     info.hidden = !info.hidden;
     stat.setAttribute('aria-expanded', String(!info.hidden));
+  });
+  // The readings and everything the page noted, as text for a report.
+  copy.addEventListener('click', () => {
+    const done = (text) => { copy.textContent = text; setTimeout(() => { copy.textContent = 'Copy readings'; }, 2000); };
+    (navigator.clipboard ? navigator.clipboard.writeText(report) : Promise.reject()).then(() => done('Copied'), () => done('Could not copy'));
   });
   // The hint goes when the tank is first touched.
   canvas.addEventListener('pointerdown', () => tip.remove(), { once: true });
@@ -146,7 +152,9 @@ export function makeUi(canvas, query) {
       // What the page did, newest first, with how long ago.
       const ago = (t) => { const v = (r.now - t) / 1000; return v < 90 ? `${v.toFixed(0)} s` : `${(v / 60).toFixed(0)} min`; };
       log.hidden = r.events.length === 0;
-      log.textContent = r.events.slice().reverse().map(([t, text]) => `${ago(t)} ago: ${text}`).join('\n');
+      const lines = r.events.slice().reverse().map(([t, text]) => `${ago(t)} ago: ${text}`);
+      log.textContent = lines.slice(0, 8).join('\n');
+      report = [...list.map(([k, v]) => `${k}: ${v}`), `page: ${location.search || 'no options'}, open for ${ago(0)}`, navigator.userAgent, ...lines].join('\n');
     },
   };
 }
