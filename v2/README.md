@@ -78,7 +78,12 @@ Dam break of Martin and Moyce, 320 x 64 cells, 20 per `a`, to 0.6 s
 The run goes through the impact on the far wall. v2 is not better than v1
 here. The energy is above 1, which is wrong. Halving the part length twice
 gives 1.015, 1.012, 1.010 at 0.1 s, so about 1% does not come from the time
-step. The cause is not isolated.
+step. The cause is not isolated. In a closed test the excess does not show
+as clear growth: standing waves of steepness 0.3 over 12 periods
+(`node v2/lab/wave.mjs --MODES=2,4 --AK=0.3 --PERIODS=12.2`) have peak
+maxima of 1.001 rising to 1.008 at 64 cells per wavelength and peaks falling
+to 0.95 to 0.97 at 32. Their period is 1.15% long, of which the
+finite-amplitude shift `(a k)^2 / 8` is 1.1%.
 
 Published numbers for context, not run here and on different cases:
 interFoam needs about 380 cells per wavelength and still has the crest
