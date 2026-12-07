@@ -344,11 +344,19 @@ not come from the equations.
   because the fastest face read back during it reaches 30 to 38 m/s for
   single steps and the limit is computed from twice that. At a fixed
   1/120 s the fastest face of the same drag stays below 5 m/s at every
-  sample, so the long steps make those faces; why is not known. Without
-  the cap (`--SET={"vmax":1e9}`) the same drag at a fixed 1/30 s has faces
-  of 80 to 1200 m/s and 244 000 mixed cells, and at a fixed 1/60 s the
-  fastest face reaches 1e9 m/s within 3 s: at these steps the cap is what
-  keeps the velocities finite.
+  sample, so the long steps make those faces. Without the cap
+  (`--SET={"vmax":1e9}`) the same drag at a fixed 1/30 s has faces of 80
+  to 1200 m/s and 244 000 mixed cells, and at a fixed 1/60 s the fastest
+  face reaches 1e9 m/s within 3 s: at these steps the cap is what keeps
+  the velocities finite. The two iterations of the pressure solve are the
+  cause. Without the cap at 1/60 s, 8 iterations (`"cycles":8`) keep the
+  drag intact (fastest face 9.5 m/s at most, 16 000 to 24 000 mixed cells)
+  and 4 do not (1e6 m/s after 2 s). Two iterations started from zero
+  (`--COLD=1`) and not from the last step's pressure do not run away
+  (faces of 10 to 6300 m/s) and do not hold still water either (110 000
+  mixed cells at the start). So the cap, the limit on the step and the
+  slow motion all stand in for a pressure solve that two iterations do
+  not converge at these steps.
 - The line a parcel's velocity is read from has a limited slope: that of
   the two neighbours, at most twice the smaller of the two one-sided
   differences, and none at an extremum (monotonized central). The limiter

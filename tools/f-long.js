@@ -46,6 +46,9 @@ const per = Math.max(1, Math.round(DT / FPS));
 let t = 0, next = 0.5;
 const steps = [];   // [step length, the speed reckoned with]
 const advance = async () => {
+  // --COLD=1: the pressure solve starts from zero and not from the last
+  // step's pressure (one step per frame only).
+  if (flags.COLD) { const e = device.createCommandEncoder(); e.clearBuffer(sim.p); device.queue.submit([e.finish()]); }
   if (!flags.LIMIT) { await run(sim, per, 2); return per / DT; }
   sim.readBodies(); await device.queue.onSubmittedWorkDone();
   const dt = Math.min(1 / DT, sim.maxDt()); steps.push([dt, sim.reckoned()]);
