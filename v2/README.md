@@ -1,9 +1,9 @@
 # v2: water as a surface potential on a grid
 
 A two-dimensional lab, on the CPU, for a formulation that stores no velocity
-and solves for no pressure. It is not in the page. It passes three tests in
-two dimensions and is scored against v1 below. It has no ball, no bubbles and
-no third dimension yet.
+and solves for no pressure. It is not in the page. Waves and free fall are
+scored against v1 below; the dam break fails at the far wall. It has no
+ball, no bubbles and no third dimension yet.
 
 ## The formulation
 
@@ -13,27 +13,38 @@ conjugate to the surface height). The potential inside the water is not
 state. It is the harmonic function with the value `psi` on the surface, and
 the values of the last step are only the solver's first guess.
 
-One step (`lab/links2d.mjs`):
+One part of a step (`lab/links2d.mjs`):
 
 1. **Geometry.** A cell is wet when `f > 1/2`, which is when its centre is
    under its PLIC line. A link between the centres of a wet and a dry cell
    is crossed by the surface at the share `theta` of its length. `psi` is
    stored at these crossings.
-2. **Solve.** `Phi` at the wet centres: the five-point Laplacian, and
-   `(psi - Phi) / theta` on a crossed link (the ghost fluid method of Gibou,
-   Fedkiw, Cheng and Kang 2002). The matrix is symmetric and positive
-   definite. Every link difference is exact for a linear potential, so a
-   uniform flow through the grid is exact whatever the shape of the surface.
-3. **Transport.** The cell faces are the links, so the four faces of a wet
-   cell sum to zero: they are its row of the solve. `f` moves with them
-   (PLIC, split, Weymouth and Yue 2010). A face between two dry cells at the
-   surface takes the surface's velocity: along the surface the derivative of
-   `psi`, across it the link velocities.
-4. **Surface potential.** The crossings around each grid corner are joined
+2. **Solve.** `Phi` at the wet centres: the five-point Laplacian, written
+   as the four face velocities of each wet cell summing to zero. A face
+   between two wet cells has the difference of their `Phi`. A face on a
+   crossed link has the derivative, at the face, of the parabola through
+   the cell on the other side, the centre and the crossing (Shortley and
+   Weller 1938). The matrix is not symmetric. Every face velocity is exact
+   for a linear potential, so a uniform flow through the grid is exact
+   whatever the shape of the surface.
+3. **Half a part.** At a fixed point `Phi` changes at the rate
+   `-(|u|^2 / 2 + g y)`. The crossings as they are take half a part of it
+   and the solve is repeated on the same wet cells. These are the
+   velocities half a part later.
+4. **Transport.** `f` moves with them (PLIC, split, Weymouth and Yue 2010).
+   The faces of each wet cell sum to zero, which is what the Weymouth and
+   Yue correction needs to conserve volume. A face between two dry cells at
+   the surface takes the surface's velocity: along the surface the
+   derivative of `psi`, across it the face velocities around.
+5. **Surface potential.** The crossings around each grid corner are joined
    to their mean, which makes the surface a polyline with `psi` linear along
    it. Each new crossing `Q` takes the nearest point `P` of the old polyline
-   and `psi(Q) = psi(P) - dt (|u|^2 / 2 + g y_Q) + u . (Q - P)`: Bernoulli at
-   zero pressure along the path from `P` to `Q`.
+   and `psi(Q) = psi(P) - dt (|u|^2 / 2 + g (y_P + y_Q) / 2) + u . (Q - P)`:
+   Bernoulli at zero pressure along the path from `P` to `Q`.
+6. **Solve** on the new wet cells.
+
+For a wave of small amplitude steps 3 to 5 are kick, drift, kick. The cost
+is two solves a part.
 
 Numbers that are free: the grid, the solver tolerance (1e-12), the share of
 a cell the fastest face may move in a part (0.4). One numerical floor:
@@ -46,44 +57,81 @@ All runs are in this folder. v1 numbers are from `tools/f-slosh.js --Q=low`
 README. The comparison is not like for like: the lab is 2D with a converged
 solve.
 
-Standing wave, steepness 0.1, 6.2 periods, 1/120 s (`node v2/lab/wave.mjs`):
+Standing wave, steepness 0.1, 6.2 periods, 1/120 s (`node v2/lab/wave.mjs`).
+The period is compared with the third-order period of a standing wave of
+that amplitude (Tadjbakhsh and Keller 1960), which is 0.11% to 0.125% longer
+than the linear one here. v1 was measured against the linear period, so its
+row is its measured error less that shift, not a new run.
 
 | cells per wavelength | 64 | 32 | 16 | 8 | 4 |
 |---|---|---|---|---|---|
-| period error, v2 | +0.15% | +0.29% | +0.86% | +2.8% | +8.1% |
-| period error, v1 | +0.33% | +0.70% | +2.05% | +7.4% | +22.5% |
-| amplitude kept, v2 | 0.997 | 0.993 | 0.988 | 0.955 | 0.810 |
+| period error, v2 | -0.01% | +0.01% | +0.21% | +1.17% | +5.2% |
+| period error, v2 with the ghost fluid link | +0.04% | +0.16% | +0.73% | +2.7% | +8.0% |
+| period error, v1 | +0.22% | +0.57% | +1.9% | +7.3% | +22.4% |
+| amplitude kept, v2 | 0.996 | 0.992 | 0.987 | 0.954 | 0.812 |
 | amplitude kept, v1 | 1.002 | 0.991 | 0.996 | 0.889 | 0.514 |
 
-Volume changes by at most 5.7e-8. The 2.8% at 8 cells per wavelength is
-reproduced by solving the discrete system by hand for one Fourier mode, so
-it is the five-point Laplacian and the first-order surface flux of the ghost
-fluid method, not the time stepping.
+Volume changes by at most 1.8e-9.
+
+Steepness 0.3 over 12 periods
+(`node v2/lab/wave.mjs --MODES=2,4 --AK=0.3 --PERIODS=12.2`): the period is
+1.05% and 1.07% longer than the linear one and within +0.03% and -0.07% of
+the third-order one, at 64 and 32 cells per wavelength. The peaks do not
+grow: the highest is 0.993 early and 0.983 late at 64 cells, 0.988 and 0.954
+at 32.
+
+Where the remaining period error comes from, from the discrete system
+solved for one Fourier mode under a flat surface
+(scripts not in the repository):
+
+- With the plain link `(psi - Phi) / theta` the mean error over the height
+  of the surface in its cell is 0.47% at 16 and 1.8% at 8 cells per
+  wavelength. With the Shortley and Weller face it is -0.04% and 0.24%.
+- With the water flux near the surface integrated exactly the error is
+  1.3% at 8 cells per wavelength for every height. That is the five-point
+  Laplacian.
+- A compact nine-point Laplacian with the same surface links was not
+  better in that model (0.6% at 8 cells per wavelength). It is sixth order
+  for a harmonic function in the interior, so the limit is then in the
+  links and in the height the surface is given, not in the interior. Not
+  built.
 
 Rippled slab in free fall, 20 cells (`node v2/lab/fall.mjs`): the ripple
 keeps its amplitude to three decimals at 4, 8 and 16 cells per wavelength.
-Volume changes by at most 5.7e-11. The energy diagnostic reads 1.0059; the
-kinetic energy it uses is one part ahead of the potential energy, and this
-has not been separated from other causes.
+Volume changes by at most 1.5e-11 and the energy reads 1.00000.
 
-Dam break of Martin and Moyce, 320 x 64 cells, 20 per `a`, to 0.6 s
-(`node v2/lab/dam.mjs`):
+Energy of water released from rest, as a share of the energy that is free
+to move, 160 x 64 cells (`node v2/lab/energy.mjs`):
+
+| case | 0.06 s | 0.12 s | 0.15 s | 0.24 s |
+|---|---|---|---|---|
+| smooth hump on a layer | 0.9996 | 0.9992 | 0.9981 | 0.9876 |
+| column on a dry floor | 1.0024 | 1.0089 | 1.0100 | |
+| column on a wet floor | 1.0032 | 1.0217 | 1.0354 | |
+
+Before the half part (step 3) the wet-floor case read 1.074 at 0.15 s and
+1.037 with parts a quarter as long, so about half of its excess was the
+time stepping. Before the Shortley and Weller face the hump read 0.9928 at
+0.15 s. What remains in the two columns does not shrink with the part
+length. The wet-floor run was not finite at 0.24 s before these changes,
+after the jet from the foot of the column closes a cavity, and has not been
+rerun past 0.15 s.
+
+Dam break of Martin and Moyce, 320 x 64 cells, 20 per `a`
+(`node v2/lab/dam.mjs --T=0.5`):
 
 | | v2 | v1 (main README) |
 |---|---|---|
-| energy / initial at 0.1 to 0.5 s | 1.015, 1.019, 1.021, 1.034, 1.019 | 0.985 to 0.999 at 0.4 s |
-| front against the experiment, rms | 0.91 `a` ahead | 0.58 to 0.91 `a` ahead |
-| volume change | -4.1e-9 | |
+| energy / initial at 0.1 to 0.5 s | 1.006, 1.012, 1.030, 1.004, 1.019 | 0.985 to 0.999 at 0.4 s |
+| front against the experiment, rms | 0.82 `a` ahead | 0.58 to 0.91 `a` ahead |
+| volume change | -1.7e-9 | |
 
-The run goes through the impact on the far wall. v2 is not better than v1
-here. The energy is above 1, which is wrong. Halving the part length twice
-gives 1.015, 1.012, 1.010 at 0.1 s, so about 1% does not come from the time
-step. The cause is not isolated. In a closed test the excess does not show
-as clear growth: standing waves of steepness 0.3 over 12 periods
-(`node v2/lab/wave.mjs --MODES=2,4 --AK=0.3 --PERIODS=12.2`) have peak
-maxima of 1.001 rising to 1.008 at 64 cells per wavelength and peaks falling
-to 0.95 to 0.97 at 32. Their period is 1.15% long, of which the
-finite-amplitude shift `(a k)^2 / 8` is 1.1%.
+v2 is not better than v1 here, and **it does not get through the impact on
+the far wall**. At 0.537 s the water climbing the wall is one cell wide and
+broken by gaps under a cell, the links there read 4 to 7 m/s, and at 0.546 s
+a drop with one wet cell moves at 43 m/s. The first version of this file
+said the run goes through the impact. That was true of the first-order time
+stepping only, and it fails the same way with either surface link now.
 
 Published numbers for context, not run here and on different cases:
 interFoam needs about 380 cells per wavelength and still has the crest
@@ -120,11 +168,15 @@ avoid the potential).
 3. The second-order face velocity of Shortley and Weller with the second
    derivative taken from the solve before, to keep the matrix symmetric.
    Unstable: waves grow 1.4% to 14% in 5.5 periods and the free fall is not
-   finite.
+   finite. Solved in the matrix it is stable, and it is the current form.
 4. `psi` at polyline vertices on the grid corners. First form to pass the dam
    break, once the velocity and the new values were made continuous
    functions of position. Period error 3.3% at 16 cells per wavelength,
    because a corner value is the mean of two columns.
+
+5. The symmetric ghost fluid link and a first-order step in time (gravity
+   as a leapfrog, the kinetic term explicit). Period errors 3 to 16 times
+   larger (table above), and an energy excess that was half time stepping.
 
 What the current form keeps from these: exactness for a linear potential
 (without it a ripple on a falling slab grows 11 times in 20 cells), values
@@ -134,21 +186,29 @@ tripled the period error).
 
 ## Not there yet
 
-- Energy rises 1.5% to 3.4% in the dam break (above).
-- Water with no wet cell (a film thinner than half a cell, a drop smaller
-  than a cell) has no surface point. It moves with the velocity continued
-  from wet water within four cells and otherwise does not move.
-- A potential cannot hold the velocity across a sheet thinner than about two
-  cells, and it holds no vorticity. `tools/f-detail.js` measures that v1's
+- **Water the grid cannot resolve as a potential.** A sheet or a jet one
+  cell wide, a neck or a gap under a cell, a drop of one wet cell: the
+  crossings on its two sides hold values that are not tied to each other,
+  and the dam break fails there (above). A drop with no wet centre has no
+  surface point at all and loses its velocity. Pressure across water this
+  thin is of the order of its thickness, so the consistent model for it is
+  free flight with its own momentum, and its momentum has to pass to the
+  surface potential where it lands. Not built.
+- Energy rises 1% to 3.5% in the two column collapses (above). The cause of
+  the part that is not time stepping is not isolated.
+- A potential holds no vorticity. `tools/f-detail.js` measures that v1's
   interior is not irrotational in a fast drag (circulation 25 to 40 mm/s rms
   against 66 to 96 mm/s speed); whether that is physical is not known.
-- Two bodies of water that meet are not brought to one gauge. Closed
-  cavities need one free constant each.
-- No solid, no third dimension, no GPU version, so no speed is measured. The
-  step has one scalar solve over the wet cells and transports one scalar; v1
-  transports four.
-- The resampling of `psi` along the polyline is linear and smooths in
-  proportion to the square of the steepness.
+- Two bodies of water that meet are not brought to one gauge. A closed
+  cavity is treated as a vacuum and collapses; it needs one unknown
+  constant, which is one more row of the solve.
+- No solid, no third dimension, no GPU version, so no speed is measured. A
+  part has two solves over the wet cells with a matrix that is not
+  symmetric (BiCGStab in the lab, 54 to 92 iterations a part to 1e-12) and
+  transports one scalar; v1 transports four.
+- The resampling of `psi` along the polyline is linear. The amplitude lost
+  at 8 and 4 cells per wavelength (0.954, 0.812) did not change with the
+  surface link or the time stepping.
 
 ## References
 
