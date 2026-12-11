@@ -15,25 +15,33 @@
 // along the link. Both are exact for a plane.
 //
 // The solve. Phi at the centres of the wet cells is the harmonic function
-// with the value psi on the surface: the five-point Laplacian, with the
-// faces of a wet cell as its row. A face between two wet cells has the
-// difference of their Phi. A face on a crossed link has the derivative, at
-// the face, of the parabola through the cell on the other side, the centre
-// and the crossing (Shortley and Weller 1938). The plain difference
-// (psi - Phi) / theta is the velocity half way to the surface, not at the
-// face; used at the face it made the period of a wave 3 to 16 times less
-// accurate (option sw: false, the ghost fluid link of Gibou et al. 2002).
-// The matrix is not symmetric. A linear potential is reproduced exactly
-// whatever the shape of the surface: a uniform flow through the grid is
-// exact, and the scheme has no preferred frame.
+// with the value psi on the surface: the five-point Laplacian over the wet
+// cells and the dry cells next to them. A dry cell d next to a body has one
+// value E_d of that body's potential, continued through the surface. Along
+// each crossed link from a wet cell c to d the potential is the parabola
+// through the cell behind c, c and d, and E_d is the value for which these
+// parabolas miss psi at their crossings least in the sum of squares. With
+// one link that is the face of Shortley and Weller (1938). With several, a
+// crossing at the share theta of its link has the weight theta^2 at most,
+// so crossings that lie close to one cell centre on different links do not
+// divide their difference of psi by their distance. The matrix is not
+// symmetric. A linear potential is reproduced exactly whatever the shape of
+// the surface: a uniform flow through the grid is exact, and the scheme has
+// no preferred frame.
+//
+// The velocity. The potential of a body is continued two cells further
+// into the air, along each axis by the cubic, parabola or line through the
+// values there are. The velocity at a point is the difference of that
+// potential across the faces around it, linear between them. It is what
+// the crossings use in 1 and 3 below.
 //
 // Transport. The four faces of a wet cell sum to zero: they are its row of
 // the solve. f moves with them (PLIC, split, Weymouth and Yue 2010, whose
-// correction applies to the cells with f > 1/2, the wet ones). A face
-// between two dry cells next to the surface takes the velocity of the
-// surface there: across the surface from the faces around, along it the
-// derivative of psi along the polyline below. Faces further out continue
-// those.
+// correction applies to the solved cells). A face between two dry cells is
+// in the air above the water it carries, where the continued potential has
+// every short wave larger than at the surface, so it takes the velocity at
+// the surface instead: at the means of the crossings around its two ends.
+// Faces further out continue those.
 //
 // Time. The crossings of a corner's four links are joined to their mean,
 // which makes the surface a polyline with psi linear along each piece. The
@@ -62,9 +70,12 @@
 // stays where it was.
 //
 // Bodies. The solved cells joined through faces are a body, and psi of a
-// body is free by a constant. When the surface first runs from one body to
-// another, the constant between them is the difference of psi where they
-// meet, and the smaller body is shifted by it.
+// body is free by a constant. Each body has its own values in the dry
+// cells around it. When the surface first runs from one body to another,
+// the constant between them is the difference of psi where they meet, and
+// the smaller body is shifted by it. A body made of water that was free
+// gets the potential whose differences between its cells miss the cells'
+// velocities least in the sum of squares.
 //
 // Landing. Free water that comes to a cell of the surface joins it at the
 // velocity u of the flow there. The momentum of a potential flow is the
@@ -87,10 +98,14 @@ export class Links2D extends Luke2D {
       XU: F(), YV: F(), thU: F(), thV: F(), psU: F(), psV: F(), nUx: F(), nUy: F(), nVx: F(), nVy: F(),
       oXU: F(), oYV: F(), opU: F(), opV: F(), oUx: F(), oUy: F(), oVx: F(), oVy: F(),
       // per corner: the mean of the crossings around it
-      hub: B(nv), hubx: F(nv), huby: F(nv), hubp: F(nv), htx: F(nv), hty: F(nv), htp: F(nv), hu: F(nv), hv: F(nv), ohub: B(nv), ohubx: F(nv), ohuby: F(nv), ohubp: F(nv) });
+      hub: B(nv), hubx: F(nv), huby: F(nv), hubp: F(nv), hu: F(nv), hv: F(nv), ohub: B(nv), ohubx: F(nv), ohuby: F(nv), ohubp: F(nv) });
     this.passes = o.passes ?? 4; this.free = o.free ?? true; this.rule = o.rule ?? 3;
     // free water: the class of each cell (0 no water, 1 solved, 2 at the surface of solved water, 3 free), its velocity in cells per second, its momentum during transport
-    Object.assign(this, { cls: B(), ocls: B(), ux: F(), uy: F(), ux0: F(), uy0: F(), pu: F(), pv: F() }); this.sw = o.sw ?? true; this.cfl = o.cfl ?? 0.4; this.floor = o.floor ?? 1e-4; this.tol = o.tol ?? 1e-12;
+    Object.assign(this, { cls: B(), ocls: B(), ux: F(), uy: F(), ux0: F(), uy0: F(), pu: F(), pv: F() }); this.cfl = o.cfl ?? 0.4; this.floor = o.floor ?? 1e-4; this.tol = o.tol ?? 1e-12;
+    // the velocity at each crossing (cells per second)
+    Object.assign(this, { cUx: F(), cUy: F(), cVx: F(), cVy: F() });
+    this.elvira = o.elvira ?? true;          // PLIC normals exact for a straight surface
+    this.gx = o.gx ?? 0;                     // gravity along -x, for a box at an angle (tilt.mjs); free water does not have it
   }
   // theta of the link from wet cell w to dry cell d along axis ax (0: x, 1:
   // y), sg = +1 when d is the upper one. Leaves the normal in this.qx, qy.
@@ -194,11 +209,10 @@ export class Links2D extends Luke2D {
   // mirrors the links.
   hubs() {
     const { nx, ny, XU, YV, psU, psV, hub, hubx, huby, hubp } = this, NV = nx + 1;
-    const X = [0, 0, 0, 0], Y = [0, 0, 0, 0], P = [0, 0, 0, 0];
     for (let J = 0; J <= ny; J++) for (let I = 0; I <= nx; I++) {
       const v = I + NV * J;
       let sx = 0, sy = 0, sp = 0, cnt = 0;
-      const add = (x, y, p) => { X[cnt & 3] = x; Y[cnt & 3] = y; P[cnt & 3] = p; sx += x; sy += y; sp += p; cnt++; };
+      const add = (x, y, p) => { sx += x; sy += y; sp += p; cnt++; };
       if (I > 0 && I < nx) {
         const lo = J > 0 ? I + nx * (J - 1) : I + nx * J, hi = J < ny ? I + nx * J : I + nx * (J - 1);
         if (XU[lo] === XU[lo]) add(XU[lo], J - 0.5, psU[lo]);
@@ -211,83 +225,193 @@ export class Links2D extends Luke2D {
       }
       hub[v] = cnt;
       if (cnt) { hubx[v] = sx / cnt; huby[v] = sy / cnt; hubp[v] = sp / cnt; }
-      if (cnt === 2) {
-        // two crossings: the direction from one to the other and the derivative of psi along it
-        const ex = X[1] - X[0], ey = Y[1] - Y[0], l = Math.hypot(ex, ey);
-        if (l > 1e-9) { this.htx[v] = ex / l; this.hty[v] = ey / l; this.htp[v] = (P[1] - P[0]) / l; } else hub[v] = 1;
-      }
     }
   }
-  // Everything that follows from f and psi: Phi and the link velocities per
-  // unit time (cells per second).
+  // The solve with one value of the potential at each dry cell next to a
+  // wet one. Along a crossed link from the wet cell c to the dry cell d the
+  // potential is the parabola through the cell behind c, c and d; it should
+  // pass through psi at the crossing. A dry cell with several wet cells
+  // around it has several such parabolas and one value E_d: the one for
+  // which they miss their crossings least in the sum of squares. With one
+  // link this is the face of Shortley and Weller. The row of a wet cell is
+  // the plain five-point Laplacian over wet and dry neighbours.
   settle(kick = 0) {
-    const { nx, ny, n, phi, kind, x, dx, FU, FV, KU, KV, thU, thV, psU, psV, sw } = this;
+    const { nx, ny, n, phi, kind, x, dx, FU, FV, KU, KV, thU, thV, psU, psV, lab } = this;
     const diag = this.diag ??= new Float64Array(n), b = this.b ??= new Float64Array(n);
-    const aW = this.aW ??= new Float64Array(n), aE = this.aE ??= new Float64Array(n), aS = this.aS ??= new Float64Array(n), aN = this.aN ??= new Float64Array(n);
-    diag.fill(0); b.fill(0); aW.fill(0); aE.fill(0); aS.fill(0); aN.fill(0);
-    // One axis of the row of wet cell c. Each side is a wet cell (1), a
-    // crossing (2) or a wall (0), at the distance h with the value psi.
-    // The velocity at a crossed face is the derivative there of the
-    // parabola through the other side, the centre and the crossing:
-    //   U = q + m (q - D),  q = (psi - Phi_c) / theta,  m = (1 - theta) / (h + theta)
-    // with D the difference quotient to the other side (Shortley and
-    // Weller). With sw off m = 0: the ghost fluid link, symmetric.
-    const side = this.side ??= { lo: 0, hi: 0, hl: 1, hh: 1, pl: 0, ph: 0, ml: 0, mh: 0 };
-    const sides = (c, ax) => {
-      const i = c % nx, j = (c - i) / nx, st = ax ? nx : 1, th = ax ? thV : thU, ps = ax ? psV : psU;
-      const has = ax ? j > 0 : i > 0, hasH = ax ? j < ny - 1 : i < nx - 1;
-      side.lo = !has ? 0 : kind[c - st] ? 1 : 2; side.hi = !hasH ? 0 : kind[c + st] ? 1 : 2;
-      side.hl = side.lo === 2 ? th[c] : 1; side.hh = side.hi === 2 ? th[c + st] : 1;
-      side.pl = side.lo === 2 ? ps[c] : 0; side.ph = side.hi === 2 ? ps[c + st] : 0;
-      side.mh = sw && side.hi === 2 ? (1 - side.hh) / (side.hl + side.hh) : 0;
-      side.ml = sw && side.lo === 2 ? (1 - side.hl) / (side.hh + side.hl) : 0;
-    };
+    const first = this.lk0 ??= new Int32Array(n + 1), L = this.lk ??= [];
+    L.length = 0; diag.fill(0); b.fill(0);
+    const ST = [1, nx], TH = [thU, thV], PS = [psU, psV], sums = [0, 0, 0, 0];
+    // the links of each dry cell: c, b (-1 a wall, -2 a crossing), L_d / sum, L_c, L_b, psi, psi behind.
+    // The sum is over the links to one body: two bodies that have not met
+    // hold potentials that differ by a constant nothing has set.
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const d = i + nx * j;
+      first[d] = L.length;
+      if (kind[d]) continue;
+      for (let ax = 0; ax < 2; ax++) for (let sg = -1; sg <= 1; sg += 2) {
+        const p = (ax ? j : i) + sg, lim = ax ? ny : nx, st = ST[ax];
+        if (p < 0 || p >= lim) continue;
+        const c = d + sg * st;
+        if (!kind[c]) continue;
+        const up = sg > 0 ? c : d, th = TH[ax][up], ps = PS[ax][up], pb = p + sg;
+        let bk = -1, hl = 1, psb = 0;
+        if (pb >= 0 && pb < lim) { bk = c + sg * st; if (!kind[bk]) { const ub = sg > 0 ? bk : c; hl = TH[ax][ub]; psb = PS[ax][ub]; bk = -2; } }
+        L.push(c, bk, th * (hl + th) / (hl + 1), (1 - th) * (th + hl) / hl, -th * (1 - th) / (hl * (hl + 1)), ps, psb);
+      }
+      for (let q = first[d], e = 0; q < L.length; q += 7, e++) { let sum = 0; for (let r = first[d]; r < L.length; r += 7) if (lab[L[r]] === lab[L[q]]) sum += L[r + 2] * L[r + 2]; sums[e] = sum; }
+      for (let q = first[d], e = 0; q < L.length; q += 7, e++) L[q + 2] /= sums[e];
+    }
+    first[n] = L.length;
+    // rows
+    const rows = this.rows ??= []; rows.length = 0;
+    const rp = this.rp ??= new Int32Array(n + 1);
     let cells = 0;
-    for (let c = 0; c < n; c++) {
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const c = i + nx * j;
+      rp[c] = rows.length >> 1;
       if (!kind[c]) continue;
       cells++;
-      for (let ax = 0; ax < 2; ax++) {
-        sides(c, ax);
-        const { lo, hi, hl, hh, pl, ph, ml, mh } = side, oL = ax ? aS : aW, oH = ax ? aN : aE;
-        if (hi === 1) { diag[c] += 1; oH[c] -= 1; }
-        else if (hi === 2) {
-          diag[c] += (1 + mh) / hh; b[c] += (1 + mh) * ph / hh;
-          if (lo === 1) { diag[c] += mh; oL[c] -= mh; } else if (lo === 2) { diag[c] += mh / hl; b[c] += mh * pl / hl; }
-        }
-        if (lo === 1) { diag[c] += 1; oL[c] -= 1; }
-        else if (lo === 2) {
-          diag[c] += (1 + ml) / hl; b[c] += (1 + ml) * pl / hl;
-          if (hi === 1) { diag[c] += ml; oH[c] -= ml; } else if (hi === 2) { diag[c] += ml / hh; b[c] += ml * ph / hh; }
+      const add = (col, v) => { if (col === c) diag[c] += v; else rows.push(col, v); };
+      for (let ax = 0; ax < 2; ax++) for (let sg = -1; sg <= 1; sg += 2) {
+        const p = (ax ? j : i) + sg;
+        if (p < 0 || p >= (ax ? ny : nx)) continue;
+        const m = c + sg * ST[ax];
+        diag[c] += 1;
+        if (kind[m]) { rows.push(m, -1); continue; }
+        for (let q = first[m]; q < first[m + 1]; q += 7) {
+          if (lab[L[q]] !== lab[c]) continue;
+          const w = L[q + 2], bk = L[q + 1];
+          add(L[q], w * L[q + 3]);
+          if (bk >= 0) add(bk, w * L[q + 4]); else if (bk === -1) add(L[q], w * L[q + 4]); else b[c] -= w * L[q + 4] * L[q + 6];
+          b[c] += w * L[q + 5];
         }
       }
     }
+    rp[n] = rows.length >> 1;
+    if (!this.rc || this.rc.length < rows.length >> 1) { this.rc = new Int32Array(rows.length); this.rv = new Float64Array(rows.length); }
+    const { rc, rv } = this;
+    for (let q = 0; q < rows.length; q += 2) { rc[q >> 1] = rows[q]; rv[q >> 1] = rows[q + 1]; }
     for (let c = 0; c < n; c++) x[c] = kind[c] ? phi[c] : 0;
-    this.bicg(diag, aW, aE, aS, aN, b, x);
+    this.bicg(diag, rp, rc, rv, b, x);
     for (let c = 0; c < n; c++) phi[c] = kind[c] ? x[c] : 0;
     this.cells = cells; this.work += cells;
-    FU.fill(0); FV.fill(0); KU.fill(0); KV.fill(0);
-    const k = 1 / (dx * dx);
-    for (let c = 0; c < n; c++) {
-      if (!kind[c]) continue;
-      for (let ax = 0; ax < 2; ax++) {
-        sides(c, ax);
-        const { lo, hi, hl, hh, pl, ph, ml, mh } = side, st = ax ? nx : 1, W = ax ? FV : FU, K = ax ? KV : KU;
-        const dl = lo === 1 ? phi[c] - phi[c - st] : lo === 2 ? (phi[c] - pl) / hl : 0, dh = hi === 1 ? phi[c + st] - phi[c] : hi === 2 ? (ph - phi[c]) / hh : 0;
-        if (hi) { W[c + st] = (dh + mh * (dh - dl)) * k; K[c + st] = 1; }
-        if (lo) { W[c] = (dl + ml * (dl - dh)) * k; K[c] = 1; }
+    // The potential of each body at the cells around it: up to four bodies a cell.
+    const mn = this.mn ??= new Uint8Array(n), mb = this.mb ??= new Int32Array(4 * n), mv = this.mv ??= new Float64Array(4 * n);
+    const put = (c, body, v) => { const q = mn[c]; if (q < 4) { mb[4 * c + q] = body; mv[4 * c + q] = v; mn[c] = q + 1; } };
+    const get = (c, body) => { for (let q = 4 * c, e = q + mn[c]; q < e; q++) if (mb[q] === body) return mv[q]; return NaN; };
+    mn.fill(0);
+    for (let d = 0; d < n; d++) {
+      if (kind[d]) { put(d, lab[d], phi[d]); continue; }
+      for (let q = first[d]; q < first[d + 1]; q += 7) {
+        const body = lab[L[q]];
+        if (get(d, body) === get(d, body)) continue;
+        let e = 0;
+        for (let r = q; r < first[d + 1]; r += 7) { if (lab[L[r]] !== body) continue; const bk = L[r + 1]; e += L[r + 2] * (L[r + 5] - L[r + 3] * phi[L[r]] - L[r + 4] * (bk >= 0 ? phi[bk] : bk === -1 ? phi[L[r]] : L[r + 6])); }
+        put(d, body, e);
       }
     }
-    // The velocity of the surface at each corner with crossings (cells per
-    // second): across the surface from the links around it, along the
-    // surface the derivative of psi from one crossing to the other.
-    const { hub, hubx, huby, htx, hty, htp, hu, hv } = this, NV = nx + 1;
-    for (let v = 0; v < this.nv; v++) {
-      if (!hub[v]) continue;
-      this.velocity(hubx[v], huby[v]);
-      let u = this.iu / dx, w = this.iv / dx;
-      if (hub[v] === 2) { const along = htp[v] * k - (u * htx[v] + w * hty[v]); u += along * htx[v]; w += along * hty[v]; }
-      hu[v] = u; hv[v] = w;
+    // Further out, two cells: the parabola (or line) through the cells with
+    // a value of the body along each axis, the mean of those of the highest
+    // order there is.
+    for (let pass = 0; pass < 2; pass++) {
+      const got = [];
+      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+        const d = i + nx * j;
+        if (kind[d]) continue;
+        for (let nb = 0; nb < 4; nb++) {
+          const pn = (nb & 2 ? j : i) + (nb & 1 ? 1 : -1);
+          if (pn < 0 || pn >= (nb & 2 ? ny : nx)) continue;
+          const m = d + (nb & 1 ? 1 : -1) * ST[nb >> 1];
+          for (let e = 4 * m, end = e + mn[m]; e < end; e++) {
+            const body = mb[e];
+            if (get(d, body) === get(d, body)) continue;
+            let seen = false; for (let q = 0; q < got.length; q += 3) if (got[q] === d && got[q + 1] === body) { seen = true; break; }
+            if (seen) continue;
+            let best = 0, s = 0, cnt = 0;
+            for (let ax = 0; ax < 2; ax++) for (let sg = -1; sg <= 1; sg += 2) {
+              const p = ax ? j : i, lim = ax ? ny : nx, st = sg * ST[ax];
+              if (p + sg < 0 || p + sg >= lim) continue;
+              const e1 = get(d + st, body);
+              if (e1 !== e1) continue;
+              let ord = 1, v = e1;
+              if (p + 2 * sg >= 0 && p + 2 * sg < lim) { const e2 = get(d + 2 * st, body); if (e2 === e2) { ord = 2; v = 2 * e1 - e2; if (p + 3 * sg >= 0 && p + 3 * sg < lim) { const e3 = get(d + 3 * st, body); if (e3 === e3) { ord = 3; v = 3 * e1 - 3 * e2 + e3; } } } }
+              if (ord > best) { best = ord; s = 0; cnt = 0; }
+              if (ord === best) { s += v; cnt++; }
+            }
+            if (cnt) got.push(d, body, s / cnt);
+          }
+        }
+      }
+      for (let q = 0; q < got.length; q += 3) put(got[q], got[q + 1], got[q + 2]);
     }
+    // The faces of the wet cells are those of the transport. A face between
+    // two dry cells is in the air above the water it carries, where the
+    // continued potential has every short wave larger than at the surface,
+    // so the transport takes the velocity at the surface instead: at the
+    // corners' means of crossings.
+    FU.fill(0); FV.fill(0); KU.fill(0); KV.fill(0);
+    const k = 1 / (dx * dx);
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const c = i + nx * j;
+      if (!kind[c]) continue;
+      if (i > 0) { FU[c] = (phi[c] - get(c - 1, lab[c])) * k; KU[c] = 1; }
+      if (i < nx - 1) { FU[c + 1] = (get(c + 1, lab[c]) - phi[c]) * k; KU[c + 1] = 1; }
+      if (j > 0) { FV[c] = (phi[c] - get(c - nx, lab[c])) * k; KV[c] = 1; }
+      if (j < ny - 1) { FV[c + nx] = (get(c + nx, lab[c]) - phi[c]) * k; KV[c + nx] = 1; }
+    }
+    // the velocity at each crossing, for the half part, and at each corner
+    const { XU, YV, cUx, cUy, cVx, cVy, hub, hubx, huby, hu, hv } = this, NV = nx + 1;
+    hu.fill(0); hv.fill(0);
+    const cnt = this.hcnt ??= new Uint8Array(this.nv);
+    cnt.fill(0);
+    const at = (v, body) => { if (!hub[v]) return; this.velocity(hubx[v], huby[v], body); hu[v] += this.iu / dx; hv[v] += this.iv / dx; cnt[v]++; };
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const c = i + nx * j;
+      if (XU[c] === XU[c]) { const body = lab[kind[c] ? c : c - 1]; this.velocity(XU[c], j + 0.5, body); cUx[c] = this.iu / dx; cUy[c] = this.iv / dx; at(i + NV * j, body); at(i + NV * (j + 1), body); }
+      if (YV[c] === YV[c]) { const body = lab[kind[c] ? c : c - nx]; this.velocity(i + 0.5, YV[c], body); cVx[c] = this.iu / dx; cVy[c] = this.iv / dx; at(i + NV * j, body); at(i + 1 + NV * j, body); }
+    }
+    for (let v = 0; v < this.nv; v++) if (cnt[v]) { hu[v] /= cnt[v]; hv[v] /= cnt[v]; }
+    this.outer(kick);
+  }
+  // BiCGStab over the wet cells with one symmetric Gauss-Seidel sweep as
+  // the preconditioner. Stops when the largest residual over its diagonal
+  // is tol times the largest right side over its diagonal.
+  bicg(diag, rp, rc, rv, b, x) {
+    const { n, kind } = this;
+    const W = this.bw ??= Array.from({ length: 7 }, () => new Float64Array(n)), [r, r0, p, v, sv, t, y] = W;
+    const mul = (q, out) => { for (let c = 0; c < n; c++) { if (!kind[c]) { out[c] = 0; continue; } let s = diag[c] * q[c]; for (let e = rp[c]; e < rp[c + 1]; e++) s += rv[e] * q[rc[e]]; out[c] = s; } };
+    const pre = (q, out) => {
+      for (let c = 0; c < n; c++) { if (!kind[c]) { out[c] = 0; continue; } let s = q[c]; for (let e = rp[c]; e < rp[c + 1]; e++) if (rc[e] < c) s -= rv[e] * out[rc[e]]; out[c] = s / diag[c]; }
+      for (let c = n - 1; c >= 0; c--) { if (!kind[c]) continue; let s = 0; for (let e = rp[c]; e < rp[c + 1]; e++) if (rc[e] > c) s += rv[e] * out[rc[e]]; out[c] -= s / diag[c]; }
+    };
+    const dot = (p1, p2) => { let d = 0; for (let c = 0; c < n; c++) d += p1[c] * p2[c]; return d; };
+    let top = 0; for (let c = 0; c < n; c++) if (kind[c]) top = Math.max(top, Math.abs(b[c]) / diag[c]);
+    const lim = this.tol * top;
+    const worst = () => { let m = 0; for (let c = 0; c < n; c++) if (kind[c]) m = Math.max(m, Math.abs(r[c]) / diag[c]); return m; };
+    let rho = 1, alpha = 1, om = 1;
+    const fresh = () => { mul(x, v); for (let c = 0; c < n; c++) { r[c] = kind[c] ? b[c] - v[c] : 0; r0[c] = r[c]; p[c] = 0; v[c] = 0; } rho = 1; alpha = 1; om = 1; };
+    fresh();
+    for (let it = 0; it < this.maxIter; it++) {
+      if (!(worst() > lim)) { fresh(); if (!(worst() > lim)) return; }
+      const rho1 = dot(r0, r);
+      if (rho1 === 0) { r0.set(r); rho = 1; alpha = 1; om = 1; p.fill(0); v.fill(0); continue; }
+      const beta = rho1 / rho * (alpha / om);
+      for (let c = 0; c < n; c++) p[c] = r[c] + beta * (p[c] - om * v[c]);
+      pre(p, y); mul(y, v);
+      alpha = rho1 / dot(r0, v);
+      for (let c = 0; c < n; c++) { x[c] += alpha * y[c]; r[c] -= alpha * v[c]; }
+      this.iters++;
+      if (!(worst() > lim)) continue;
+      pre(r, sv); mul(sv, t);
+      const tt = dot(t, t); om = tt > 0 ? dot(t, r) / tt : 0;
+      for (let c = 0; c < n; c++) { x[c] += om * sv[c]; r[c] -= om * t[c]; }
+      rho = rho1;
+      if (om === 0) return;
+    }
+  }
+  // The faces the solve does not give, and the velocity of each cell.
+  outer(kick) {
+    const { nx, ny, FU, FV, KU, KV, dx, hub, hu, hv } = this, NV = nx + 1;
     // Links between dry cells: the velocity of the surface at their two
     // sides, then the mean of the known parallel links next to them.
     const edge = [];
@@ -345,52 +469,15 @@ export class Links2D extends Luke2D {
       }
     }
   }
-  // BiCGStab over the wet cells for the rows diag, aW, aE, aS, aN, with one
-  // symmetric Gauss-Seidel sweep as the preconditioner. Stops when the
-  // largest residual over its diagonal is tol times the largest right side
-  // over its diagonal.
-  bicg(diag, aW, aE, aS, aN, b, x) {
-    const { nx, n, kind } = this;
-    const W = this.bw ??= Array.from({ length: 7 }, () => new Float64Array(n)), [r, r0, p, v, sv, t, y] = W;
-    const mul = (q, out) => { for (let c = 0; c < n; c++) out[c] = kind[c] ? diag[c] * q[c] + (aW[c] ? aW[c] * q[c - 1] : 0) + (aE[c] ? aE[c] * q[c + 1] : 0) + (aS[c] ? aS[c] * q[c - nx] : 0) + (aN[c] ? aN[c] * q[c + nx] : 0) : 0; };
-    const pre = (q, out) => {
-      for (let c = 0; c < n; c++) out[c] = kind[c] ? (q[c] - (aW[c] ? aW[c] * out[c - 1] : 0) - (aS[c] ? aS[c] * out[c - nx] : 0)) / diag[c] : 0;
-      for (let c = n - 1; c >= 0; c--) if (kind[c]) out[c] -= ((aE[c] ? aE[c] * out[c + 1] : 0) + (aN[c] ? aN[c] * out[c + nx] : 0)) / diag[c];
-    };
-    const dot = (p1, p2) => { let d = 0; for (let c = 0; c < n; c++) d += p1[c] * p2[c]; return d; };
-    // residuals are measured over the diagonal, so that a short link does not set the scale
-    let top = 0; for (let c = 0; c < n; c++) if (kind[c]) top = Math.max(top, Math.abs(b[c]) / diag[c]);
-    const lim = this.tol * top;
-    const worst = () => { let m = 0; for (let c = 0; c < n; c++) if (kind[c]) m = Math.max(m, Math.abs(r[c]) / diag[c]); return m; };
-    // the residual from the rows themselves; the recurrence below drifts from it
-    const fresh = () => { mul(x, v); for (let c = 0; c < n; c++) { r[c] = kind[c] ? b[c] - v[c] : 0; r0[c] = r[c]; p[c] = 0; v[c] = 0; } rho = 1; alpha = 1; om = 1; };
-    let rho = 1, alpha = 1, om = 1;
-    fresh();
-    for (let it = 0; it < this.maxIter; it++) {
-      if (!(worst() > lim)) { fresh(); if (!(worst() > lim)) return; }
-      const rho1 = dot(r0, r);
-      if (rho1 === 0) { r0.set(r); rho = 1; alpha = 1; om = 1; p.fill(0); v.fill(0); continue; }
-      const beta = rho1 / rho * (alpha / om);
-      for (let c = 0; c < n; c++) p[c] = r[c] + beta * (p[c] - om * v[c]);
-      pre(p, y); mul(y, v);
-      alpha = rho1 / dot(r0, v);
-      for (let c = 0; c < n; c++) { x[c] += alpha * y[c]; r[c] -= alpha * v[c]; }
-      this.iters++;
-      if (!(worst() > lim)) continue;
-      pre(r, sv); mul(sv, t);
-      const tt = dot(t, t); om = tt > 0 ? dot(t, r) / tt : 0;
-      for (let c = 0; c < n; c++) { x[c] += om * sv[c]; r[c] -= om * t[c]; }
-      rho = rho1;
-      if (om === 0) return;
-    }
-  }
+  // The velocity (m/s) at the point nearest() left.
+  along() { this.velocity(this.px, this.py, this.pb); }
   // The velocity (m/s) at the point (x, y), in cells: each component linear
   // between the four links around the point that carry it. Walls mirror.
-  velocity(x, y) {
-    const { nx, ny, FU, FV, KU, KV, dx } = this;
+  velocity(x, y, body) {
+    const { nx, ny, dx, mn, mb, mv } = this, k = 1 / dx;
+    const get = (c) => { for (let q = 4 * c, e = q + mn[c]; q < e; q++) if (mb[q] === body) return mv[q]; return NaN; };
     for (let tag = 0; tag < 2; tag++) {
-      const W = tag ? FV : FU, K = tag ? KV : KU;
-      const p = tag ? x - 0.5 : x, q = tag ? y : y - 0.5, i0 = Math.floor(p), j0 = Math.floor(q), tx = p - i0, ty = q - j0;
+      const p = tag ? x - 0.5 : x, q = tag ? y : y - 0.5, i0 = Math.floor(p), j0 = Math.floor(q), tx = p - i0, ty = q - j0, st = tag ? nx : 1;
       let s = 0, w = 0;
       for (let b = 0; b < 2; b++) for (let a = 0; a < 2; a++) {
         const wt = (a ? tx : 1 - tx) * (b ? ty : 1 - ty);
@@ -398,10 +485,10 @@ export class Links2D extends Luke2D {
         let i = i0 + a, j = j0 + b;
         if (tag) { if (i < 0) i = -1 - i; else if (i >= nx) i = 2 * nx - 1 - i; if (j <= 0 || j >= ny) { w += wt; continue; } }
         else { if (j < 0) j = -1 - j; else if (j >= ny) j = 2 * ny - 1 - j; if (i <= 0 || i >= nx) { w += wt; continue; } }
-        const c = i + nx * j;
-        if (K[c] === 1) { s += wt * W[c]; w += wt; }
+        const c = i + nx * j, hi = get(c), lo = get(c - st);
+        if (hi === hi && lo === lo) { s += wt * (hi - lo); w += wt; }
       }
-      const v = w > 0 ? s / w * dx : 0;
+      const v = w > 0 ? s / w * k : 0;
       if (tag) this.iv = v; else this.iu = v;
     }
   }
@@ -412,17 +499,20 @@ export class Links2D extends Luke2D {
     const { nx, ny, oXU, oYV, opU, opV, oUx, oUy, oVx, oVy, ohub, ohubx, ohuby, ohubp } = this, NV = nx + 1;
     const i0 = Math.min(nx - 1, Math.max(0, Math.floor(qx))), j0 = Math.min(ny - 1, Math.max(0, Math.floor(qy)));
     let best = Infinity;
+    let tag = 0, cell = 0;
     const piece = (x0, y0, p0, h, body) => {
       if (!ohub[h]) return;
       const ex = ohubx[h] - x0, ey = ohuby[h] - y0, l2 = ex * ex + ey * ey;
       const t = l2 > 1e-24 ? Math.min(1, Math.max(0, ((qx - x0) * ex + (qy - y0) * ey) / l2)) : 0;
       const x = x0 + t * ex, y = y0 + t * ey, d2 = (qx - x) ** 2 + (qy - y) ** 2;
-      if (d2 < best) { best = d2; this.px = x; this.py = y; this.pp = p0 + t * (ohubp[h] - p0); this.pb = body; }
+      if (d2 < best) { best = d2; this.px = x; this.py = y; this.pp = p0 + t * (ohubp[h] - p0); this.pb = body; this.pc = cell; this.ptag = tag; this.pt = t; this.ph = h; }
     };
     // first the pieces that face the same way, then, if there is none, any piece
     for (let any = 0; any < 2 && best === Infinity; any++) for (let j = Math.max(0, j0 - 2); j <= Math.min(ny - 1, j0 + 2); j++) for (let i = Math.max(0, i0 - 2); i <= Math.min(nx - 1, i0 + 2); i++) {
       const c = i + nx * j;
+      tag = 0; cell = c;
       if (oXU[c] === oXU[c] && (any || oUx[c] * ax + oUy[c] * ay > -0.5)) { piece(oXU[c], j + 0.5, opU[c], i + NV * j, this.obU[c]); piece(oXU[c], j + 0.5, opU[c], i + NV * (j + 1), this.obU[c]); }
+      tag = 1;
       if (oYV[c] === oYV[c] && (any || oVx[c] * ax + oVy[c] * ay > -0.5)) { piece(i + 0.5, oYV[c], opV[c], i + NV * j, this.obV[c]); piece(i + 0.5, oYV[c], opV[c], i + 1 + NV * j, this.obV[c]); }
     }
     return best < Infinity;
@@ -468,53 +558,90 @@ export class Links2D extends Luke2D {
       f[c] += flux[c] - out + cc[c] * (so - W[c]);
     }
   }
+  // The normal of each cut cell: of the six lines whose slope is a
+  // difference of the sums of f over the three columns or the three rows
+  // around the cell (backward, centred, forward), the one that, holding
+  // the cell's own f, leaves the smallest sum of squared differences from f
+  // over the cells around it (ELVIRA, Pilliod and Puckett 2004). One of the
+  // six is exact for a straight surface, which the 3 x 3 gradient of f
+  // (Youngs) is not: its error in the wet length of a face does not shrink
+  // with the grid, and where the water runs along the surface the fluxes
+  // leave a ripple a few cells long that grows with the distance run.
+  // Cells past a wall are left out of the sums of squares.
+  normals() {
+    super.normals();
+    if (!this.elvira) return;
+    const { nx, ny, f, mx, my } = this, col = [0, 0, 0], row = [0, 0, 0];
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const c = i + nx * j, fc = f[c];
+      if (!(fc > 1e-10 && fc < 1 - 1e-10)) continue;
+      const F = (a, b) => f[this.at(i + a, j + b)];
+      for (let q = 0; q < 3; q++) { col[q] = F(q - 1, -1) + F(q - 1, 0) + F(q - 1, 1); row[q] = F(-1, q - 1) + F(0, q - 1) + F(1, q - 1); }
+      // water below (sy = 1) or above, to the left (sx = 1) or the right
+      const sy = row[0] >= row[2] ? 1 : -1, sx = col[0] >= col[2] ? 1 : -1;
+      let best = Infinity, bx = mx[c], by = my[c];
+      for (let q = 0; q < 6; q++) {
+        let ax, ay;
+        if (q < 3) { const m = q === 0 ? col[1] - col[0] : q === 1 ? 0.5 * (col[2] - col[0]) : col[2] - col[1]; ax = -sy * m * sy; ay = sy; }
+        else { const m = q === 3 ? row[1] - row[0] : q === 4 ? 0.5 * (row[2] - row[0]) : row[2] - row[1]; ax = sx; ay = -sx * m * sx; }
+        // columns hold sy times the height: the surface y = sy m x has the normal sy (-sy m, 1)
+        const sum = Math.abs(ax) + Math.abs(ay), m1 = Math.abs(ax) / sum, m2 = Math.abs(ay) / sum, ex = ax >= 0 ? 1 : -1, ey = ay >= 0 ? 1 : -1;
+        const alpha = Luke2D.alphaOf(m1, m2, fc);
+        let err = 0;
+        for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) {
+          if ((a === 0 && b === 0) || i + a < 0 || i + a >= nx || j + b < 0 || j + b >= ny) continue;
+          const d = Luke2D.area(m1, m2, alpha - m1 * a * ex - m2 * b * ey) - f[c + a + nx * b];
+          err += d * d;
+        }
+        if (err < best) { best = err; bx = ax; by = ay; }
+      }
+      mx[c] = bx; my[c] = by;
+    }
+  }
   start() { if (!this.started) { this.geometry(); this.hubs(); this.settle(); this.started = true; } }
   faces(dt) {
     const { n, FU, FV } = this, U = this.U ??= new Float64Array(n), V = this.V ??= new Float64Array(n);
     this.start();
     for (let c = 0; c < n; c++) { U[c] = FU[c] * dt; V[c] = FV[c] * dt; }
   }
-  // Kinetic energy as the solve has it and as the faces have it, potential
-  // energy with the centroid of the water under each cell's PLIC line.
+  // Kinetic energy and momentum from the faces (each face's velocity times
+  // the water in the unit square around it), potential energy with the
+  // centroid of the water under each cell's PLIC line, volume, the volume of
+  // the free water.
   energy() {
     this.start();
-    const { nx, ny, f, g, dx, kind, phi, KU, KV, psU, psV, thU, thV } = this;
-    let t = 0, pe = 0, vol = 0;
+    const { nx, ny, f, g, dx, KU, KV, FU, FV } = this;
+    let pe = 0, vol = 0, t2 = 0, px = 0, py = 0, fv = 0;
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const c = i + nx * j;
-      if (i > 0 && KU[c] === 1) t += kind[c] && kind[c - 1] ? (phi[c] - phi[c - 1]) ** 2 : (psU[c] - phi[kind[c] ? c : c - 1]) ** 2 / thU[c];
-      if (j > 0 && KV[c] === 1) t += kind[c] && kind[c - nx] ? (phi[c] - phi[c - nx]) ** 2 : (psV[c] - phi[kind[c] ? c : c - nx]) ** 2 / thV[c];
       vol += f[c];
+      if (this.cls[c] === 3) fv += f[c];
       if (f[c] >= 1) pe += j + 0.5;
       else if (f[c] > 0) { let below = 0; for (let q = 0; q < 8; q++) below += this.strip(c, 1, -1, (q + 0.5) / 8) / 8; pe += j * f[c] + f[c] - below; }
+      // each face's velocity, and its square, times the water in the unit square around it
+      if (i > 0 && KU[c]) { const w = this.strip(c - 1, 0, 1, 0.5) + this.strip(c, 0, -1, 0.5); t2 += FU[c] ** 2 * w; px += FU[c] * w; }
+      if (j > 0 && KV[c]) { const w = this.strip(c - nx, 1, 1, 0.5) + this.strip(c, 1, -1, 0.5); t2 += FV[c] ** 2 * w; py += FV[c] * w; }
     }
-    // The same from the faces: each face's velocity squared times the water in the unit square around it.
-    let t2 = 0;
-    const { FU, FV } = this;
-    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-      const c = i + nx * j;
-      if (i > 0 && KU[c]) t2 += FU[c] ** 2 * (this.strip(c - 1, 0, 1, 0.5) + this.strip(c, 0, -1, 0.5));
-      if (j > 0 && KV[c]) t2 += FV[c] ** 2 * (this.strip(c - nx, 1, 1, 0.5) + this.strip(c, 1, -1, 0.5));
+    const ke = 0.5 * t2 * dx ** 4;
+    return { ke, ke2: ke, pe: pe * g * dx * dx * dx, vol: vol * dx * dx, free: fv * dx * dx, px: px * dx ** 3, py: py * dx ** 3 };
+  }
+  // The fastest face with water on one of its sides (cells per second).
+  fastest() {
+    const { nx, n, f, FU, FV } = this;
+    this.start();
+    let top = 0;
+    for (let c = 0; c < n; c++) {
+      if (c % nx > 0 && (f[c] > 0 || f[c - 1] > 0)) top = Math.max(top, Math.abs(FU[c]));
+      if (c >= nx && (f[c] > 0 || f[c - nx] > 0)) top = Math.max(top, Math.abs(FV[c]));
     }
-    // momentum, from the same faces
-    let px = 0, py = 0;
-    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-      const c = i + nx * j;
-      if (i > 0 && KU[c]) px += FU[c] * (this.strip(c - 1, 0, 1, 0.5) + this.strip(c, 0, -1, 0.5));
-      if (j > 0 && KV[c]) py += FV[c] * (this.strip(c - nx, 1, 1, 0.5) + this.strip(c, 1, -1, 0.5));
-    }
-    // free water, by cell
-    let t3 = 0, fv = 0;
-    for (let c = 0; c < this.n; c++) if (this.cls[c] === 3) { t3 += f[c] * (this.ux[c] ** 2 + this.uy[c] ** 2); fv += f[c]; }
-    return { ke: 0.5 * t + 0.5 * t3 * dx ** 4, ke2: 0.5 * t2 * dx ** 4, pe: pe * g * dx * dx * dx, vol: vol * dx * dx, free: fv * dx * dx, px: px * dx ** 3, py: py * dx ** 3 };
+    return top;
   }
   // One step of length dt, in parts that keep the fastest face below the
   // share cfl of a cell.
   step(dt) {
     let left = dt;
     while (left > 1e-15) {
-      this.faces(1);
-      let top = 0; for (let c = 0; c < this.n; c++) top = Math.max(top, Math.abs(this.U[c]), Math.abs(this.V[c]));
+      const top = this.fastest();
       const part = Math.min(left, top > 0 ? this.cfl / top : left);
       this.part(part); left -= part;
     }
@@ -547,12 +674,15 @@ export class Links2D extends Luke2D {
     // fixed point Phi changes at the rate -(|u|^2 / 2 + g y), so the
     // crossings as they are take half a part of it and the solve is
     // repeated. Its faces sum to zero on the same cells as before.
-    const half = (x, y) => { this.velocity(x, y); return 0.5 * dt * (0.5 * (this.iu * this.iu + this.iv * this.iv) + g * dx * y); };
+    const half = (x, y, cu, cv, c) => {
+      this.iu = cu[c] * dx; this.iv = cv[c] * dx;
+      return 0.5 * dt * (0.5 * (this.iu * this.iu + this.iv * this.iv) + dx * (g * y + this.gx * x));
+    };
     const hU = this.hU ??= new Float64Array(n), hV = this.hV ??= new Float64Array(n);
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const c = i + nx * j;
-      hU[c] = XU[c] === XU[c] ? half(XU[c], j + 0.5) : 0;
-      hV[c] = YV[c] === YV[c] ? half(i + 0.5, YV[c]) : 0;
+      hU[c] = XU[c] === XU[c] ? half(XU[c], j + 0.5, this.cUx, this.cUy, c) : 0;
+      hV[c] = YV[c] === YV[c] ? half(i + 0.5, YV[c], this.cVx, this.cVy, c) : 0;
     }
     for (let c = 0; c < n; c++) { psU[c] -= hU[c]; psV[c] -= hV[c]; }
     this.hubs(); this.settle(0.5 * dt);
@@ -598,23 +728,71 @@ export class Links2D extends Luke2D {
     // Each crossing keeps the body its psi came from and the velocity there.
     const carry = (qx, qy, ax, ay) => {
       this.pb = -1; this.iu = this.iv = 0;
-      if (!this.nearest(qx, qy, ax, ay)) { this.orphans = (this.orphans || 0) + 1; return NaN; }
-      this.velocity(this.px, this.py);
+      if (!this.nearest(qx, qy, ax, ay)) return NaN;
+      this.along();
       const u = this.iu, v = this.iv;
-      return this.pp - dt * (0.5 * (u * u + v * v) + 0.5 * g * dx * (this.py + qy)) + dx * (u * (qx - this.px) + v * (qy - this.py));
+      return this.pp - dt * (0.5 * (u * u + v * v) + 0.5 * dx * (g * (this.py + qy) + this.gx * (this.px + qx))) + dx * (u * (qx - this.px) + v * (qy - this.py));
     };
+    // A crossing at a solved cell all of whose water was free before the
+    // part has no surface it moved from, even when another body's surface
+    // is near: it is new (orU, orV), and gets psi from its own water below.
+    const orU = this.orU ??= new Uint8Array(n), orV = this.orV ??= new Uint8Array(n);
+    const fresh = (w) => fm[w] > (1 - 1e-9) * f[w];
+    const todo = [];
+    this.orphans ??= 0;
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const c = i + nx * j;
-      psU[c] = 0; psV[c] = 0;
-      if (XU[c] === XU[c]) { psU[c] = carry(XU[c], j + 0.5, nUx[c], nUy[c]); srcU[c] = this.pb; cuU[c] = this.iu; cvU[c] = this.iv; }
-      if (YV[c] === YV[c]) { psV[c] = carry(i + 0.5, YV[c], nVx[c], nVy[c]); srcV[c] = this.pb; cuV[c] = this.iu; cvV[c] = this.iv; }
+      psU[c] = 0; psV[c] = 0; orU[c] = 0; orV[c] = 0;
+      if (XU[c] === XU[c]) { psU[c] = fresh(kind[c] ? c : c - 1) ? NaN : carry(XU[c], j + 0.5, nUx[c], nUy[c]); srcU[c] = this.pb; cuU[c] = this.iu; cvU[c] = this.iv; if (psU[c] !== psU[c]) { orU[c] = 1; todo.push(c, 0); this.orphans++; } }
+      if (YV[c] === YV[c]) { psV[c] = fresh(kind[c] ? c : c - nx) ? NaN : carry(i + 0.5, YV[c], nVx[c], nVy[c]); srcV[c] = this.pb; cuV[c] = this.iu; cvV[c] = this.iv; if (psV[c] !== psV[c]) { orV[c] = 1; todo.push(c, 1); this.orphans++; } }
     }
-    // A crossing with no surface near it before the part is on water that
-    // was free. It takes psi from the nearest crossing that has one, along
-    // the velocity of its own water, and that crossing's body. The first
-    // crossing of water with no such neighbour starts a body at zero.
-    const todo = [];
-    for (let c = 0; c < n; c++) { if (psU[c] !== psU[c]) todo.push(c, 0); if (psV[c] !== psV[c]) todo.push(c, 1); }
+    // A body none of whose crossings has a source was free water before the
+    // part: velocities by cell, which need not be the gradient of anything.
+    // Its potential is the one whose differences between its cells miss
+    // those velocities least in the sum of squares, and psi at a crossing
+    // is that potential taken from the cell to the crossing with the cell's
+    // velocity. psi taken from crossing to crossing instead depends on the
+    // path (links3d.mjs).
+    if (todo.length) {
+      const lab = this.lab, state = new Uint8Array(this.bodies), loc = this.loc ??= new Int32Array(n);
+      const wetOf = (c, tag) => kind[c] ? c : c - (tag ? nx : 1);
+      for (let c = 0; c < n; c++) { if (XU[c] === XU[c]) state[lab[wetOf(c, 0)]] |= psU[c] === psU[c] ? 1 : 2; if (YV[c] === YV[c]) state[lab[wetOf(c, 1)]] |= psV[c] === psV[c] ? 1 : 2; }
+      for (let b = 0; b < this.bodies; b++) {
+        if (state[b] !== 2) continue;
+        const cells = [];
+        for (let c = 0; c < n; c++) if (lab[c] === b) { loc[c] = cells.length; cells.push(c); }
+        const m = cells.length, uc = new Float64Array(2 * m), rhs = new Float64Array(m), x = new Float64Array(m), r = new Float64Array(m), p = new Float64Array(m), Ap = new Float64Array(m);
+        for (let e = 0; e < m; e++) { const c = cells[e]; uc[2 * e] = pu[c] / f[c]; uc[2 * e + 1] = pv[c] / f[c] - 0.5 * fall * fm[c] / f[c]; }
+        const nbr = (c, a, sg) => { const q = (a ? Math.floor(c / nx) : c % nx) + sg, st = a ? nx : 1; return q >= 0 && q < (a ? ny : nx) && lab[c + sg * st] === b ? loc[c + sg * st] : -1; };
+        for (let e = 0; e < m; e++) for (let a = 0; a < 2; a++) for (let sg = -1; sg <= 1; sg += 2) { const o = nbr(cells[e], a, sg); if (o >= 0) rhs[e] -= sg * 0.5 * (uc[2 * e + a] + uc[2 * o + a]); }
+        const mul = (v, out) => { for (let e = 0; e < m; e++) { let t = 0; for (let a = 0; a < 2; a++) for (let sg = -1; sg <= 1; sg += 2) { const o = nbr(cells[e], a, sg); if (o >= 0) t += v[e] - v[o]; } out[e] = t; } };
+        let rr = 0; for (let e = 0; e < m; e++) { r[e] = rhs[e]; p[e] = r[e]; rr += r[e] * r[e]; }
+        const stop = 1e-24 * rr;
+        for (let it = 0; it < 4 * m && rr > stop && rr > 0; it++) {
+          mul(p, Ap);
+          let pAp = 0; for (let e = 0; e < m; e++) pAp += p[e] * Ap[e];
+          if (!(pAp > 0)) break;
+          const al = rr / pAp; let r2 = 0;
+          for (let e = 0; e < m; e++) { x[e] += al * p[e]; r[e] -= al * Ap[e]; r2 += r[e] * r[e]; }
+          const be = r2 / rr; rr = r2;
+          for (let e = 0; e < m; e++) p[e] = r[e] + be * p[e];
+        }
+        const id = ids++;
+        for (let t = todo.length - 2; t >= 0; t -= 2) {
+          const c = todo[t], tag = todo[t + 1], w = wetOf(c, tag);
+          if (lab[w] !== b) continue;
+          const e = loc[w], i = c % nx, j = (c - i) / nx, qx = tag ? i + 0.5 : XU[c], qy = tag ? YV[c] : j + 0.5;
+          const val = dx * dx * (x[e] + uc[2 * e] * (qx - (w % nx + 0.5)) + uc[2 * e + 1] * (qy - (Math.floor(w / nx) + 0.5)));
+          if (tag) { psV[c] = val; srcV[c] = id; cuV[c] = uc[2 * e] * dx; cvV[c] = uc[2 * e + 1] * dx; } else { psU[c] = val; srcU[c] = id; cuU[c] = uc[2 * e] * dx; cvU[c] = uc[2 * e + 1] * dx; }
+          todo.splice(t, 2);
+        }
+        this.made = (this.made || 0) + 1;
+      }
+    }
+    // A crossing with no surface near it before the part, on a body that
+    // has others with one, is on water that was free. It takes psi from the
+    // nearest crossing that has one, along the velocity of its own water,
+    // and that crossing's body.
     let wu = 0, wv = 0;
     const own = (c, tag) => {
       const a = c - (tag ? nx : 1), fr = ocls[a] === 3 ? a : ocls[c] === 3 ? c : -1, w = kind[a] ? a : c;
@@ -688,7 +866,8 @@ export class Links2D extends Luke2D {
     // of psi on a piece of surface gives momentum along the normal only:
     // the part of the impulse along n passes to psi at the crossings of the
     // cell, each standing for the length dx / |n_axis|. The part along the
-    // surface has no potential flow to go to and is lost here.
+    // surface has no potential flow to go to and is lost here. A new
+    // crossing already has psi from the free water itself.
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const e = i + nx * j, m = fm[e];
       if (!(m > 1e-14) || cls[e] === 3) continue;
@@ -697,8 +876,8 @@ export class Links2D extends Luke2D {
       const k = hasW + hasE + hasS + hasN;
       if (!k) { this.sunk = (this.sunk || 0) + m; continue; }
       const hit = (ps, c, qx, qy, ax, ay, along) => {
-        if (!this.nearest(qx, qy, ax, ay)) return;
-        this.velocity(this.px, this.py);
+        if ((ps === psU ? orU : orV)[c] || !this.nearest(qx, qy, ax, ay)) return;
+        this.along();
         ps[c] += m / k * dx * ((uf - this.iu) * ax + (vf - this.iv) * ay) * Math.abs(along);
       };
       if (hasW) hit(psU, e, XU[e], j + 0.5, nUx[e], nUy[e], nUx[e]);
