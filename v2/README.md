@@ -2,8 +2,9 @@
 
 A two-dimensional lab, on the CPU, for a formulation that stores no velocity
 and solves for no pressure. It is not in the page. Waves and free fall are
-scored against v1 below; the dam break fails at the far wall. It has no
-ball, no bubbles and no third dimension yet.
+scored against v1 below. The dam break runs through the impact on the far
+wall; a jet that lands on its own water still fails. It has no ball, no
+bubbles and no third dimension yet.
 
 ## The formulation
 
@@ -45,6 +46,28 @@ One part of a step (`lab/links2d.mjs`):
 
 For a wave of small amplitude steps 3 to 5 are kick, drift, kick. The cost
 is two solves a part.
+
+Three more rules, for water that meets or leaves the solved cells:
+
+- **Free water.** A wet cell is solved when it is in a block of two by two
+  wet centres, or next to such a cell. Narrower water has no values of
+  `Phi` but those on its own links, and the pressure across it is of the
+  order of its width. It moves in free flight: each cell of it holds its own
+  velocity, its momentum moves with the water through the faces, and gravity
+  acts as half a part before and after the transport. A cell with no solve
+  has no pressure to keep water out, so water that would fill it past 1
+  stays in the cell it was leaving.
+- **Bodies.** The solved cells joined through faces are a body, and `psi`
+  of a body is free by a constant. When the surface first runs from one body
+  to another, the constant between them is the difference of `psi` where
+  they meet, and the smaller body is shifted by it.
+- **Landing.** Free water that comes to a cell of the surface joins it at
+  the velocity `u` of the flow there. The momentum of a potential flow is
+  the integral of `psi n` over its surface, so a change of `psi` on a piece
+  of surface gives momentum along the normal `n` only. The part of the
+  impulse `m (u_free - u)` along `n` passes to `psi` there. The part along
+  the surface has no potential flow to go to and is lost: it is the vortex
+  sheet a potential cannot hold.
 
 Numbers that are free: the grid, the solver tolerance (1e-12), the share of
 a cell the fastest face may move in a part (0.4). One numerical floor:
@@ -105,33 +128,87 @@ to move, 160 x 64 cells (`node v2/lab/energy.mjs`):
 
 | case | 0.06 s | 0.12 s | 0.15 s | 0.24 s |
 |---|---|---|---|---|
-| smooth hump on a layer | 0.9996 | 0.9992 | 0.9981 | 0.9876 |
-| column on a dry floor | 1.0024 | 1.0089 | 1.0100 | |
-| column on a wet floor | 1.0032 | 1.0217 | 1.0354 | |
+| smooth hump on a layer | 0.9994 | 0.9952 | 0.9962 | 0.9903 |
+| column on a dry floor | 1.0022 | 1.0097 | 1.0120 | 1.0158 |
+| column on a wet floor | 1.0037 | 1.0206 | 1.0286 | 1.0463 |
+
+The kinetic energy is the form of the solve plus that of the free water.
+Summed from the face velocities it reads up to 0.5% differently (hump
+1.0001 at 0.12 s).
 
 Before the half part (step 3) the wet-floor case read 1.074 at 0.15 s and
 1.037 with parts a quarter as long, so about half of its excess was the
 time stepping. Before the Shortley and Weller face the hump read 0.9928 at
 0.15 s. What remains in the two columns does not shrink with the part
-length. The wet-floor run was not finite at 0.24 s before these changes,
-after the jet from the foot of the column closes a cavity, and has not been
-rerun past 0.15 s.
+length.
+
+**The wet-floor case fails after 0.24 s** (energy 6.6 at 0.30 s). Traced:
+at 0.2057 s the jet from the foot of the column lands on its own layer and
+closes a cavity. `psi` then differs by 0.052 m^2/s between two surface
+points 0.9 cells apart on one body, which is 20 m/s. That difference is the
+circulation around the cavity. It is real, and a single-valued `Phi` cannot
+hold it.
+
+Disc of water thrown at (1, 1.5) m/s, 0.25 s, 96 x 64 cells
+(`node v2/lab/drop.mjs --R=0.4,0.8,1.2,1.5,2,3,6`). The centre of mass follows a parabola. Before the
+free water rule a disc with no wet centre stopped in the air.
+
+| radius, cells | 0.4 | 0.8 | 1.2 | 1.5 | 2 | 3 | 6 |
+|---|---|---|---|---|---|---|---|
+| centre off the parabola, cells, in 26 to 32 cells of flight | 6.3 | 0.75 | 0.39 | 0.19 | 0.13 | 0.05 | 0.01 |
+| energy / first | 1.024 | 1.006 | 1.005 | 1.012 | 0.993 | 0.996 | 0.998 |
+| volume change | 7e-16 | 4e-16 | 2e-12 | 2e-11 | 1e-10 | 3e-10 | 1e-10 |
+| moves as | free | free | free | solved | solved | solved | solved |
+
+The 0.4 cell disc is held in 5 cells, none of them half full, and PLIC
+places water that thin wrongly: its centre is 6.3 cells off after 32.
+
+Disc thrown at (1, -1) m/s into a pool 12 cells deep, 128 x 40 cells
+(`node v2/lab/land.mjs --R=0.8,1.2,3,6`). The side walls are 52 cells away,
+so the horizontal momentum of all the water has to stay that of the disc.
+
+| radius, cells | 0.8 | 1.2 | 3 | 6 |
+|---|---|---|---|---|
+| horizontal momentum / first, 0.04 s | 0.20 | 0.03 | 0.77 | 0.83 |
+| horizontal momentum / first, 0.10 s | 0.18 | -0.01 | 0.35 | 0.86 |
+| energy / first at 0.12 s | 0.997 | 0.994 | 0.983 | 1.004 |
+| volume change | -9e-12 | 1e-12 | -7e-5 | -6e-5 |
+
+**Horizontal momentum is not conserved on landing.** Free water loses the
+part along the surface by the landing rule. For a solved disc the loss was
+not traced. What the model drops there is the difference of `psi` between
+the two surfaces along the contact, which is the same vortex sheet. Before
+the bodies rule the 3 cell disc raised the energy 16 times.
+
+The same 8 mm disc dropped at 1 m/s on three grids
+(`node v2/lab/land.mjs --R=0.8 --U=0 --PER=1,2,4`), kinetic energy of all
+the water over that of the disc at the start:
+
+| disc radius, cells | 0.8 (free) | 1.6 | 3.2 |
+|---|---|---|---|
+| 0.04 s | 0.79 | 0.85 | 1.13 |
+| 0.06 s | 0.39 | 0.51 | 0.76 |
+| 0.10 s | 0.17 | 0.13 | 0.28 |
+
+The three grids do not agree, so the landing of free water is not shown to
+converge to the landing of resolved water. A finer grid was not run.
 
 Dam break of Martin and Moyce, 320 x 64 cells, 20 per `a`
-(`node v2/lab/dam.mjs --T=0.5`):
+(`node v2/lab/dam.mjs --T=0.6`):
 
 | | v2 | v1 (main README) |
 |---|---|---|
-| energy / initial at 0.1 to 0.5 s | 1.006, 1.012, 1.030, 1.004, 1.019 | 0.985 to 0.999 at 0.4 s |
+| energy / initial at 0.1 to 0.5 s | 1.006, 1.017, 1.017, 1.018, 0.999 | 0.985 to 0.999 at 0.4 s |
 | front against the experiment, rms | 0.82 `a` ahead | 0.58 to 0.91 `a` ahead |
-| volume change | -1.7e-9 | |
+| volume change to 0.6 s | -2.9e-9 | |
 
-v2 is not better than v1 here, and **it does not get through the impact on
-the far wall**. At 0.537 s the water climbing the wall is one cell wide and
-broken by gaps under a cell, the links there read 4 to 7 m/s, and at 0.546 s
-a drop with one wet cell moves at 43 m/s. The first version of this file
-said the run goes through the impact. That was true of the first-order time
-stepping only, and it fails the same way with either surface link now.
+v2 is not better than v1 here. It now runs through the impact on the far
+wall at 0.52 s: the fastest face reads 4.5 m/s at 0.55 s and none reads
+8 m/s before 0.72 s, where the run before the free water and bodies rules
+had a drop at 43 m/s at 0.546 s and was not finite. From 0.65 s the water
+climbing the wall breaks into up to 8 bodies and the volume change grows to
+-3.0e-4 at 0.7 s. By 0.74 s it is at the lid of the box, 3.2 `a` up, and
+the run was not taken further.
 
 Published numbers for context, not run here and on different cases:
 interFoam needs about 380 cells per wavelength and still has the crest
@@ -186,22 +263,23 @@ tripled the period error).
 
 ## Not there yet
 
-- **Water the grid cannot resolve as a potential.** A sheet or a jet one
-  cell wide, a neck or a gap under a cell, a drop of one wet cell: the
-  crossings on its two sides hold values that are not tied to each other,
-  and the dam break fails there (above). A drop with no wet centre has no
-  surface point at all and loses its velocity. Pressure across water this
-  thin is of the order of its thickness, so the consistent model for it is
-  free flight with its own momentum, and its momentum has to pass to the
-  surface potential where it lands. Not built.
-- Energy rises 1% to 3.5% in the two column collapses (above). The cause of
+- **A body of water that meets itself.** A jet that lands on its own water
+  closes a loop, and the circulation around the loop is left as a jump of
+  `psi` (wet-floor case above). It needs a jump of `Phi` carried on a cut
+  through the water, or vorticity as state. Not built.
+- **Momentum along the surface is lost when water meets water** (landing
+  table above), for the same reason: no vortex sheet.
+- Free water smaller than half a cell is placed wrongly (0.4 cell disc
+  above). Volume changes by 6e-5 to 7e-5 when a solved body merges with
+  another: a solved cell that pushes water into a full cell with no solve
+  is clipped.
+- Energy rises 1% to 4.6% in the two column collapses (above). The cause of
   the part that is not time stepping is not isolated.
 - A potential holds no vorticity. `tools/f-detail.js` measures that v1's
   interior is not irrotational in a fast drag (circulation 25 to 40 mm/s rms
   against 66 to 96 mm/s speed); whether that is physical is not known.
-- Two bodies of water that meet are not brought to one gauge. A closed
-  cavity is treated as a vacuum and collapses; it needs one unknown
-  constant, which is one more row of the solve.
+- A closed cavity is treated as a vacuum and collapses; it needs one
+  unknown constant, which is one more row of the solve.
 - No solid, no third dimension, no GPU version, so no speed is measured. A
   part has two solves over the wet cells with a matrix that is not
   symmetric (BiCGStab in the lab, 54 to 92 iterations a part to 1e-12) and

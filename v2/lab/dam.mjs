@@ -41,7 +41,7 @@ for (let s = 0; s <= Math.round(T * DT); s++) {
 }
 const ms = performance.now() - t0;
 const at = (t, col) => { const i = series.findIndex((r) => r[0] >= t); if (i < 1) return NaN; const p = series[i - 1], q = series[i]; return p[col] + (q[col] - p[col]) * (t - p[0]) / (q[0] - p[0]); };
-console.log(`${NX}x${NY} cells, ${PER} per a, steps of 1/${DT} s: ${sim.steps} parts, ${(sim.iters / sim.steps).toFixed(1)} iterations a part, ${(sim.work / sim.steps).toFixed(0)} cells solved a part, ${ms.toFixed(0)} ms, bodies merged ${sim.merges || 0} times`);
+console.log(`${NX}x${NY} cells, ${PER} per a, steps of 1/${DT} s: ${sim.steps} parts, ${(sim.iters / sim.steps).toFixed(1)} iterations a part, ${(sim.work / sim.steps).toFixed(0)} cells solved a part, ${ms.toFixed(0)} ms, pairs of bodies matched ${sim.matched ?? sim.merges ?? 0}, orphans ${sim.orphans || 0}`);
 console.log(`energy / initial potential at ${[0.1, 0.2, 0.3, 0.4, 0.5].map((t) => `${t} s ${at(t, 2).toFixed(4)}`).join(', ')}; volume ${(series[series.length - 1][3] - 1).toExponential(1)}`);
 const file = flags.DATA || 'tools/out/data/db_exp_data.py';
 if (fs.existsSync(file)) {
