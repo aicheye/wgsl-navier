@@ -16,7 +16,7 @@ fn evolve(id: vec3u) -> vec4f {
   let phase = ocean.time * omega;
   let rot = vec2f(cos(phase), sin(phase));
   let h = mul(pair.xy,rot*vec2f(1,-1)) + mul(pair.zw,rot);
-  let chop = k * vec3f(1.65,1.32,0.85)[id.z] / max(1.,r);
+  let chop = k * vec4f(1.65,1.32,0.85,1.65)[id.z] / max(1.,r);
   return vec4f(h*(1.-chop.x),vec2f(-h.y,h.x)*chop.y);
 }
 
@@ -64,7 +64,7 @@ fn slopes(@builtin(global_invocation_id) id: vec3u) {
   let dz = vec3f(0,0,1) + scale*(sampleAt(p+vec2i(0,1),band)-sampleAt(p-vec2i(0,1),band));
   let n = cross(dz,dx);
   let i = (id.z*N+id.y)*N+id.x;
-  let foam = max(history[i]*exp(-ocean.dt*vec3f(0.53,1.05,3.)[band]),
+  let foam = max(history[i]*exp(-ocean.dt*vec4f(0.53,1.05,3.,0.53)[band]),
                  1.-smoothstep(0.36,0.60,n.y));
   history[i] = foam;
   textureStore(result,p,band,vec4f(n.xz/max(0.32,n.y),foam,n.y));
@@ -86,7 +86,8 @@ fn mip(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(8,8)
 fn horizon(@builtin(global_invocation_id) id: vec3u) {
   let p = vec2i(id.xy);
-  let band = i32(id.z);
+  // The shortest ripples are unresolved in the shadow calculation.
+  let band = select(i32(id.z),3,id.z==2u);
   let cell = period[band]/f32(N);
   let dir = ocean.sun.xz/max(length(ocean.sun.xz),1e-6);
   let start = sampleAt(p,band);

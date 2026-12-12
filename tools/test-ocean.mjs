@@ -2,6 +2,30 @@
 // plus an end-to-end pass through the interactive demo.
 import assert from 'node:assert/strict';
 import { open } from './browser.mjs';
+import { spectrum, lengths, size } from '../src/ocean/spectrum.js';
+
+// A second swell tile must disrupt the old repeat without doubling energy.
+// Average over deterministic seeds, both travelling directions, and phase.
+let variance = 0, covariance = 0;
+const seeds = 24;
+for (let seed = 3819; seed < 3819+seeds; seed++) {
+  const data = spectrum(seed);
+  for (const band of [0,3]) {
+    for (let i = 0; i < size*size; i++) {
+      const offset = 4*(band*size*size+i);
+      const power = 2*(data[offset]**2+data[offset+1]**2);
+      if (!power) continue;
+      const x = i%size;
+      const kx = 2*Math.PI*(x<size/2 ? x : x-size)/lengths[band];
+      variance += power;
+      covariance += power*Math.cos(kx*lengths[0]);
+    }
+  }
+}
+const expectedVariance = .0081/(4*.74)*(12**2/9.81)**2;
+console.log('Mean swell variance (m²), correlation at 241 m',variance/seeds,covariance/variance);
+assert.ok(Math.abs(variance/seeds/expectedVariance-1)<.1);
+assert.ok(Math.abs(covariance/variance)<.7);
 
 const {page, close} = await open('/tools/blank.html', {width:800,height:500});
 const errors = [];
@@ -13,22 +37,23 @@ try {
   const results = await page.evaluate(async () => {
     const {createRenderer} = await import('/src/ocean/renderer.js');
     const {spectrum,size,lengths} = await import('/src/ocean/spectrum.js');
-    const r = await createRenderer(document.createElement('canvas'),true);
+    const target = document.createElement('canvas');
+    const r = await createRenderer(target,true);
     const {device, wavesTexture} = r;
     r.resize(160,100);
-    const read = device.createBuffer({size:size*size*8*3,
+    const read = device.createBuffer({size:size*size*8*lengths.length,
       usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
     const data = spectrum();
-    const worst = [0,0,0];
+    const worst = lengths.map(() => 0);
     for (const t of [0,3.25]) {
       r.draw(new Float32Array([0,3,0,t,0,0,-1,0,1,0,0,1.6,0,1,0,.6,0,1,0,0,160,100,r.rings,r.sectors]));
       const cmd = device.createCommandEncoder();
       cmd.copyTextureToBuffer({texture:wavesTexture},
-        {buffer:read,bytesPerRow:8*size,rowsPerImage:size},[size,size,3]);
+        {buffer:read,bytesPerRow:8*size,rowsPerImage:size},[size,size,lengths.length]);
       device.queue.submit([cmd.finish()]);
       await read.mapAsync(GPUMapMode.READ);
       const field = new Float16Array(read.getMappedRange());
-      for (const [u,v] of [[0,0],[41,13],[87,203],[255,117]]) for (let b=0;b<3;b++) {
+      for (const [u,v] of [[0,0],[41,13],[87,203],[255,117]]) for (let b=0;b<lengths.length;b++) {
         let sum = 0;
         for (let j=0;j<size;j++) for (let i=0;i<size;i++) {
           const offset = 4*((b*size+j)*size+i);
@@ -43,6 +68,47 @@ try {
       }
       read.unmap();
     }
+    // In a fixed view of only water, sweep the sun without moving a
+    // single wave. A bright patch of diffuse foam must not masquerade
+    // as the solar highlight when the sun is behind the viewer.
+    const width = 512, height = 264;
+    r.resize(width,height);
+    const capture = document.createElement('canvas');
+    capture.width = width;
+    capture.height = height;
+    const context = capture.getContext('2d',{willReadFrequently:true});
+    const direction = (a,b) => [Math.sin(a)*Math.cos(b),Math.sin(b),-Math.cos(a)*Math.cos(b)];
+    const yaw = 2.9, pitch = -.58;
+    function sweep(bearing, elevation, time=4, dt=0, hideFoam=false) {
+      r.draw(new Float32Array([0,3.6,0,time,...direction(yaw,pitch),dt,
+        ...direction(yaw+Math.PI/2,0),width/height,...direction(yaw,pitch+Math.PI/2),Math.tan(31*Math.PI/180),
+        ...direction(yaw+bearing*Math.PI/180,elevation*Math.PI/180),0,width,height,r.rings,r.sectors,Number(hideFoam)]));
+    }
+    for (let i=0;i<40;i++) {
+      sweep(155,61,2+i*.05,.05);
+      await device.queue.onSubmittedWorkDone();
+    }
+    function pixels(bearing,elevation,hideFoam=false) {
+      sweep(bearing,elevation,4,0,hideFoam);
+      context.drawImage(target,0,0);
+      return context.getImageData(0,0,width,height).data;
+    }
+    function highlight(image) {
+      let count = 0, total = 0;
+      for (let i=0;i<width*height;i++) {
+        // Exclude the strip nearest the horizon.
+        if (i>=width*16 && Math.min(image[i*4],image[i*4+1],image[i*4+2])>226) {
+          total += i%width;
+          count++;
+        }
+      }
+      return {count, center:count ? total/count/width : null};
+    }
+    const away = pixels(155,61);
+    const clear = pixels(155,61,true);
+    const changed = away.reduce((n,x,i) => n+Number(i%4===1 && x-clear[i]>12),0);
+    const lighting = {left:highlight(pixels(-25,29)),right:highlight(pixels(25,29)),
+      away:highlight(away), changed};
     const common = await (await fetch('/src/ocean/common.wgsl')).text();
     const module = device.createShaderModule({code:common+`
       @group(0) @binding(1) var<storage,read_write> test: vec4f;
@@ -60,10 +126,15 @@ try {
     cmd.copyBufferToBuffer(buffer,0,read,0,16);
     device.queue.submit([cmd.finish()]);
     await read.mapAsync(GPUMapMode.READ);
-    return {worst, fresnel:[...new Float32Array(read.getMappedRange(),0,4)]};
+    return {worst, lighting, fresnel:[...new Float32Array(read.getMappedRange(),0,4)]};
   });
-  console.log('Max height error by band (m), Fresnel power', results);
-  results.worst.forEach((error,i) => assert.ok(error < [0.002,0.0002,0.00002][i]));
+  console.log('Ocean measurements', results);
+  const {left,right,away,changed} = results.lighting;
+  assert.ok(left.count>100 && right.count>100,'Expected visible sun glitter');
+  assert.ok(left.center<.4 && right.center>.6,'Highlight should follow the sun');
+  assert.ok(away.count<.05*Math.min(left.count,right.count),'Persistent white patches with sun behind camera');
+  assert.ok(changed>100,'Whitecaps should remain visible in diffuse light');
+  results.worst.forEach((error,i) => assert.ok(error < [0.002,0.0002,0.00002,0.002][i]));
   const expected = ((1.333-1)/(1.333+1))**2;
   results.fresnel.forEach((value,i) => assert.ok(Math.abs(value-[expected,1,1,expected][i])<1e-6));
   await page.goto(new URL('/?paused&q=low',page.url()).href);
@@ -72,6 +143,13 @@ try {
   const snap = () => canvas.screenshot();
   const start = await snap();
   const initialElevation = await page.inputValue('#elevation');
+  await page.click('#keys');
+  await page.uncheck('#whitecaps');
+  await page.click('#close');
+  assert.ok(!start.equals(await snap()),'Whitecap toggle should change the water');
+  await page.click('#keys');
+  await page.check('#whitecaps');
+  await page.click('#close');
   await page.keyboard.down('Alt');
   await page.mouse.move(500,145);
   await page.mouse.down();

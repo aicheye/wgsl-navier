@@ -27,7 +27,7 @@ function help(show) {
   $('keys').setAttribute('aria-expanded',String(show));
 }
 $('elevation').oninput = $('bearing').oninput = updateSun;
-$('sand').onchange = () => { dirty = true; };
+$('whitecaps').onchange = $('sand').onchange = () => { dirty = true; };
 $('play').onclick = () => { paused = !paused; pause(); };
 $('keys').onclick = () => help($('help').hidden);
 $('close').onclick = () => help(false);
@@ -187,6 +187,7 @@ async function start() {
       ...direction(yaw+Math.PI/2,0),innerWidth/innerHeight,
       ...direction(yaw,pitch+Math.PI/2),tanFov,
       ...sunDirection(),Number($('sand').checked),canvas.width,canvas.height,rings,sectors,
+      Number(!$('whitecaps').checked),
     ]));
     dirty = false;
     pending++;

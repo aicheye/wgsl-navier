@@ -9,6 +9,7 @@ struct Scene {
   vertical: vec3f, tanFov: f32,
   sun: vec3f, sand: f32,
   screen: vec2f, rings: f32, sectors: f32,
+  hideFoam: f32,
 }
 @group(0) @binding(0) var<uniform> ocean: Scene;
 

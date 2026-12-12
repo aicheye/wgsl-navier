@@ -4,7 +4,7 @@
 
 fn shift(p: vec2f, step: f32) -> vec3f {
   var d = vec3f(0);
-  for (var i=0; i<3; i++) {
+  for (var i=0; i<4; i++) {
     let uv = p/period[i]+0.5/f32(N);
     // Filter out wavelengths the local grid cannot represent. Retain
     // long swells even when the spacing exceeds the finest texel.
@@ -20,6 +20,14 @@ fn surface(p: vec2f, band: i32, footprint: f32) -> vec4f {
   return textureSampleLevel(normals,tiles,uv,band,log2(footprint*f32(N)/period[band]));
 }
 
+// Slopes and residual foam overlap in material coordinates. Combine
+// the two long-wave area changes to first order about unit area.
+fn swell(p: vec2f, footprint: f32) -> vec4f {
+  let a = surface(p,0,footprint);
+  let b = surface(p,3,footprint);
+  return vec4f(a.xy+b.xy,max(a.z,b.z),max(.0,a.w+b.w-1.));
+}
+
 @group(0) @binding(14) var anisotropic: sampler;
 fn ripple(p: vec2f, band: i32, along: vec2f, across: vec2f) -> vec4f {
   let scale = 1./period[band];
@@ -31,8 +39,9 @@ fn visibility(q: vec2f) -> f32 {
   let run = length(ocean.sun.xz);
   let a = textureSampleLevel(horizons,tiles,q/period.x+.5/f32(N),0,0).x;
   let b = textureSampleLevel(horizons,tiles,q/period.y+.5/f32(N),1,0).x;
+  let c = textureSampleLevel(horizons,tiles,q/period.w+.5/f32(N),2,0).x;
   // Average over unresolved ripples at the edge of a shadow.
-  let clearance = ocean.sun.y-run*a;
+  let clearance = ocean.sun.y-run*max(a,c);
   return smoothstep(-.045,.045,clearance)*smoothstep(-.08,.08,clearance-run*b);
 }
 
@@ -40,7 +49,7 @@ fn visibility(q: vec2f) -> f32 {
 // lens to the horizon. Reverse Z keeps the near clip small at the waterline.
 struct Vertex {
   @builtin(position) pos: vec4f,
-  @location(0) material: vec2f,
+  @location(0) offset: vec2f,
 }
 @vertex fn grid(@builtin(vertex_index) index: u32) -> Vertex {
   let sector = f32(index % u32(ocean.sectors));
@@ -51,10 +60,15 @@ struct Vertex {
   let d = shift(ocean.eye.xz+p, r*11.5/ocean.rings);
   let relative = vec3f(p.x,-ocean.eye.y,p.y)+d;
   let xy = vec2f(dot(relative,ocean.right)/ocean.aspect,dot(relative,ocean.vertical));
-  return Vertex(vec4f(xy/ocean.tanFov,0.045,dot(relative,ocean.forward)),p);
+  return Vertex(vec4f(xy/ocean.tanFov,0.045,dot(relative,ocean.forward)),-d.xz);
 }
 @fragment fn hit(v: Vertex,@builtin(front_facing) air: bool) -> @location(0) vec4f {
-  return vec4f(v.material,1./v.pos.w,select(-1.,1.,air));
+  // Keep the subpixel remainder of eye depth in the side channel. The
+  // horizontal material offset stays small even far from the camera.
+  let depth = 1./v.pos.w;
+  let high = quantizeToF16(depth);
+  let side = select(-1.,1.,air);
+  return vec4f(v.offset,high,side*(1.+1024.*(depth-high)/high));
 }
 
 // Forward-trace sunlight through the moving interface. Count flux in
@@ -64,13 +78,17 @@ struct Vertex {
 @group(0) @binding(5) var irradiance: texture_storage_3d<rgba16float,write>;
 const width = 38.;
 const bedWidth = 32.;
-const bedStart = planes*res*res;
+const bedStart = 3*planes*res*res;
 @group(0) @binding(9) var caustics: texture_storage_2d<rgba16float,write>;
 @group(0) @binding(10) var causticMap: texture_2d<f32>;
 fn beam() -> vec3f { return -refract(-ocean.sun,up,1./eta); }
-fn origin() -> vec2f {
+fn origin(fine: bool) -> vec2f {
   let b = beam();
-  return ocean.eye.xz+b.xz/b.y*clamp(-ocean.eye.y,0.,bed);
+  let center = ocean.eye.xz+b.xz/b.y*clamp(-ocean.eye.y,0.,bed);
+  // Move by whole numbers of both emission samples and receiver cells.
+  // A bed texel spans two emission samples. Three volume texels span eight.
+  let step = select(3.*width/f32(res),bedWidth/f32(bedRes),fine);
+  return round(center/step)*step;
 }
 @compute @workgroup_size(8,8)
 fn trace(@builtin(global_invocation_id) id: vec3u) {
@@ -80,16 +98,20 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy>=vec2u(count))) { return; }
   let span = select(width,bedWidth,fine);
   let p = ((vec2f(id.xy)+0.5)/f32(count)-0.5)*(span*1.5);
-  let q = origin()+p;
+  let q = origin(fine)+p;
   let d = shift(q,0.16);
-  let a = surface(q,0,0.12);
+  let a = swell(q,0.12);
   let b = surface(q,1,0.16);
   let slope = a.xy+b.xy;
   let n = normalize(vec3f(slope.x,1,slope.y));
   let l = max(0.,dot(ocean.sun,n));
-  let flux = visibility(q)*l*(1.-fresnel(l,1./eta))*max(0.,a.w*b.w)/n.y;
+  // Bubbles scatter part of the direct beam out of the caustic.
+  let density = foamDensity(q,max(a.z,b.z),a.w*b.w);
+  let clear = 1.-meanFoamCover(density);
+  let flux = clear*visibility(q)*l*(1.-fresnel(l,1./eta))*max(0.,a.w*b.w)/n.y;
   if (flux <= 0.) { return; }
   let ray = refract(-ocean.sun,n,1./eta);
+  if (ray.y>=0.) { return; }
   let base = beam();
   let start = p+d.xz-ray.xz/ray.y*d.y;
   let bend = base.xz/base.y-ray.xz/ray.y;
@@ -107,20 +129,29 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
     }
     return;
   }
+  // Store energy and the first angular moment of the upward light
+  // direction. Offset the horizontal components for unsigned atomics.
+  let energy = u32(round(flux*4096.));
+  let moment = vec2u(round((1.-ray.xz)*f32(energy)));
   for (var i=0u; i<planes; i++) {
     let z = bed*f32(i)/f32(planes-1);
     let uv = (start+bend*z)/width+0.5;
     let xy = vec2u(uv*f32(res));
     if (all(uv>=vec2f(0)) && all(xy<vec2u(res))) {
-      atomicAdd(&photons[(i*res+xy.y)*res+xy.x],u32(flux*1024.));
+      let k = 3*(i*res+xy.y)*res+3*xy.x;
+      atomicAdd(&photons[k],energy);
+      atomicAdd(&photons[k+1],moment.x);
+      atomicAdd(&photons[k+2],moment.y);
     }
   }
 }
 @compute @workgroup_size(8,8)
 fn resolve(@builtin(global_invocation_id) id: vec3u) {
-  let count = atomicExchange(&photons[(id.z*res+id.y)*res+id.x],0u);
+  let k = 3*((id.z*res+id.y)*res+id.x);
+  let energy = f32(atomicExchange(&photons[k],0u));
+  let moment = vec2f(f32(atomicExchange(&photons[k+1],0u)),f32(atomicExchange(&photons[k+2],0u)))-energy;
   let ratio = 1.5*f32(res)/f32(rays);
-  textureStore(irradiance,id,vec4f(f32(count)*ratio*ratio/1024.));
+  textureStore(irradiance,id,vec4f(energy,moment,0)*(ratio*ratio/4096.));
 }
 
 @compute @workgroup_size(8,8)
@@ -133,14 +164,15 @@ fn receiver(@builtin(global_invocation_id) id: vec3u) {
 @group(0) @binding(7) var linear: sampler;
 @group(0) @binding(8) var hits: texture_2d<f32>;
 
-fn flux(p: vec3f) -> f32 {
+fn incident(p: vec3f) -> vec3f {
   let b = beam();
   let z = clamp(-p.y,0.,bed);
-  let uv = (p.xz-origin()+b.xz/b.y*z)/width;
-  let edge = smoothstep(0.37,0.49,max(abs(uv.x),abs(uv.y)));
+  let uv = (p.xz-origin(false)+b.xz/b.y*z)/width;
+  let edge = smoothstep(.30,.49,length(uv));
   let w = (0.5+z/bed*f32(planes-1))/f32(planes);
-  let value = textureSampleLevel(fluxMap,linear,vec3f(uv+0.5,w),0).x;
-  return mix(value,ocean.sun.y,max(edge,smoothstep(bed,bed*1.75,-p.y)));
+  let value = textureSampleLevel(fluxMap,linear,vec3f(uv+0.5,w),0).xyz;
+  let mean = vec3f(1.,b.xz)*ocean.sun.y*(1.-fresnel(ocean.sun.y,1./eta));
+  return mix(value,mean,max(edge,smoothstep(bed,bed*1.75,-p.y)));
 }
 
 fn sunColor() -> vec3f {
@@ -191,8 +223,64 @@ fn sky(dir: vec3f, disk: f32) -> vec3f {
   let uv = vec2f(acos(clamp(cosAz,-1.,1.))/PI,sqrt(max(0.,dir.y)));
   let air = textureSampleLevel(skyMap,linear,(uv*vec2f(255,127)+.5)/vec2f(256,128),0).rgb;
   let gamma = length(dir-ocean.sun);
-  let glare = .063*exp(-gamma*18.)+.65*exp(-gamma*72.)+2.6*exp(-gamma*155.);
+  let glare = .045*exp(-gamma*16.)+.23*exp(-gamma*72.)+.68*exp(-gamma*155.);
   return air+vec3f(.008,.019,.048) + sunColor()*(glare+disk*12.*(1.-smoothstep(.0038,.0055,gamma)));
+}
+
+// Sky irradiance on tilted patches of water. Integrate the sky dome
+// without the solar disk, which is shadowed and evaluated separately.
+// The sky is symmetric around the sun azimuth, so only half a turn of
+// normals is needed. Store irradiance divided by pi for diffuse shading.
+@group(0) @binding(18) var lightingOut: texture_storage_2d<rgba16float,write>;
+@group(0) @binding(19) var skylight: texture_2d<f32>;
+
+@compute @workgroup_size(8,8)
+fn integrateSky(@builtin(global_invocation_id) id: vec3u) {
+  let azimuth = PI*f32(id.x)/31.;
+  let y = f32(id.y)/15.;
+  let normal = vec3f(cos(azimuth)*sqrt(1.-y*y),y,sin(azimuth)*sqrt(1.-y*y));
+  var sum = vec3f(0);
+  for (var i=0; i<8; i++) {
+    let h = (f32(i)+.5)/8.;
+    for (var j=0; j<16; j++) {
+      let az = (f32(j)+.5)/16.;
+      let dir = vec3f(cos(az*PI)*sqrt(1.-h*h),h,sin(az*PI)*sqrt(1.-h*h));
+      let uv = (vec2f(az,sqrt(h))*vec2f(255,127)+.5)/vec2f(256,128);
+      let skyLight = textureSampleLevel(skyMap,linear,uv,0).rgb+vec3f(.008,.019,.048);
+      let weight = max(0.,dot(dir,normal))+max(0.,dot(dir*vec3f(1,1,-1),normal));
+      sum += weight*skyLight;
+    }
+  }
+  textureStore(lightingOut,id.xy,vec4f(sum/128.,1));
+}
+
+fn foamLight(n: vec3f, sunlight: f32) -> vec3f {
+  let mu = dot(n.xz,ocean.sun.xz)/max(1e-7,length(n.xz)*length(ocean.sun.xz));
+  let uv = vec2f(acos(clamp(mu,-1.,1.))/PI,n.y);
+  let diffuse = textureSampleLevel(skylight,linear,(uv*vec2f(31,15)+.5)/vec2f(32,16),0).rgb;
+  return diffuse+sunlight*max(0.,dot(n,ocean.sun))*sunColor()/PI;
+}
+
+// A finite path to the water samples only part of the atmosphere.
+// Integrate an exponential density profile between the camera and sea
+// level. Use the view/light angle in 3D, including at the nadir where
+// a horizontal bearing (and therefore a horizon sky lookup) is undefined.
+fn aerialPerspective(ray: vec3f, t: f32, color: vec3f) -> vec3f {
+  let y = max(0.,ocean.eye.y);
+  let column = t*exp(-.5*y/heights);
+  let depth = betaR*column.x+betaM*column.y;
+  let mu = clamp(dot(ray,ocean.sun),-1.,1.);
+  let g = .77;
+  let phaseR = 3.*(1.+mu*mu)/(16.*PI);
+  let phaseM = (1.-g*g)/(4.*PI*pow(1.+g*g-2.*g*mu,1.5));
+  let scatter = (phaseR*betaR*column.x+phaseM*betaM*column.y*.91)/max(vec3f(1e-7),depth);
+  let nearAir = scatter*sunColor()+vec3f(.008,.019,.048);
+  let rim = sky(normalize(vec3f(ray.x,.001,ray.z)),0.);
+  let horizon = (1.-smoothstep(.0,.14,abs(ray.y)))*smoothstep(150.,4500.,t);
+  let air = mix(nearAir,rim,horizon);
+  // At grazing angles the unresolved distant sea disappears into haze.
+  let extinction = exp(-depth-vec3f(.00032*t*horizon));
+  return mix(air,color,extinction);
 }
 
 // RGB attenuation coefficients (inverse metres). Diffuse downwelling
@@ -207,10 +295,7 @@ fn multiple(o: vec3f, ray: vec3f, lengthM: f32) -> vec3f {
   return ambient*vec3f(.009,.015,.017)*exp(kd*min(0.,o.y))*integral*(.72+.42*ray.y);
 }
 fn single(o: vec3f, ray: vec3f, lengthM: f32) -> vec3f {
-  let light = beam();
   let g = .8;
-  let denom = 1.+g*g-2.*g*dot(light,ray);
-  let phase = (1.-g*g)/(4.*PI*denom*sqrt(denom));
   let extent = min(lengthM,36.);
   var sum = vec3f(0);
   for (var i=0; i<16; i++) {
@@ -220,10 +305,16 @@ fn single(o: vec3f, ray: vec3f, lengthM: f32) -> vec3f {
     let b = f32(i+1)/16.;
     let t = extent*.5*(a*a+b*b);
     let p = o+ray*t;
-    let transmittance = exp(-sigmaT*(t+max(0.,-p.y)/light.y));
-    sum += extent*(b*b-a*a)*flux(p)*transmittance;
+    let energy = incident(p);
+    let horizontal = energy.yz/max(energy.x,1e-5);
+    let vertical = sqrt(max(1e-4,1.-dot(horizontal,horizontal)));
+    let mu = clamp(dot(ray.xz,horizontal)+ray.y*vertical,-1.,1.);
+    let denom = 1.+g*g-2.*g*mu;
+    let phase = (1.-g*g)/(4.*PI*denom*sqrt(denom));
+    let transmittance = exp(-sigmaT*(t+max(0.,-p.y)/vertical));
+    sum += extent*(b*b-a*a)*energy.x*phase*transmittance/vertical;
   }
-  return sum*phase*sunColor()*vec3f(.035,.042,.046)/light.y;
+  return sum*sunColor()*vec3f(.035,.042,.046);
 }
 
 fn grain(p: vec2f) -> f32 {
@@ -261,15 +352,15 @@ fn sandLight(p: vec3f, distance: f32) -> vec3f {
   let normal = normalize(vec3f(-.8*s,1.,-.6*s));
   let diffuse = vec3f(.38,.53,.74)*exp(-kd*bed)*normal.y*(1.+6.*profile.x*detail);
   let b = beam();
-  let uv = (p.xz-origin()-b.xz/b.y*p.y)/bedWidth;
-  let edge = smoothstep(.30,.49,max(abs(uv.x),abs(uv.y)));
+  let uv = (p.xz-origin(true)-b.xz/b.y*p.y)/bedWidth;
+  let edge = smoothstep(.29,.49,length(uv));
   // Integrate the finite solar disk over the receiver footprint.
   let dx = vec2f(.42/f32(bedRes),0);
   let focused = .25*(textureSampleLevel(causticMap,linear,uv+.5+dx,0).r
     +textureSampleLevel(causticMap,linear,uv+.5-dx,0).r
     +textureSampleLevel(causticMap,linear,uv+.5+dx.yx,0).r
     +textureSampleLevel(causticMap,linear,uv+.5-dx.yx,0).r);
-  let power = mix(focused,flux(p),edge)*max(0.,dot(normal,b))/b.y;
+  let power = mix(focused,incident(p).x,edge)*max(0.,dot(normal,b))/b.y;
   return albedo*(diffuse+power*sunColor()*exp(sigmaT*p.y/b.y))/PI;
 }
 fn bottom(o: vec3f, ray: vec3f) -> f32 {
@@ -294,7 +385,7 @@ fn below(o: vec3f, ray: vec3f, distance: f32, source: vec3f, shafts: bool) -> ve
   return c;
 }
 
-// GGX reflection of the solar disk. Transfer the variance of unresolved
+// Microfacet reflection of the solar disk. Transfer the variance of unresolved
 // slopes into the lobe width as the footprint expands.
 fn glint(v: vec3f, n: vec3f, footprint: f32) -> vec3f {
   let l = ocean.sun;
@@ -302,29 +393,85 @@ fn glint(v: vec3f, n: vec3f, footprint: f32) -> vec3f {
   let nv = max(.001,dot(n,v));
   let nl = max(0.,dot(n,l));
   let nh = max(0.,dot(n,h));
-  let a2 = .00042+.0031*smoothstep(.003,.055,footprint)+.004*smoothstep(.055,.7,footprint)
-                +.005*smoothstep(.7,7.,footprint);
-  let root = (a2-1.)*nh*nh+1.;
-  let D = a2/(PI*root*root);
+  // Each unresolved octave of a gravity-wave spectrum contributes
+  // comparable slope variance. Integrate in log wavelength space.
+  let octaves = clamp(log2(max(1.,footprint/(period.z/f32(N)))),0.,12.);
+  let a2 = .00019+.00092*octaves;
+  // Beckmann slopes for the glitter core, with a smaller GGX tail for
+  // rough facets. Keep the combined microfacet distribution normalized.
+  let nh2 = clamp(nh*nh,1e-4,1.);
+  let beckmann = exp((nh2-1.)/(nh2*a2))/(PI*a2*nh2*nh2);
+  let root = (a2-1.)*nh2+1.;
+  let D = mix(beckmann,a2/(PI*root*root),.18);
   let mask = 2.*nl/(nl+sqrt(a2+(1.-a2)*nl*nl));
   let spec = fresnel(max(0.,dot(v,h)),1./eta)*D*mask/(2.*(nv+sqrt(a2+(1.-a2)*nv*nv)));
   return sunColor()*spec;
 }
 
-// Stretch the residual bubble film in the wind direction. The field
-// follows displaced material coordinates, including in a paused frame.
-fn foamCover(p: vec2f, slope: vec2f, history: f32, area: f32, footprint: f32) -> f32 {
-  let breaking = 1.-smoothstep(.42,.65,area);
-  let coverage = max(history,breaking);
-  if (coverage<.005) { return 0.; }
+// A crest can form where different wavelengths converge. Keep the
+// resulting foam in a window of material space. Each invocation owns
+// one slot, tagged by its world tile to reject stale data after flight.
+@group(0) @binding(15) var<storage,read_write> residual: array<vec2u>;
+@group(0) @binding(16) var filmOut: texture_storage_2d<rgba16float,write>;
+@group(0) @binding(17) var film: texture_2d<f32>;
+const foamWidth = 96.;
+const foamCell = foamWidth/f32(foamRes);
+fn foamOrigin() -> vec2i {
+  return vec2i(floor(ocean.eye.xz/foamCell))-i32(foamRes/2);
+}
+@compute @workgroup_size(8,8)
+fn breakWaves(@builtin(global_invocation_id) id: vec3u) {
+  let cell = foamOrigin()+vec2i(id.xy);
+  let p = (vec2f(cell)+.5)*foamCell;
+  let tile = vec2i(floor(vec2f(cell)/f32(foamRes)));
+  let local = vec2u(cell-tile*i32(foamRes));
+  let key = (u32(tile.x)<<16u) | (u32(tile.y)&65535u);
+  let idx = local.y*foamRes+local.x;
+  let old = residual[idx];
+  let amount = select(0.,bitcast<f32>(old.y),old.x==key);
+  let area = swell(p,foamCell).w*surface(p,1,foamCell).w;
+  let born = crestFoam(area);
+  let left = max(born,amount*exp(-ocean.dt*.78));
+  residual[idx] = vec2u(key,bitcast<u32>(left));
+  textureStore(filmOut,id.xy,vec4f(left,0,0,1));
+}
+
+// The whitecap core forms where the wave compresses strongly. The
+// history stores a thinner bubble trail, not a second opaque crest.
+fn crestFoam(area: f32) -> f32 {
+  return 1.-smoothstep(.36,.615,area);
+}
+
+fn foamDensity(p: vec2f, history: f32, area: f32) -> vec2f {
+  if (ocean.hideFoam>0.) { return vec2f(0); }
+  let uv = (p-vec2f(foamOrigin())*foamCell)/foamWidth;
+  let wake = textureSampleLevel(film,linear,uv,0).x;
+  let weight = 1.-smoothstep(.31,.47,length(uv-.5));
+  let fresh = crestFoam(area);
+  let trail = max(history,wake*weight)*(1.-fresh);
+  return vec2f(fresh,trail);
+}
+
+fn meanFoamCover(density: vec2f) -> f32 {
+  return dot(density,vec2f(.52,.09));
+}
+
+// Model partial coverage at the scale of a pixel. Keep the pattern in
+// material coordinates so moving the sun cannot move the bubbles.
+fn foamCover(p: vec2f, density: vec2f, footprint: f32) -> f32 {
+  if (density.x+density.y<.005) { return 0.; }
   let wind = vec2f(dot(p,vec2f(.6,.8)),dot(p,vec2f(-.8,.6)));
-  let q = wind*vec2f(1.7,3.4)+.36*slope;
-  let warped = q+.68*vec2f(noise(q*2.),noise(q*2.+3.4));
-  let strands = noise(warped);
-  let bubbles = mix(noise(q*21.),.5,smoothstep(.004,.04,footprint));
-  let pattern = .46*strands+.32*noise(warped*4.)+.22*bubbles;
-  let froth = smoothstep(.44,.95,.67*coverage+pattern-.11);
-  return froth*(.18+.82*bubbles);
+  let q = wind*vec2f(1.6,2.8);
+  let warped = q+.8*vec2f(noise(q*1.9),noise(q*2.1+3.4));
+  let strands = noise(warped*1.5);
+  let cells = vec2f(q.x+q.y,q.y-q.x)*13.+warped;
+  let detail = .55*noise(cells)+.45*noise(q*31.+2.*warped);
+  let bubbles = mix(detail,.5,smoothstep(.004,.035,footprint));
+  let pattern = .4*strands+.32*noise(warped*5.)+.28*bubbles;
+  let crest = density.x*smoothstep(.28,.81,pattern+.18*density.x);
+  let wash = density.y*smoothstep(.34,.83,pattern+.08*density.y);
+  let fine = .73*crest+.29*wash;
+  return mix(fine,meanFoamCover(density),smoothstep(.04,.25,footprint));
 }
 
 @vertex fn quad(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -337,6 +484,15 @@ fn foamCover(p: vec2f, slope: vec2f, history: f32, area: f32, footprint: f32) ->
   let ray = normalize(look);
   let eye = ocean.eye;
   let h = textureLoad(hits,vec2i(pix.xy),0);
+  let depth = h.z*(1.+(abs(h.w)-1.)/1024.);
+  let relative = look*depth;
+  let pos = eye+relative;
+  let material = relative.xz+h.xy;
+  let p = eye.xz+material;
+  // Measure the material patch seen by one pixel, including the
+  // stretch from horizontal displacement. Evaluate before diverging.
+  let dx = dpdx(material);
+  let dy = dpdy(material);
   if (h.w==0.) {
     // The near plane can straddle the waves. Evaluate its medium per
     // pixel by inverting the horizontal displacement at the lens.
@@ -351,23 +507,26 @@ fn foamCover(p: vec2f, slope: vec2f, history: f32, area: f32, footprint: f32) ->
     return vec4f(sky(ray,1.),1);
   }
 
-  let p = eye.xz+h.xy;
-  let pos = eye+look*h.z;
-  let t = length(look)*h.z;
+  let t = length(look)*depth;
   // A grazing pixel sees a long strip along the view direction. Estimate
   // its projection from the underlying swell before adding shorter waves.
   let pixel = max(.0001,2.*h.z*ocean.tanFov/ocean.screen.y);
-  let a = surface(p,0,pixel/sqrt(max(.035,abs(ray.y))));
+  let a = swell(p,pixel/sqrt(max(.035,abs(ray.y))));
   let grazing = abs(dot(ray.xz,a.xy)+ray.y);
   let footprint = pixel/sqrt(max(.028,grazing));
   let axis = select(vec2f(1,0),ray.xz/max(.001,length(ray.xz)),abs(ray.y)<.999);
   let along = axis*pixel/max(.05,grazing);
   let across = vec2f(-axis.y,axis.x)*pixel;
-  let b = ripple(p,1,along,across);
-  let c = ripple(p,2,along,across);
+  // A derivative can span two unrelated waves at silhouettes.
+  // Fall back to the swell projection across such discontinuities.
+  let continuous = max(length(dx),length(dy))<pixel*32.;
+  let u = select(along,dx,continuous);
+  let v = select(across,dy,continuous);
+  let b = ripple(p,1,u,v);
+  let c = ripple(p,2,u*1.2,v*1.2);
   let sunlight = visibility(p);
   let slope = a.xy+b.xy+c.xy;
-  var n = normalize(vec3f(slope.x,1,slope.y))*h.w;
+  var n = normalize(vec3f(slope.x,1,slope.y))*sign(h.w);
   // Unresolved troughs hide back-facing facets. Use the mean projected
   // slope of the visible side, with a smooth limit at grazing incidence.
   let facing = -dot(ray,n);
@@ -376,13 +535,20 @@ fn foamCover(p: vec2f, slope: vec2f, history: f32, area: f32, footprint: f32) ->
   n = normalize(n+ray*(facing-projected));
   let cosI = clamp(dot(-ray,n),0.,1.);
   let reflected = reflect(ray,n);
-  let foamSeed = a.z+.72*b.z+.2*c.z;
-  let foam = foamCover(p,slope,foamSeed,a.w*b.w,footprint);
+  let density = foamDensity(p,max(a.z,b.z),a.w*b.w);
+  let foam = foamCover(p,density,footprint);
+  // Shade foam with the actual surface orientation. The view-dependent
+  // normal correction above belongs only to the specular interface.
+  let foamNormal = normalize(vec3f(slope.x,1.,slope.y));
+  let illumination = foamLight(foamNormal,sunlight);
+  // Thin residual foam is wetter and transmits more light. Koepke (1984)
+  // reports an effective visible whitecap reflectance of about 0.22.
+  let albedo = mix(vec3f(.10,.16,.18),vec3f(.29,.32,.33),sqrt(density.x));
   if (h.w<0.) {
     let F = fresnel(cosI,eta);
     var light = below(pos,reflected,1e5,vec3f(0),false);
-    if (F<1.) { light = mix(sky(refract(ray,n,eta),1.)*eta*eta,light,F); }
-    light = mix(light,vec3f(.65,.82,.84)*(.4+ocean.sun.y),foam);
+    if (F<1.) { light = mix(sky(refract(ray,n,eta),sunlight)*eta*eta,light,F); }
+    light = mix(light,illumination*(1.-albedo)*eta*eta,foam);
     return vec4f(below(eye,ray,t,light,true),1);
   }
 
@@ -406,13 +572,15 @@ fn foamCover(p: vec2f, slope: vec2f, history: f32, area: f32, footprint: f32) ->
   body += vec3f(.005,.121,.116)*sunColor()*crest*(crest+rim);
   // Near-horizontal reflections meet another part of the sea before
   // reaching the sky. Approximate that second bounce by diffuse water.
-  let openSky = smoothstep(-.12,.17,reflected.y);
+  // Integrate the horizon over an unresolved angular footprint, so
+  // grazing ripples do not switch abruptly between sky and dark water.
+  let horizonWidth = .13+roughness;
+  let openSky = smoothstep(.025-horizonWidth,.025+horizonWidth,reflected.y);
   let bounce = mix(body+vec3f(.007,.023,.036),sky(reflected,0.),openSky);
   var color = mix(body,bounce,F)+sunlight*glint(-ray,n,footprint);
-  let white = sky(up,0.)*.7+sunColor()*sunlight*max(0.,dot(n,ocean.sun))*.18;
-  color = mix(color,white,foam);
-  let air = sky(normalize(vec3f(ray.x,.001,ray.z)),0.);
-  return vec4f(mix(air,color,exp(-t*.00042)),1);
+  color = mix(color,illumination*albedo,foam);
+  // Keep grazing highlights finite in the half-float HDR attachment.
+  return vec4f(min(aerialPerspective(ray,t,color),vec3f(65504.)),1);
 }
 
 // Resolve a sparse population of larger suspended scatterers individually.
@@ -436,7 +604,7 @@ struct Speck {
   let scale = clamp(radius,1.,5.);
   let clip = vec4f(xy+2.*uv*scale*z/ocean.screen,.045,z);
   let fade = smoothstep(.5,2.,-ocean.eye.y)*(1.-smoothstep(6.,10.,t))*smoothstep(.1,.6,t)*min(1.,radius*radius);
-  let energy = sunColor()*(.015+.18*flux(p))*exp(-sigmaT*(t+max(0.,-p.y)/beam().y));
+  let energy = sunColor()*(.015+.18*incident(p).x)*exp(-sigmaT*(t+max(0.,-p.y)/beam().y));
   return Speck(clip,energy*fade,uv);
 }
 @fragment fn particle(v: Speck) -> @location(0) vec4f {

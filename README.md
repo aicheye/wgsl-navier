@@ -31,7 +31,9 @@ light. Press Space to let the waves move through the same lighting.
 | Hide or show the controls | H |
 | Touch flight | Drag on the left third to move, elsewhere to look |
 
-The keyboard icon opens the bearing and sand controls. Use `?paused` to
+The keyboard icon opens the bearing, whitecap and sand controls. Turn off
+**Whitecaps** with the waves paused to isolate the sun's reflection, then
+change its bearing. Use `?paused` to
 freeze the opening view. `?q=low` reduces mesh, image and light-map resolution.
 `?q=high` raises the image budget to four megapixels.
 
@@ -41,40 +43,55 @@ freeze the opening view. `?q=low` reduces mesh, image and light-map resolution.
   give the spectrum for a fully developed wind sea. [spectrum.js](src/ocean/spectrum.js)
   uses a 12 m/s wind at 19.5 m, adds a normalized cosine-squared directional
   distribution and converts angular frequency to spatial wave number using
-  deep-water dispersion. Three 256² inverse FFTs cover separate wavelength
-  bands on periodic tiles 241, 21.7 and 1.93 m across. The mesh follows the camera.
-  At altitude you may spot the longest repeating swells.
+  deep-water dispersion. Four 256² inverse FFTs run on periodic tiles.
+  Two independent tiles of 241 and 329.7 m split the variance of the
+  overlapping long waves, reducing visible repetition at altitude. The
+  shorter waves occupy tiles of 21.7 and 1.93 m. The mesh follows the camera.
 - [Tessendorf's ocean notes](https://people.computing.clemson.edu/~jtessen/reports/papers_files/coursenotes2004.pdf)
   inform the complex wave evolution and horizontal displacement in
   [waves.wgsl](src/ocean/waves.wgsl). Following the deformation approach of
   [Dupuy and Bruneton](https://liris.cnrs.fr/Documents/Liris-5812-presentation.pdf),
-  compressed regions generate foam. Choppiness, thresholds, foam decay and
-  small-scale roughness are visual approximations. This linear wave model
+  compressed regions generate foam. A 96 m window around the camera
+  retains foam left by overlapping crests in material coordinates.
+  Choppiness, thresholds, foam decay and small-scale roughness are visual
+  approximations. This linear wave model
   does not resolve overturning, spray or fluid interaction with solid bodies.
+- Fresh whitecaps and fading bubble trails reflect skylight and direct
+  sunlight. Each patch receives light according to its slope and the
+  shadows of nearby waves. [Koepke (1984)](https://web.gps.caltech.edu/~vijay/Papers/BRDF/koepke-84.pdf)
+  reports an effective visible whitecap reflectance of about 22% averaged
+  over the foam's lifetime. The demo approximates the difference between
+  fresh and old foam with separate reflectance and coverage estimates.
 - [surface.wgsl](src/ocean/surface.wgsl) integrates clear-sky Rayleigh and
   aerosol scattering into a lookup table. It uses unpolarized Fresnel
-  reflectance, Snell refraction, total internal reflection and a GGX solar
-  highlight. The index of refraction is 1.333. The grid samples filtered
-  displacement to preserve distant swells. Anisotropic filtering accounts
+  reflectance, Snell refraction, total internal reflection and a blend
+  of Beckmann and GGX microfacet distributions for sunlight. The index
+  of refraction is 1.333. The grid samples filtered displacement to
+  preserve distant swells. Anisotropic filtering accounts
   for the longer strip of water seen by a pixel at grazing angles.
 - Refracted sunlight deposits flux in up to 12 depth slices and an optional
   finer receiver at 8 m. The bed has centimetre-scale ripples that affect
   ray intersections and lighting. It does not affect wave dispersion.
-  The two longest wave bands estimate shadowing by sampling the height
+  The three largest tiles estimate shadowing by sampling the height
   of nearby crests toward the sun. Reflections and transmitted sunlight
   share this estimate. The shortest ripples do not cast individual shadows.
-  Light maps cover a finite area near the camera and approach mean direct
-  lighting outside it. Reflections back into the sea use a diffuse estimate
-  for the second bounce.
+  The light maps move in whole grid increments to keep the samples
+  anchored as the camera moves. Each volume cell stores transmitted flux
+  and its mean direction, which approximates crossing beams as one.
+  Lighting approaches the mean outside the maps. Reflections back into
+  the sea use a diffuse estimate for the second bounce.
 - [Monzon et al. (2024)](https://onlinelibrary.wiley.com/doi/full/10.1111/cgf.15009)
   inform the underwater model. It integrates forward scattering along the
   viewing ray and estimates multiple scattering from exponential decay of
   downwelling irradiance. The demo uses three illustrative RGB bands and
-  a filmic display curve. It does not predict calibrated spectral radiance.
+  a filmic display curve with bounded log-average exposure. It does not
+  predict calibrated spectral radiance.
 
 Run `npm run test:ocean` in a WebGPU-capable Chromium environment. It
-compares GPU heights at sampled locations and times with a direct Fourier
-sum, tests Fresnel limits, and exercises the camera and lighting controls.
+checks swell variance and repetition, compares sampled GPU heights with a
+direct Fourier sum, tests Fresnel limits, and exercises the camera and
+lighting controls. With the waves frozen, it tracks the brightest pixels
+as the sun moves left, right and behind the camera.
 `npm test` runs the original tank checks.
 
 ## Tank

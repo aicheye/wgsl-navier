@@ -1,7 +1,8 @@
-// Each FFT resolves a disjoint annulus in wave number space. Keep the
-// shortest wavelength about five cells long for the central differences.
+// The fourth tile carries an independent realization of the long swells.
+// Split their variance across different periods to avoid a repeated grid
+// of identical crests. Keep at least 4.7 cells per resolved wavelength.
 export const size = 256;
-export const lengths = [241, 21.7, 1.93];
+export const lengths = [241, 21.7, 1.93, 329.7];
 
 export function spectrum(seed = 3819) {
   function random() {
@@ -17,7 +18,7 @@ export function spectrum(seed = 3819) {
   const index = i => i < size/2 ? i : i-size;
   lengths.forEach((length, band) => {
     const dk = 2 * Math.PI / length;
-    const min = band ? 54 * 2 * Math.PI / lengths[band-1] : dk;
+    const min = band===1 || band===2 ? 54 * 2 * Math.PI / lengths[band-1] : dk;
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
       const k = dk * Math.hypot(index(x), index(y));
       if (k < min || k >= 54 * dk) continue;
@@ -26,7 +27,8 @@ export function spectrum(seed = 3819) {
       // Divide by k for Cartesian cells, and by two for the conjugate pair.
       const spreading = 2 / Math.PI * Math.max(0, align)**2;
       const power = 0.0081 * Math.exp(-0.74 / (k*L)**2) * spreading / (4*k**4);
-      const amplitude = dk * Math.sqrt(-Math.log(random()) * power);
+      const shared = (band===0 || band===3) && k < 54 * 2 * Math.PI / lengths[3];
+      const amplitude = dk * Math.sqrt(-Math.log(random()) * power * (shared ? 0.5 : 1));
       const phase = random() * Math.PI * 2;
       const a = 4 * ((band * size + y) * size + x);
       const b = 4 * ((band * size + (-y & (size-1))) * size + (-x & (size-1)));
