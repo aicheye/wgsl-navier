@@ -3,7 +3,7 @@
 import { open } from './browser.mjs';
 const flags = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith('--')).map((a) => a.slice(2).split('=')));
 const W = Number(flags.w || 1280), H = Number(flags.h || 720), name = flags.name || 'play';
-const { page, close } = await open(`/index.html?${[flags.q && 'q=' + flags.q, flags.tank && 'tank=' + flags.tank].filter(Boolean).join('&')}`, { width: W, height: H });
+const { page, close } = await open(`/tank.html?${[flags.q && 'q=' + flags.q, flags.tank && 'tank=' + flags.tank].filter(Boolean).join('&')}`, { width: W, height: H });
 await page.waitForFunction(() => window.app, null, { timeout: 30000 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ballXY = () => page.evaluate(() => {

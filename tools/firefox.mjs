@@ -57,7 +57,7 @@ if (flags.display) {
   context = made.result.context;
   await send('browsingContext.activate', { context });
 }
-await send('browsingContext.navigate', { context, url: `http://localhost:${port}/index.html${flags.query ? '?' + flags.query : flags.q ? '?q=' + flags.q : ''}`, wait: 'complete' });
+await send('browsingContext.navigate', { context, url: `http://localhost:${port}/tank.html${flags.query ? '?' + flags.query : flags.q ? '?q=' + flags.q : ''}`, wait: 'complete' });
 if (flags.display) {
   // An extension's welcome page can open after ours and take the foreground,
   // which hides our tab: close what else has opened and come forward again.

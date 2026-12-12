@@ -5,7 +5,7 @@ import { open } from './browser.mjs';
 const args = process.argv.slice(2);
 const flags = Object.fromEntries(args.filter((a) => a.startsWith('--')).map((a) => a.slice(2).split('=')));
 const script = fs.readFileSync(args[0], 'utf8');
-const { page, close } = await open(`/index.html?manual&q=${flags.q || 'medium'}`);
+const { page, close } = await open(`/tank.html?manual&q=${flags.q || 'medium'}`);
 await page.waitForFunction(() => window.app, null, { timeout: 20000 });
 const res = await page.evaluate(async ([script, flags]) => {
   Object.assign(globalThis, flags);

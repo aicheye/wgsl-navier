@@ -4,7 +4,7 @@ import { open } from './browser.mjs';
 const q = process.argv[2] || '', secs = Number(process.argv[3]) || 8;
 for (let i = 0; i < 2; i++) {
   const t0 = Date.now();
-  const { page, close } = await open('/index.html' + q, { width: 1280, height: 720 });
+  const { page, close } = await open('/tank.html' + q, { width: 1280, height: 720 });
   page.on('console', (m) => { if (m.type() === 'error' && !/404/.test(m.text())) console.log('console:', m.text().slice(0, 400)); });
   page.on('pageerror', (e) => console.log('pageerror:', String(e).slice(0, 400)));
   await page.waitForFunction(() => document.getElementById('hud').textContent, null, { timeout: 60000, polling: 10 });

@@ -1,6 +1,6 @@
 import { open } from './browser.mjs';
 for (const [w, h, q] of [[1280, 720, ''], [390, 844, ''], [1280, 720, '?q=low'], [1280, 720, '?free']]) {
-  const { page, close } = await open('/index.html' + q, { width: w, height: h });
+  const { page, close } = await open('/tank.html' + q, { width: w, height: h });
   page.on('console', (m) => { if (m.type() === 'error' && !/404/.test(m.text())) console.log('console:', m.text().slice(0, 300)); });
   await page.waitForFunction(() => window.app, null, { timeout: 60000 });
   await new Promise((r) => setTimeout(r, 6000));

@@ -2,7 +2,7 @@
 // usage: node tools/switch.mjs [from] [to]
 import { open } from './browser.mjs';
 const from = process.argv[2] || 'high', to = process.argv[3] || 'medium';
-const { page, close } = await open(`/index.html?q=${from}`, { width: 1280, height: 720 });
+const { page, close } = await open(`/tank.html?q=${from}`, { width: 1280, height: 720 });
 page.on('pageerror', (e) => console.log('pageerror:', String(e).slice(0, 400)));
 await page.waitForFunction(() => document.getElementById('hud').textContent, null, { timeout: 60000, polling: 10 });
 await new Promise((r) => setTimeout(r, 3000));

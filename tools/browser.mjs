@@ -7,6 +7,10 @@ import { serve } from './serve.mjs';
 
 function findChromium() {
   if (process.env.CHROME) return process.env.CHROME;
+  if (process.platform === 'darwin') {
+    const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    if (fs.existsSync(chrome)) return chrome;
+  }
   const dir = path.join(os.homedir(), '.cache/ms-playwright');
   const builds = fs.readdirSync(dir).filter((d) => /^chromium-\d+$/.test(d)).sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
   for (const b of builds) {
@@ -20,7 +24,7 @@ export async function open(urlPath = '/tools/blank.html', { width = 1280, height
   const server = await serve(port);
   const browser = await chromium.launch({
     executablePath: findChromium(), headless: true,
-    args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan,WebGPU', '--use-angle=vulkan', '--ignore-gpu-blocklist', '--enable-webgpu-developer-features'],
+    args: process.platform === 'darwin' ? ['--enable-unsafe-webgpu'] : ['--enable-unsafe-webgpu', '--enable-features=Vulkan,WebGPU', '--use-angle=vulkan', '--ignore-gpu-blocklist', '--enable-webgpu-developer-features'],
   });
   const page = await browser.newPage({ viewport: { width, height } });
   let logged = 0;

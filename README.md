@@ -1,22 +1,82 @@
 # wgsl-navier
 
-Interactive two-phase fluid simulation on WebGPU. A glass tank of water, a ball
-you can drag through it, and a lamp you can move. Waves, splashes, the air
-cavity behind a plunging ball, the rebound jet and the light patterns on the
-floor all come from the solver and the ray tracer. Nothing is scripted or
-drawn by hand.
+Explore how sunlight interacts with a moving ocean. The default WebGPU demo lets
+you fly across the surface, move the sun, and dive into the refracted light.
+The [original fluid tank](tank.html) is still available.
 
 ## Run
 
 ```
 npm install      # only needed for the test tools
-npm run dev      # serves the folder, open the printed address
+npm run dev      # open the printed address in a WebGPU browser
 ```
 
-Needs a browser with WebGPU. Firefox on Linux has it switched off: open
-`about:config`, set `dom.webgpu.enabled` to `true` and reload. Drag the ball or
-the lamp. Drag anywhere else to
-orbit, and scroll or pinch to zoom.
+## Ocean
+
+Start by pausing the waves. Drag the sun from near the horizon toward the
+zenith and watch the path of glitter change. Select **Dive** and look up to
+see the sky through Snell's window. Select **Caustics** to set the sun to
+52° and face the sand bed. Move the sun again to see where the waves focus
+light. Press Space to let the waves move through the same lighting.
+
+| Action | Control |
+| --- | --- |
+| Look around | Drag |
+| Move the sun | Drag the disk, Alt + drag anywhere, or adjust elevation and bearing in the controls |
+| Fly forward, left, backward, right | W, A, S, D or scroll to move along the view |
+| Descend / ascend | Q / E |
+| Fly faster | Hold Shift |
+| Freeze or resume waves | Space |
+| Reset camera and remove the bed | R |
+| Hide or show the controls | H |
+| Touch flight | Drag on the left third to move, elsewhere to look |
+
+The keyboard icon opens the bearing and sand controls. Use `?paused` to
+start at time zero. `?q=low` reduces mesh, image and light-map resolution.
+`?q=high` raises the image budget to four megapixels.
+
+### Physics and approximations
+
+- [Pierson and Moskowitz (1964)](https://doi.org/10.1029/JZ069i024p05181)
+  give the spectrum for a fully developed wind sea. [spectrum.js](src/ocean/spectrum.js)
+  uses a 12 m/s wind at 19.5 m, adds a normalized cosine-squared directional
+  distribution and converts angular frequency to spatial wave number using
+  deep-water dispersion. Three 256² inverse FFTs cover separate wavelength
+  bands on periodic tiles 241, 21.7 and 1.93 m across. The mesh follows the camera.
+  At altitude you may spot the longest repeating swells.
+- [Tessendorf's ocean notes](https://people.computing.clemson.edu/~jtessen/reports/papers_files/coursenotes2004.pdf)
+  inform the complex wave evolution and horizontal displacement in
+  [waves.wgsl](src/ocean/waves.wgsl). Following the deformation approach of
+  [Dupuy and Bruneton](https://liris.cnrs.fr/Documents/Liris-5812-presentation.pdf),
+  compressed regions generate foam. Choppiness, thresholds, foam decay and
+  small-scale roughness are visual approximations. This linear wave model
+  does not resolve overturning, spray or fluid interaction with solid bodies.
+- [surface.wgsl](src/ocean/surface.wgsl) integrates clear-sky Rayleigh and
+  aerosol scattering into a lookup table. It uses unpolarized Fresnel
+  reflectance, Snell refraction, total internal reflection and a GGX solar
+  highlight. The index of refraction is 1.333. Distant ripples contribute
+  to roughness as the surface normals are filtered.
+- Refracted sunlight deposits flux in up to 12 depth slices and an optional
+  finer receiver at 8 m. The bed is an optical target and does not affect
+  wave dispersion. Light maps use filtered wave slopes over a finite area
+  near the camera. Outside that area direct lighting approaches the mean.
+  Surface self-shadowing and repeated bounces are omitted.
+- [Monzon et al. (2024)](https://onlinelibrary.wiley.com/doi/full/10.1111/cgf.15009)
+  inform the underwater model. It integrates forward scattering along the
+  viewing ray and estimates multiple scattering from exponential decay of
+  downwelling irradiance. The demo uses three illustrative RGB bands and
+  a filmic display curve. It does not predict calibrated spectral radiance.
+
+Run `npm run test:ocean` in a WebGPU-capable Chromium environment. It
+compares GPU heights at sampled locations and times with a direct Fourier
+sum, tests Fresnel limits, and exercises the camera and lighting controls.
+`npm test` runs the original tank checks.
+
+## Tank
+
+Open `/tank.html` for the two-phase fluid simulation. Drag the ball or the
+lamp. Drag elsewhere to orbit, and scroll or pinch to zoom. The following
+controls, solver notes and measurements describe the tank.
 
 The orbit turns at the rate at which the fastest point of the tank in view
 moves across the screen as fast as the pointer, taken when the drag starts.

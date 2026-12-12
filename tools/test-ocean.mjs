@@ -1,0 +1,105 @@
+// Numerical checks against a direct Fourier sum and analytic Fresnel limits,
+// plus an end-to-end pass through the interactive demo.
+import assert from 'node:assert/strict';
+import { open } from './browser.mjs';
+
+const {page, close} = await open('/tools/blank.html', {width:800,height:500});
+const errors = [];
+page.on('pageerror', e => errors.push(e.message));
+page.on('console', m => {
+  if (m.type()==='error' && !m.text().includes('404')) errors.push(m.text());
+});
+try {
+  const results = await page.evaluate(async () => {
+    const {createRenderer} = await import('/src/ocean/renderer.js');
+    const {spectrum,size,lengths} = await import('/src/ocean/spectrum.js');
+    const r = await createRenderer(document.createElement('canvas'),true);
+    const {device, wavesTexture} = r;
+    r.resize(160,100);
+    const read = device.createBuffer({size:size*size*8*3,
+      usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const data = spectrum();
+    const worst = [0,0,0];
+    for (const t of [0,3.25]) {
+      r.draw(new Float32Array([0,3,0,t,0,0,-1,0,1,0,0,1.6,0,1,0,.6,0,1,0,0,160,100,r.rings,r.sectors]));
+      const cmd = device.createCommandEncoder();
+      cmd.copyTextureToBuffer({texture:wavesTexture},
+        {buffer:read,bytesPerRow:8*size,rowsPerImage:size},[size,size,3]);
+      device.queue.submit([cmd.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const field = new Float16Array(read.getMappedRange());
+      for (const [u,v] of [[0,0],[41,13],[87,203],[255,117]]) for (let b=0;b<3;b++) {
+        let sum = 0;
+        for (let j=0;j<size;j++) for (let i=0;i<size;i++) {
+          const offset = 4*((b*size+j)*size+i);
+          if (!data[offset] && !data[offset+1]) continue;
+          const x = i<size/2 ? i : i-size, y = j<size/2 ? j : j-size;
+          const k = 2*Math.PI*Math.hypot(x,y)/lengths[b];
+          const phase = 2*Math.PI*(x*u+y*v)/size - Math.sqrt(9.81*k)*t;
+          sum += 2*(data[offset]*Math.cos(phase)-data[offset+1]*Math.sin(phase));
+        }
+        const actual = field[4*((b*size+v)*size+u)+1];
+        worst[b] = Math.max(worst[b],Math.abs(sum-actual));
+      }
+      read.unmap();
+    }
+    const common = await (await fetch('/src/ocean/common.wgsl')).text();
+    const module = device.createShaderModule({code:common+`
+      @group(0) @binding(1) var<storage,read_write> test: vec4f;
+      @compute @workgroup_size(1) fn check() {
+        test = vec4f(fresnel(1.,1./eta), fresnel(0.,1./eta), fresnel(.5,eta), fresnel(1.,eta));
+      }`});
+    const pipe = await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'check'}});
+    const buffer = device.createBuffer({size:16,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+    const cmd = device.createCommandEncoder();
+    const pass = cmd.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:1,resource:{buffer}}]}));
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    cmd.copyBufferToBuffer(buffer,0,read,0,16);
+    device.queue.submit([cmd.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    return {worst, fresnel:[...new Float32Array(read.getMappedRange(),0,4)]};
+  });
+  console.log('Max height error by band (m), Fresnel power', results);
+  results.worst.forEach((error,i) => assert.ok(error < [0.002,0.0002,0.00002][i]));
+  const expected = ((1.333-1)/(1.333+1))**2;
+  results.fresnel.forEach((value,i) => assert.ok(Math.abs(value-[expected,1,1,expected][i])<1e-6));
+  await page.goto(new URL('/?paused&q=low',page.url()).href);
+  await page.waitForSelector('#message[hidden]',{state:'attached',timeout:10000});
+  const canvas = page.locator('canvas');
+  const snap = () => canvas.screenshot();
+  const start = await snap();
+  await page.keyboard.down('Alt');
+  await page.mouse.move(500,145);
+  await page.mouse.down();
+  await page.mouse.move(360,55);
+  await page.mouse.up();
+  await page.keyboard.up('Alt');
+  assert.notEqual(await page.inputValue('#elevation'),'15');
+  assert.ok(!start.equals(await snap()));
+  await page.click('#caustics');
+  await page.getByText('Surface',{exact:true}).waitFor({timeout:10000});
+  assert.ok(await page.isChecked('#sand'));
+  await page.waitForTimeout(1600);
+  const seabed = await snap();
+  assert.ok(!seabed.equals(start));
+  assert.ok(seabed.equals(await snap()),'Paused lighting should be stable');
+  await page.click('#dive');
+  await page.getByText('Dive',{exact:true}).waitFor({timeout:10000});
+  await page.keyboard.press('r');
+  await page.keyboard.down('w');
+  await page.waitForTimeout(300);
+  await page.keyboard.up('w');
+  const moved = await snap();
+  await page.keyboard.press('r');
+  assert.ok(!moved.equals(await snap()));
+  await page.setViewportSize({width:375,height:812});
+  assert.ok(await page.evaluate(() => document.querySelector('nav').getBoundingClientRect().right<=innerWidth));
+  await page.keyboard.press('Space');
+  assert.equal(await page.getAttribute('#play','title'),'Pause waves (Space)');
+  await page.waitForTimeout(300);
+  assert.deepEqual(errors,[]);
+  console.log('Ocean controls passed');
+} finally { await close(); }

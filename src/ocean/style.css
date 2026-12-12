@@ -1,0 +1,43 @@
+* { box-sizing:border-box }
+body { margin:0; background:#081622; color:white; overflow:hidden; font:500 13px/1.4 system-ui,sans-serif; user-select:none; -webkit-user-select:none }
+canvas { display:block; width:100vw; height:100dvh; cursor:grab; touch-action:none }
+canvas:active { cursor:grabbing }
+#message { position:fixed; inset:45% 8% auto; text-align:center; text-shadow:0 1px 3px #000 }
+main { position:fixed; bottom:max(24px,env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); max-width:97vw }
+nav,section { background:#07131ccc; border:1px solid #ffffff30; border-radius:28px; box-shadow:0 5px 30px #0003; backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px) }
+nav,button,label,header,footer { display:flex; align-items:center; justify-content:space-between }
+nav { padding:5px 7px; gap:3px }
+button { background:none; color:inherit; border:0; font:inherit; gap:7px; border-radius:30px; height:38px; padding:0 10px; cursor:pointer; justify-content:center }
+button:hover,button[aria-expanded=true] { background:#ffffff20 }
+svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; stroke-width:1.7; flex:none }
+i { display:block; width:1px; height:18px; background:#ffffff38 }
+#sun { padding:0 10px; gap:10px }
+#sun svg { color:#ffdc98 }
+output { width:26px; text-align:right; font-variant-numeric:tabular-nums }
+input { accent-color:#ffdc98; cursor:pointer; margin:0 }
+input[type=range] { width:120px; height:4px }
+section { margin:0 0 10px auto; padding:12px 20px 16px; width:min(320px,94vw); border-radius:20px; max-height:calc(100dvh - 100px); overflow:auto }
+header { font-size:15px }
+dl { display:grid; grid-template-columns:auto 1fr; gap:9px; margin:10px 0 15px; border-bottom:1px solid #fff3; padding-bottom:15px }
+dd { margin:0; color:#cedce6; text-align:right }
+section label { margin:14px 0 }
+footer { padding-top:12px; border-top:1px solid #fff3 }
+a { color:#cedce6; text-decoration:none }
+a:hover { color:white; text-decoration:underline }
+@media (max-width:580px) {
+  nav { gap:1px; padding:4px }
+  #sun { gap:6px; padding:0 6px }
+  #sun input { width:17vw }
+  button { padding:0 7px }
+  #dive svg { display:none }
+}
+@media (max-width:445px) { #full {display:none} }
+[hidden] { display:none }
+
+@media (max-width:370px) {
+  #sun svg { display:none }
+  #sun input { width:14vw }
+  button { padding:0 5px }
+}
+#dive { min-width:75px }
+@media (min-width:581px) { #dive { min-width:99px } }

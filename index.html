@@ -2,36 +2,56 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
-<title>wgsl-navier</title>
-<!-- All modules are fetched at once instead of one level of imports after
-     another, and the GPU adapter is requested while they load. -->
-<link rel="modulepreload" href="./src/main.js">
-<link rel="modulepreload" href="./src/fluid.js">
-<link rel="modulepreload" href="./src/render.js">
-<link rel="modulepreload" href="./src/shaders.js">
-<link rel="modulepreload" href="./src/camera.js">
-<script>window.gpuAdapter = navigator.gpu && navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });</script>
-<style>
-  html, body { margin: 0; height: 100%; background: #05070b; overflow: hidden; }
-  body { font: 13px/1.4 system-ui, sans-serif; color: #dfe6ee; -webkit-user-select: none; user-select: none; }
-  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
-  /* Pale text on a dark plate: readable over the bright room and over the water alike. */
-  #hud { position: fixed; left: max(10px, env(safe-area-inset-left)); top: max(10px, env(safe-area-inset-top)); max-width: calc(100vw - 20px); box-sizing: border-box;
-         padding: 6px 10px; border-radius: 8px; background: rgba(8, 12, 18, 0.72); color: #f2f5f8; pointer-events: none; font-variant-numeric: tabular-nums; white-space: pre-wrap; }
-  #hud:empty { display: none; }
-  /* The link to the source, in the corner the HUD does not use. */
-  #src { position: fixed; right: max(10px, env(safe-area-inset-right)); bottom: max(10px, env(safe-area-inset-bottom)); padding: 6px 10px; border-radius: 8px;
-         background: rgba(8, 12, 18, 0.72); color: #f2f5f8; text-decoration: none; }
-  #src:hover, #src:focus-visible { background: rgba(8, 12, 18, 0.92); text-decoration: underline; }
-  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; font-size: 16px; background: rgba(5, 7, 11, 0.82); color: #f2f5f8; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#081622">
+<title>Ocean · wgsl-navier</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./src/ocean/style.css">
 </head>
 <body>
-<canvas id="c"></canvas>
-<div id="hud"></div>
-<a id="src" href="https://github.com/aicheye/wgsl-navier" target="_blank" rel="noopener">Source on GitHub</a>
-<div id="msg"></div>
-<script type="module" src="./src/main.js"></script>
+<canvas id="c" aria-label="Ocean. Drag to look, drag the sun to move it. Use WASD to fly and Q or E to dive or rise."></canvas>
+<div id="message" role="status">Starting ocean…</div>
+<main>
+  <section id="help" hidden>
+    <header>Flight controls<button id="close" aria-label="Close controls"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
+    <dl>
+      <dt>Look around</dt><dd>Drag</dd>
+      <dt>Touch flight</dt><dd>Drag left third</dd>
+      <dt>Move the sun</dt><dd>Drag sun or Alt + drag</dd>
+      <dt>Fly</dt><dd>W A S D · scroll</dd>
+      <dt>Down / up</dt><dd>Q / E</dd>
+      <dt>Fly faster</dt><dd>Shift</dd>
+      <dt>Pause waves</dt><dd>Space</dd>
+      <dt>Reset view</dt><dd>R</dd>
+      <dt>Hide controls</dt><dd>H</dd>
+    </dl>
+    <label>Sun bearing <input id="bearing" type="range" min="-180" max="180" step="1" value="13"></label>
+    <label>Sand bed at 8 m <input id="sand" type="checkbox"></label>
+    <footer><a href="./tank.html">Tank demo</a><a href="https://github.com/aicheye/wgsl-navier">Source ↗</a></footer>
+  </section>
+  <nav aria-label="Ocean controls">
+    <button id="play" title="Pause waves (Space)" aria-label="Pause waves">
+      <svg viewBox="0 0 24 24"><path id="playIcon" d="M8 5v14M16 5v14" stroke-width="3"/></svg>
+    </button>
+    <i></i>
+    <label title="Sun elevation" id="sun">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      <input id="elevation" type="range" min="1" max="90" step="1" value="15" aria-label="Sun elevation">
+      <output for="elevation">15°</output>
+    </label>
+    <i></i>
+    <button id="dive" title="Dive or surface">
+      <svg viewBox="0 0 24 24"><path d="M2 8q2.5-3 5 0t5 0 5 0 5 0M12 12v9m-4-4 4 4 4-4"/></svg>
+      <span>Dive</span>
+    </button>
+    <button id="caustics" title="Set sun to 52° and dive to the sand bed">Caustics</button>
+    <i></i>
+    <button id="keys" title="Controls and settings" aria-label="Controls and settings" aria-expanded="false" aria-controls="help">
+      <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"/></svg>
+    </button>
+    <button id="full" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg></button>
+  </nav>
+</main>
+<script type="module" src="./src/ocean/main.js"></script>
 </body>
 </html>
