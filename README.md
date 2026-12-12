@@ -32,7 +32,7 @@ light. Press Space to let the waves move through the same lighting.
 | Touch flight | Drag on the left third to move, elsewhere to look |
 
 The keyboard icon opens the bearing and sand controls. Use `?paused` to
-start at time zero. `?q=low` reduces mesh, image and light-map resolution.
+freeze the opening view. `?q=low` reduces mesh, image and light-map resolution.
 `?q=high` raises the image budget to four megapixels.
 
 ### Physics and approximations
@@ -54,13 +54,18 @@ start at time zero. `?q=low` reduces mesh, image and light-map resolution.
 - [surface.wgsl](src/ocean/surface.wgsl) integrates clear-sky Rayleigh and
   aerosol scattering into a lookup table. It uses unpolarized Fresnel
   reflectance, Snell refraction, total internal reflection and a GGX solar
-  highlight. The index of refraction is 1.333. Distant ripples contribute
-  to roughness as the surface normals are filtered.
+  highlight. The index of refraction is 1.333. The grid samples filtered
+  displacement to preserve distant swells. Anisotropic filtering accounts
+  for the longer strip of water seen by a pixel at grazing angles.
 - Refracted sunlight deposits flux in up to 12 depth slices and an optional
-  finer receiver at 8 m. The bed is an optical target and does not affect
-  wave dispersion. Light maps use filtered wave slopes over a finite area
-  near the camera. Outside that area direct lighting approaches the mean.
-  Surface self-shadowing and repeated bounces are omitted.
+  finer receiver at 8 m. The bed has centimetre-scale ripples that affect
+  ray intersections and lighting. It does not affect wave dispersion.
+  The two longest wave bands estimate shadowing by sampling the height
+  of nearby crests toward the sun. Reflections and transmitted sunlight
+  share this estimate. The shortest ripples do not cast individual shadows.
+  Light maps cover a finite area near the camera and approach mean direct
+  lighting outside it. Reflections back into the sea use a diffuse estimate
+  for the second bounce.
 - [Monzon et al. (2024)](https://onlinelibrary.wiley.com/doi/full/10.1111/cgf.15009)
   inform the underwater model. It integrates forward scattering along the
   viewing ray and estimates multiple scattering from exponential decay of

@@ -6,10 +6,10 @@ const params = new URLSearchParams(location.search);
 const rad = Math.PI/180;
 const clamp = (x, min, max) => Math.max(min,Math.min(max,x));
 const direction = (yaw,pitch) => [Math.sin(yaw)*Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw)*Math.cos(pitch)];
-const startView = { x:0,y:3.4,z:0,yaw:0,pitch:-.105 };
+const startView = { x:0,y:2.35,z:0,yaw:0,pitch:-.1 };
 const camera = { ...startView };
 const keys = new Set(), touches = new Map();
-let time = 0, paused = params.has('paused'), flight, drag, joystick, dirty = true;
+let time = 4, paused = params.has('paused'), flight, drag, joystick, dirty = true;
 if (innerWidth < innerHeight) $('bearing').value = 6;
 const tanFov = Math.tan(31*rad);
 function updateSun() {
@@ -165,7 +165,8 @@ async function start() {
   device.lost.then(() => fail(Error('GPU disconnected. Reload to restart the ocean.')));
   function resize() {
     const budget = low ? 780000 : params.get('q')==='high' ? 4000000 : 1900000;
-    const scale = Math.min(devicePixelRatio,Math.sqrt(budget/(innerWidth*innerHeight)));
+    // On 1x displays, spend spare pixels on antialiasing fine reflections.
+    const scale = Math.min(Math.max(low ? 1 : 1.4,devicePixelRatio),Math.sqrt(budget/(innerWidth*innerHeight)));
     renderer.resize(Math.max(64,Math.round(innerWidth*scale)),Math.max(64,Math.round(innerHeight*scale)));
     dirty = true;
   }

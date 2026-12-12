@@ -66,10 +66,13 @@ export async function createRenderer(canvas, low) {
   const storage = T.STORAGE_BINDING|T.TEXTURE_BINDING;
   const tiles = device.createSampler({ magFilter:'linear', minFilter:'linear', mipmapFilter:'linear',
     addressModeU:'repeat', addressModeV:'repeat' });
+  const anisotropic = device.createSampler({ magFilter:'linear', minFilter:'linear', mipmapFilter:'linear',
+    addressModeU:'repeat', addressModeV:'repeat', maxAnisotropy:low ? 2 : 4 });
   const linear = device.createSampler({ magFilter:'linear', minFilter:'linear' });
-  const wavesTexture = device.createTexture({ size:[size,size,3], usage:storage|T.COPY_SRC, format:hdr });
+  const wavesTexture = device.createTexture({ size:[size,size,3], usage:storage|T.COPY_SRC, format:hdr, mipLevelCount:8 });
   const field = wavesTexture.createView();
   const slopes = device.createTexture({ size:[size,size,3], usage:storage, format:hdr, mipLevelCount:8 });
+  const horizons = device.createTexture({size:[size,size,2], usage:storage, format:hdr}).createView();
   const receiverMap = device.createTexture({ size:[bedRes,bedRes], usage:storage, format:hdr }).createView();
   const atmosphere = device.createTexture({ size:[256,128], usage:storage, format:hdr }).createView();
   const flux = device.createTexture({ size:[res,res,planes], dimension:'3d', usage:storage, format:hdr }).createView();
@@ -85,8 +88,8 @@ export async function createRenderer(canvas, low) {
       depthStencil: depth ? { format:'depth32float', depthWriteEnabled:true, depthCompare:'greater' } : undefined,
     });
   }
-  const [rows, columns, normal, mip, trace, resolve, receiver, scatter, mesh, shade, reduce, develop] = await Promise.all([
-    ...['rows','columns','slopes','mip'].map(name => compute(waves,name)),
+  const [rows, columns, normal, mip, horizon, trace, resolve, receiver, scatter, mesh, shade, reduce, develop] = await Promise.all([
+    ...['rows','columns','slopes','mip','horizon'].map(name => compute(waves,name)),
     compute(ocean,'trace'),compute(ocean,'resolve'),compute(ocean,'receiver'),compute(ocean,'scatter'),
     render(ocean,'hit',hdr,true),
     render(ocean,'shade'),render(finish,'reduce'),render(finish,'develop',format),
@@ -102,7 +105,9 @@ export async function createRenderer(canvas, low) {
     return device.createBindGroup({ layout:pipe.getBindGroupLayout(0), entries });
   }
   const jobs = [];
-  const sea = {0:scene,1:tiles,2:field,3:slopes.createView()};
+  const displacement = level(wavesTexture,0);
+  const sea = {0:scene,1:tiles,2:field,3:slopes.createView(),13:horizons};
+  const shadows = group(horizon,{0:scene,3:horizons,4:displacement,6:tiles});
   const sky = group(scatter,{0:scene,11:atmosphere});
   const sunRays = group(trace,{...sea,4:photons});
   const volume = group(resolve,{4:photons,5:flux});
@@ -117,11 +122,13 @@ export async function createRenderer(canvas, low) {
   }
 
   dispatch(rows,{0:scene,1:initial,2:tmp},1,size,3);
-  dispatch(columns,{2:tmp,3:field},1,size,3);
-  dispatch(normal,{0:scene,3:level(slopes,0),4:field,5:foam},size/8,size/8,3);
+  dispatch(columns,{2:tmp,3:displacement},1,size,3);
+  dispatch(normal,{0:scene,3:level(slopes,0),4:displacement,5:foam},size/8,size/8,3);
   for (let i=1; i<8; i++) {
     const n = Math.ceil((size >> i)/8);
-    dispatch(mip,{3:level(slopes,i),4:level(slopes,i-1)},n,n,3);
+    for (const texture of [slopes,wavesTexture]) {
+      dispatch(mip,{3:level(texture,i),4:level(texture,i-1)},n,n,3);
+    }
   }
 
   const geometry = group(mesh,{0:scene,1:tiles,2:field});
@@ -140,7 +147,7 @@ export async function createRenderer(canvas, low) {
     }
     depth = attachment('depth32float').createView();
     hits = attachment(hdr).createView();
-    lighting = group(shade,{...sea,6:flux,7:linear,8:hits,10:receiverMap,12:atmosphere});
+    lighting = group(shade,{...sea,6:flux,7:linear,8:hits,10:receiverMap,12:atmosphere,14:anisotropic});
     particles = group(motes,{0:scene,6:flux,7:linear,8:hits});
     const color = attachment(hdr,7);
     pyramid = Array.from({ length:7 },(_,i) => ({
@@ -167,6 +174,7 @@ export async function createRenderer(canvas, low) {
       jobs.forEach(job => job(computePass));
       lastTime = data[3];
     }
+    run(horizon,shadows,size/8,size/8,2);
     const sand = data[19] > 0;
     if (sand || data[1] < 4) {
       const groups = (sand ? bedRes*3 : rays)/8;

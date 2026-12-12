@@ -79,3 +79,25 @@ fn mip(@builtin(global_invocation_id) id: vec3u) {
           + textureLoad(field,p+vec2u(0,1),b,0)+textureLoad(field,p+1,b,0);
   textureStore(result,id.xy,b,0.25*avg);
 }
+
+// Apparent horizon in the direction of the sun. Compute this per tile so
+// the forward photon pass and the camera see the same occluding crests.
+@group(0) @binding(6) var repeatSampler: sampler;
+@compute @workgroup_size(8,8)
+fn horizon(@builtin(global_invocation_id) id: vec3u) {
+  let p = vec2i(id.xy);
+  let band = i32(id.z);
+  let cell = period[band]/f32(N);
+  let dir = ocean.sun.xz/max(length(ocean.sun.xz),1e-6);
+  let start = sampleAt(p,band);
+  var highest = -1.;
+  var distance = 1.;
+  for (var i=0; i<20; i++) {
+    let uv = (vec2f(p)+.5+dir*distance)/f32(N);
+    let delta = textureSampleLevel(field,repeatSampler,uv,band,0).xyz-start;
+    let run = max(.25*cell,distance*cell+dot(delta.xz,dir));
+    highest = max(highest,delta.y/run);
+    distance = distance*1.14+1.;
+  }
+  textureStore(result,id.xy,id.z,vec4f(highest,0,0,1));
+}

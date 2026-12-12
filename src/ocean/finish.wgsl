@@ -9,13 +9,24 @@
 }
 @fragment fn develop(@builtin(position) p: vec4f) -> @location(0) vec4f {
   let uv = p.xy/vec2f(textureDimensions(frame));
-  var x = textureLoad(frame,vec2i(p.xy),0).rgb;
+  // Suppress isolated, subpixel changes in the reflected sky. Limit the
+  // neighbourhood to keep bright solar glints from bleeding into shadows.
+  let center = textureLoad(frame,vec2i(p.xy),0).rgb;
+  let offset = .65/vec2f(textureDimensions(frame));
+  let across = vec2f(offset.x,-offset.y);
+  let surrounding = .25*(textureSampleLevel(frame,linear,uv+offset,0).rgb
+                      + textureSampleLevel(frame,linear,uv-offset,0).rgb
+                      + textureSampleLevel(frame,linear,uv+across,0).rgb
+                      + textureSampleLevel(frame,linear,uv-across,0).rgb);
+  let luma = vec3f(.2126,.7152,.0722);
+  let variation = abs(dot(center-surrounding,luma))/(.02+dot(center+surrounding,luma));
+  var x = mix(center,min(surrounding,2.*center+.08),.47*smoothstep(.045,.36,variation));
   // Scatter a fraction of the light into neighbouring pixels before
   // compressing highlights. Work in linear radiance until this point.
   let bloom = textureSampleLevel(frame,linear,uv,2.).rgb
             + textureSampleLevel(frame,linear,uv,4.).rgb
             + textureSampleLevel(frame,linear,uv,6.).rgb;
-  x = (.93*x+.023*bloom)*(1.13-.52*dot(uv-.5,uv-.5));
+  x = (.93*x+.023*bloom)*(1.05-.54*dot(uv-.5,uv-.5));
   let film = x*(2.51*x+.03)/(x*(2.43*x+.59)+.14);
   let dither = fract(52.982*fract(dot(p.xy,vec2f(.06711,.005837))))-.5;
   return vec4f(pow(max(film,vec3f(0)),vec3f(1./2.2))+dither/255.,1);
