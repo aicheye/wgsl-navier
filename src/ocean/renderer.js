@@ -18,7 +18,8 @@ export async function createRenderer(canvas, low) {
   context.configure({ device, format, alphaMode: 'opaque' });
   const rings = low ? 270 : 400, sectors = low ? 448 : 768;
   const res = low ? 128 : 192, planes = low ? 8 : 12, rays = res * 4;
-  const bedRes = low ? 256 : 512;
+  const bedRes = low ? 256 : 512; // Power of two for wrapping photon deposits.
+  const bedLevels = 1+Math.log2(bedRes);
   const foamRes = low ? 384 : 768;
   const constants = `
     const N = ${size}u;
@@ -64,7 +65,7 @@ export async function createRenderer(canvas, low) {
   const tmp = buffer(B.STORAGE,initial.size);
   const foam = buffer(B.STORAGE,initial.size/4);
   const residual = buffer(B.STORAGE,foamRes*foamRes*8);
-  const photons = buffer(B.STORAGE,(res*res*planes*3+bedRes*bedRes)*4);
+  const photons = buffer(B.STORAGE,(res*res*planes*3+2*bedRes*bedRes)*4);
   const hdr = 'rgba16float';
   const storage = T.STORAGE_BINDING|T.TEXTURE_BINDING;
   const tiles = device.createSampler({ magFilter:'linear', minFilter:'linear', mipmapFilter:'linear',
@@ -77,7 +78,7 @@ export async function createRenderer(canvas, low) {
   const slopes = device.createTexture({ size:[size,size,lengths.length], usage:storage, format:hdr, mipLevelCount:8 });
   const horizons = device.createTexture({size:[size,size,3], usage:storage, format:hdr}).createView();
   const film = device.createTexture({size:[foamRes,foamRes], usage:storage, format:hdr}).createView();
-  const receiverMap = device.createTexture({ size:[bedRes,bedRes], usage:storage, format:hdr }).createView();
+  const receiverMap = device.createTexture({size:[bedRes,bedRes,2], usage:storage, format:hdr, mipLevelCount:bedLevels});
   const atmosphere = device.createTexture({ size:[256,128], usage:storage, format:hdr }).createView();
   const skylight = device.createTexture({size:[32,16], usage:storage, format:hdr}).createView();
   const flux = device.createTexture({ size:[res,res,planes], dimension:'3d', usage:storage, format:hdr }).createView();
@@ -93,9 +94,9 @@ export async function createRenderer(canvas, low) {
       depthStencil: depth ? { format:'depth32float', depthWriteEnabled:true, depthCompare:'greater' } : undefined,
     });
   }
-  const [rows, columns, normal, mip, horizon, breakWaves, trace, resolve, receiver, scatter, integrateSky, mesh, shade, reduce, develop] = await Promise.all([
+  const [rows, columns, normal, mip, horizon, breakWaves, trace, traceTile, resolve, receiver, scatter, integrateSky, mesh, shade, reduce, develop] = await Promise.all([
     ...['rows','columns','slopes','mip','horizon'].map(name => compute(waves,name)),
-    compute(ocean,'breakWaves'),compute(ocean,'trace'),compute(ocean,'resolve'),compute(ocean,'receiver'),compute(ocean,'scatter'),compute(ocean,'integrateSky'),
+    ...['breakWaves','trace','traceTile','resolve','receiver','scatter','integrateSky'].map(name => compute(ocean,name)),
     render(ocean,'hit',hdr,true),
     render(ocean,'shade'),render(finish,'reduce'),render(finish,'develop',format),
   ]);
@@ -118,7 +119,10 @@ export async function createRenderer(canvas, low) {
   const diffuseSky = group(integrateSky,{7:linear,12:atmosphere,18:skylight});
   const sunRays = group(trace,{...sea,4:photons,7:linear,17:film});
   const volume = group(resolve,{4:photons,5:flux});
-  const bed = group(receiver,{4:photons,9:receiverMap});
+  const tileRays = group(traceTile,{...sea,4:photons});
+  const bed = group(receiver,{4:photons,9:level(receiverMap,0)});
+  const bedMips = Array.from({length:bedLevels-1},(_,i) =>
+    group(mip,{3:level(receiverMap,i+1),4:level(receiverMap,i)}));
   function dispatch(pipe, resources, ...dims) {
     const bindings = group(pipe,resources);
     jobs.push(pass => {
@@ -154,7 +158,7 @@ export async function createRenderer(canvas, low) {
     }
     depth = attachment('depth32float').createView();
     hits = attachment(hdr).createView();
-    lighting = group(shade,{...sea,6:flux,7:linear,8:hits,10:receiverMap,12:atmosphere,14:anisotropic,17:film,19:skylight});
+    lighting = group(shade,{...sea,6:flux,7:linear,8:hits,10:receiverMap.createView(),12:atmosphere,14:anisotropic,17:film,19:skylight});
     particles = group(motes,{0:scene,6:flux,7:linear,8:hits});
     const color = attachment(hdr,7);
     pyramid = Array.from({ length:7 },(_,i) => ({
@@ -185,11 +189,23 @@ export async function createRenderer(canvas, low) {
     run(breakWaves,whitecaps,foamRes/8,foamRes/8);
     run(horizon,shadows,size/8,size/8,3);
     const sand = data[19] > 0;
-    if (sand || data[1] < 4) {
-      const groups = (sand ? bedRes*3 : rays)/8;
-      run(trace,sunRays,groups,groups,sand ? 2 : 1);
+    // The detailed receiver contributes within 15 m of the eye. At
+    // 8 m above the surface even the nearest sand is outside this range.
+    const nearBed = sand && data[1]<8;
+    if (nearBed || data[1] < 4) {
+      const groups = (nearBed ? bedRes*3 : rays)/8;
+      run(trace,sunRays,groups,groups,nearBed ? 2 : 1);
       run(resolve,volume,res/8,res/8,planes);
-      if (sand) run(receiver,bed,bedRes/8,bedRes/8);
+    }
+    if (sand) {
+      // Layer 0 wraps across the ocean. Layer 1 resolves nearby waves.
+      const layers = nearBed ? 2 : 1;
+      run(traceTile,tileRays,bedRes/4,bedRes/4);
+      run(receiver,bed,bedRes/8,bedRes/8,layers);
+      bedMips.forEach((bindings,i) => {
+        const n = Math.ceil((bedRes >> (i+1))/8);
+        run(mip,bindings,n,n,layers);
+      });
     }
     computePass.end();
     function drawPass(pipe, bindings, view, geometry = false) {

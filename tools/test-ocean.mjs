@@ -109,6 +109,28 @@ try {
     const changed = away.reduce((n,x,i) => n+Number(i%4===1 && x-clear[i]>12),0);
     const lighting = {left:highlight(pixels(-25,29)),right:highlight(pixels(25,29)),
       away:highlight(away), changed};
+    // Look straight down from 40 m with frozen waves. Sweep the sun
+    // across the short axis to keep most glare outside the samples.
+    // At the sides, the visible sand is beyond the local photon grid.
+    const overhead = (azimuth) => {
+      r.draw(new Float32Array([0,40,0,4,0,-1,0,0,1,0,0,width/height,
+        0,0,-1,Math.tan(31*Math.PI/180),...direction(azimuth,.72),1,width,height,r.rings,r.sectors,1]));
+      context.drawImage(target,0,0);
+      return context.getImageData(0,0,width,height).data;
+    };
+    const north = overhead(0), south = overhead(Math.PI);
+    function response(center) {
+      let n = 0, sum = 0;
+      for (let y=height/2-32;y<height/2+32;y++) {
+        for (let x=center-32;x<center+32;x++) {
+          const i = 4*(y*width+x)+1;
+          sum += Math.min(50,Math.abs(north[i]-south[i]));
+          n++;
+        }
+      }
+      return sum/n;
+    }
+    const caustics = [response(64),response(width/2),response(width-64)];
     const common = await (await fetch('/src/ocean/common.wgsl')).text();
     const module = device.createShaderModule({code:common+`
       @group(0) @binding(1) var<storage,read_write> test: vec4f;
@@ -126,7 +148,7 @@ try {
     cmd.copyBufferToBuffer(buffer,0,read,0,16);
     device.queue.submit([cmd.finish()]);
     await read.mapAsync(GPUMapMode.READ);
-    return {worst, lighting, fresnel:[...new Float32Array(read.getMappedRange(),0,4)]};
+    return {worst, lighting, caustics, fresnel:[...new Float32Array(read.getMappedRange(),0,4)]};
   });
   console.log('Ocean measurements', results);
   const {left,right,away,changed} = results.lighting;
@@ -134,6 +156,9 @@ try {
   assert.ok(left.center<.4 && right.center>.6,'Highlight should follow the sun');
   assert.ok(away.count<.05*Math.min(left.count,right.count),'Persistent white patches with sun behind camera');
   assert.ok(changed>100,'Whitecaps should remain visible in diffuse light');
+  const [west,center,east] = results.caustics;
+  assert.ok(center>8 && Math.min(west,east)>.55*center,
+    'Sunlight should shift the caustics across the entire visible seabed');
   results.worst.forEach((error,i) => assert.ok(error < [0.002,0.0002,0.00002,0.002][i]));
   const expected = ((1.333-1)/(1.333+1))**2;
   results.fresnel.forEach((value,i) => assert.ok(Math.abs(value-[expected,1,1,expected][i])<1e-6));

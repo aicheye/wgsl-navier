@@ -35,13 +35,16 @@ fn ripple(p: vec2f, band: i32, along: vec2f, across: vec2f) -> vec4f {
 }
 
 @group(0) @binding(13) var horizons: texture_2d_array<f32>;
+fn swellHorizon(q: vec2f) -> f32 {
+  let a = textureSampleLevel(horizons,tiles,q/period.x+.5/f32(N),0,0).x;
+  let c = textureSampleLevel(horizons,tiles,q/period.w+.5/f32(N),2,0).x;
+  return max(a,c);
+}
 fn visibility(q: vec2f) -> f32 {
   let run = length(ocean.sun.xz);
-  let a = textureSampleLevel(horizons,tiles,q/period.x+.5/f32(N),0,0).x;
   let b = textureSampleLevel(horizons,tiles,q/period.y+.5/f32(N),1,0).x;
-  let c = textureSampleLevel(horizons,tiles,q/period.w+.5/f32(N),2,0).x;
   // Average over unresolved ripples at the edge of a shadow.
-  let clearance = ocean.sun.y-run*max(a,c);
+  let clearance = ocean.sun.y-run*swellHorizon(q);
   return smoothstep(-.045,.045,clearance)*smoothstep(-.08,.08,clearance-run*b);
 }
 
@@ -79,17 +82,58 @@ struct Vertex {
 const width = 38.;
 const bedWidth = 32.;
 const bedStart = 3*planes*res*res;
-@group(0) @binding(9) var caustics: texture_storage_2d<rgba16float,write>;
-@group(0) @binding(10) var causticMap: texture_2d<f32>;
+@group(0) @binding(9) var caustics: texture_storage_2d_array<rgba16float,write>;
+@group(0) @binding(10) var causticMap: texture_2d_array<f32>;
 fn beam() -> vec3f { return -refract(-ocean.sun,up,1./eta); }
 fn origin(fine: bool) -> vec2f {
   let b = beam();
-  let center = ocean.eye.xz+b.xz/b.y*clamp(-ocean.eye.y,0.,bed);
+  let center = ocean.eye.xz+b.xz/b.y*select(clamp(-ocean.eye.y,0.,bed),bed,fine);
   // Move by whole numbers of both emission samples and receiver cells.
   // A bed texel spans two emission samples. Three volume texels span eight.
   let step = select(3.*width/f32(res),bedWidth/f32(bedRes),fine);
   return round(center/step)*step;
 }
+// Each receiver texel gets four rays before refraction. Distribute each
+// ray over its bilinear footprint, wrapping the short-wave tile at its
+// actual landing point, including rays crossing more than one edge.
+fn deposit(xy: vec2f, flux: f32, layer: u32) {
+  let cell = vec2i(floor(xy));
+  let mask = vec2u(bedRes-1);
+  let a = vec2u(cell) & mask;
+  let b = (a+1u) & mask;
+  let k = bedStart+layer*bedRes*bedRes;
+  let w = fract(xy);
+  let mass = flux*1024.;
+  atomicAdd(&photons[k+a.y*bedRes+a.x],u32(round(mass*(1.-w.x)*(1.-w.y))));
+  atomicAdd(&photons[k+a.y*bedRes+b.x],u32(round(mass*w.x*(1.-w.y))));
+  atomicAdd(&photons[k+b.y*bedRes+a.x],u32(round(mass*(1.-w.x)*w.y)));
+  atomicAdd(&photons[k+b.y*bedRes+b.x],u32(round(mass*w.x*w.y)));
+}
+
+// Trace one periodic wind-wave band over its entire domain. The two
+// long swells displace this solution in world space at lookup time.
+@compute @workgroup_size(8,8)
+fn traceTile(@builtin(global_invocation_id) id: vec3u) {
+  let uv = (vec2f(id.xy)+.5)/f32(2u*bedRes);
+  let q = uv*period.y;
+  let lod = log2(.16*f32(N)/period.y);
+  let d = textureSampleLevel(displacement,tiles,uv+.5/f32(N),1,lod).xyz;
+  let wave = surface(q,1,.16);
+  let n = normalize(vec3f(wave.x,1.,wave.y));
+  let l = dot(ocean.sun,n);
+  let horizon = textureSampleLevel(horizons,tiles,uv+.5/f32(N),1,0).x;
+  let lit = smoothstep(-.08,.08,ocean.sun.y-length(ocean.sun.xz)*horizon);
+  if (l<=0. || lit<=0.) { return; }
+  let ray = refract(-ocean.sun,n,1./eta);
+  if (ray.y>=0.) { return; }
+  let b = beam();
+  let landing = q+d.xz-ray.xz/ray.y*(bed+d.y)+b.xz/b.y*bed;
+  let fresh = crestFoam(wave.w);
+  let foam = select(meanFoamCover(vec2f(fresh,wave.z*(1.-fresh))),0.,ocean.hideFoam>0.);
+  let flux = (1.-foam)*lit*l*(1.-fresnel(l,1./eta))*max(0.,wave.w)/n.y;
+  deposit(landing*(f32(bedRes)/period.y)-.5,flux,0u);
+}
+
 @compute @workgroup_size(8,8)
 fn trace(@builtin(global_invocation_id) id: vec3u) {
   // Trace additional rays to a finer receiver only when the bed is visible.
@@ -119,13 +163,7 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
     let xy = ((start+bend*bed)/bedWidth+.5)*f32(bedRes)-.5;
     let cell = vec2i(floor(xy));
     if (all(cell>=vec2i(0)) && all(cell<vec2i(i32(bedRes)-1))) {
-      let k = bedStart+u32(cell.y)*bedRes+u32(cell.x);
-      let w = fract(xy);
-      let mass = flux*1024.;
-      atomicAdd(&photons[k],u32(mass*(1.-w.x)*(1.-w.y)));
-      atomicAdd(&photons[k+1],u32(mass*w.x*(1.-w.y)));
-      atomicAdd(&photons[k+bedRes],u32(mass*(1.-w.x)*w.y));
-      atomicAdd(&photons[k+bedRes+1],u32(mass*w.x*w.y));
+      deposit(xy,flux,1u);
     }
     return;
   }
@@ -156,8 +194,8 @@ fn resolve(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(8,8)
 fn receiver(@builtin(global_invocation_id) id: vec3u) {
-  let count = atomicExchange(&photons[bedStart+id.y*bedRes+id.x],0u);
-  textureStore(caustics,id.xy,vec4f(f32(count)/4096.));
+  let count = atomicExchange(&photons[bedStart+(id.z*bedRes+id.y)*bedRes+id.x],0u);
+  textureStore(caustics,id.xy,id.z,vec4f(f32(count)/4096.));
 }
 
 @group(0) @binding(6) var fluxMap: texture_3d<f32>;
@@ -341,27 +379,68 @@ fn sandProfile(q: vec2f) -> vec2f {
   let slope = cos(phi)+.48*cos(2.*phi-.7);
   return vec2f(amp*wave,17.*amp*slope);
 }
-fn sandLight(p: vec3f, distance: f32) -> vec3f {
-  let detail = 1.-smoothstep(7.,25.,distance);
+// Invert the long-wave part of the same ray projection used in trace.
+// This shifts the small caustics with both swells and the sun, without
+// moving the repeating domain with the viewer.
+fn distantFlux(source: vec2f, b: vec3f, pixel: f32) -> f32 {
+  var q = source;
+  var slope = vec2f(0);
+  for (var i=0;i<2;i++) {
+    let d = textureSampleLevel(displacement,tiles,q/period.x+.5/f32(N),0,0).xyz
+          + textureSampleLevel(displacement,tiles,q/period.w+.5/f32(N),3,0).xyz;
+    slope = swell(q,1.).xy;
+    let n = normalize(vec3f(slope.x,1.,slope.y));
+    let ray = refract(-ocean.sun,n,1./eta);
+    q = source-d.xz+ray.xz/min(-.35,ray.y)*(bed+d.y)-b.xz/b.y*bed;
+  }
+  let lod = log2(pixel*f32(bedRes)/period.y);
+  let power = textureSampleLevel(causticMap,tiles,q/period.y,0,lod).x;
+  // Short-wave shadows were traced into the tile. Apply the two
+  // swell horizons at the estimated point of entry into the water.
+  let clearance = ocean.sun.y-length(ocean.sun.xz)*swellHorizon(q);
+  let lit = smoothstep(-.08,.08,clearance);
+  let incidence = dot(ocean.sun.xz,slope);
+  return power*lit*clamp(1.+incidence/max(.14,ocean.sun.y),0.,2.);
+}
+
+fn bedFlux(source: vec2f, b: vec3f, range: f32, pixel: f32) -> f32 {
+  let weight = smoothstep(8.,15.,range);
+  if (weight>=1.) { return distantFlux(source,b,pixel); }
+  let uv = (source-origin(true))/bedWidth+.5;
+  let lod = log2(pixel*f32(bedRes)/bedWidth);
+  let focused = textureSampleLevel(causticMap,tiles,uv,1,lod).x;
+  if (weight<=0.) { return focused; }
+  return mix(focused,distantFlux(source,b,pixel),weight);
+}
+
+// Attenuate fine sediment texture before its wavelength falls below
+// a pixel. Broad changes in sand reflectance remain visible from the air.
+fn sediment(p: vec2f, frequency: f32, pixel: f32) -> f32 {
+  return (noise(p*frequency)-.5)*(1.-smoothstep(.25,1.,pixel*frequency));
+}
+fn sandLight(p: vec3f, distance: f32, blur: f32) -> vec3f {
+  let view = p-ocean.eye;
+  let spread = 2.*ocean.tanFov*max(0.,dot(view,ocean.forward))/ocean.screen.y;
+  let projected = spread*sqrt(length(view)/max(.2,abs(view.y)));
+  let pixel = length(vec2f(projected,blur));
+  let detail = (1.-smoothstep(7.,25.,distance))*(1.-smoothstep(.035,.18,pixel));
   let profile = sandProfile(p.xz);
-  let grains = noise(190.*p.xz);
-  let patches = .58*noise(p.xz*.85)+.28*noise(p.xz*4.)+.14*noise(28.*p.xz);
-  let albedo = mix(vec3f(.36,.285,.18),vec3f(.91,.81,.63),patches)
-             * (1.+detail*(.29*(grains-.5)+.24*(noise(p.xz*56.)-.5)));
+  let q = vec2f(dot(p.xz,vec2f(.8,.6)),dot(p.xz,vec2f(-.6,.8)));
+  let patches = .5+.47*sediment(q,.032,pixel)+.33*sediment(p.xz,.17,pixel)
+    +.4*sediment(q,.85,pixel)+.28*sediment(p.xz,4.,pixel)+.14*sediment(p.xz,28.,pixel);
+  let albedo = mix(vec3f(.30,.226,.143),vec3f(.92,.82,.64),clamp(patches,0.,1.))
+             * (1.+detail*(.40*sediment(p.xz,92.,pixel)+.31*sediment(p.xz,39.,pixel)));
   let s = profile.y*detail;
   let normal = normalize(vec3f(-.8*s,1.,-.6*s));
   let diffuse = vec3f(.38,.53,.74)*exp(-kd*bed)*normal.y*(1.+6.*profile.x*detail);
   let b = beam();
-  let uv = (p.xz-origin(true)-b.xz/b.y*p.y)/bedWidth;
-  let edge = smoothstep(.29,.49,length(uv));
-  // Integrate the finite solar disk over the receiver footprint.
-  let dx = vec2f(.42/f32(bedRes),0);
-  let focused = .25*(textureSampleLevel(causticMap,linear,uv+.5+dx,0).r
-    +textureSampleLevel(causticMap,linear,uv+.5-dx,0).r
-    +textureSampleLevel(causticMap,linear,uv+.5+dx.yx,0).r
-    +textureSampleLevel(causticMap,linear,uv+.5-dx.yx,0).r);
-  let power = mix(focused,incident(p).x,edge)*max(0.,dot(normal,b))/b.y;
-  return albedo*(diffuse+power*sunColor()*exp(sigmaT*p.y/b.y))/PI;
+  // Vary the optical path with the height of the illuminated swell.
+  let entry = p.xz-b.xz/b.y*p.y;
+  let height = textureSampleLevel(displacement,tiles,entry/period.x+.5/f32(N),0,0).y
+             + textureSampleLevel(displacement,tiles,entry/period.w+.5/f32(N),3,0).y;
+  // The finite solar disk subtends about 7.5 cm at the sand bed.
+  let power = bedFlux(entry,b,length(view),max(.075,pixel))*max(0.,dot(normal,b))/b.y;
+  return albedo*(diffuse+power*sunColor()*exp(sigmaT*(p.y-height)/b.y))/PI;
 }
 fn bottom(o: vec3f, ray: vec3f) -> f32 {
   if (ocean.sand<=0. || ray.y>=-.001) { return 1e5; }
@@ -375,14 +454,21 @@ fn bottom(o: vec3f, ray: vec3f) -> f32 {
   }
   return t;
 }
-fn below(o: vec3f, ray: vec3f, distance: f32, source: vec3f, shafts: bool) -> vec3f {
+fn below(o: vec3f, ray: vec3f, distance: f32, source: vec3f, shafts: bool, blur: f32) -> vec3f {
   let floorT = bottom(o,ray);
   let t = min(floorT,distance);
   var light = source;
-  if (floorT<distance && floorT<100.) { light = sandLight(o+ray*t,t); }
+  if (floorT<distance && floorT<100.) { light = sandLight(o+ray*t,t,blur); }
   var c = light*exp(-sigmaT*t)+multiple(o,ray,t);
   if (shafts) { c += single(o,ray,t); }
   return c;
+}
+
+fn slopeVariance(footprint: f32) -> f32 {
+  // Each unresolved octave of a gravity-wave spectrum contributes
+  // comparable slope variance. Integrate in log wavelength space.
+  let octaves = clamp(log2(max(1.,footprint/(period.z/f32(N)))),0.,12.);
+  return .00019+.00092*octaves;
 }
 
 // Microfacet reflection of the solar disk. Transfer the variance of unresolved
@@ -393,10 +479,7 @@ fn glint(v: vec3f, n: vec3f, footprint: f32) -> vec3f {
   let nv = max(.001,dot(n,v));
   let nl = max(0.,dot(n,l));
   let nh = max(0.,dot(n,h));
-  // Each unresolved octave of a gravity-wave spectrum contributes
-  // comparable slope variance. Integrate in log wavelength space.
-  let octaves = clamp(log2(max(1.,footprint/(period.z/f32(N)))),0.,12.);
-  let a2 = .00019+.00092*octaves;
+  let a2 = slopeVariance(footprint);
   // Beckmann slopes for the glitter core, with a smaller GGX tail for
   // rough facets. Keep the combined microfacet distribution normalized.
   let nh2 = clamp(nh*nh,1e-4,1.);
@@ -503,7 +586,7 @@ fn foamCover(p: vec2f, density: vec2f, footprint: f32) -> f32 {
       for (var i=0;i<4;i++) { p = o.xz-shift(p,.005).xz; }
       water = o.y < shift(p,.005).y;
     }
-    if (water) { return vec4f(below(o,ray,1e5,vec3f(0),true),1); }
+    if (water) { return vec4f(below(o,ray,1e5,vec3f(0),true,0.),1); }
     return vec4f(sky(ray,1.),1);
   }
 
@@ -546,15 +629,21 @@ fn foamCover(p: vec2f, density: vec2f, footprint: f32) -> f32 {
   let albedo = mix(vec3f(.10,.16,.18),vec3f(.29,.32,.33),sqrt(density.x));
   if (h.w<0.) {
     let F = fresnel(cosI,eta);
-    var light = below(pos,reflected,1e5,vec3f(0),false);
+    var light = below(pos,reflected,1e5,vec3f(0),false,0.);
     if (F<1.) { light = mix(sky(refract(ray,n,eta),sunlight)*eta*eta,light,F); }
     light = mix(light,illumination*(1.-albedo)*eta*eta,foam);
-    return vec4f(below(eye,ray,t,light,true),1);
+    return vec4f(below(eye,ray,t,light,true,0.),1);
   }
 
   let F = fresnel(cosI,1./eta);
   let through = refract(ray,n,1./eta);
-  var body = below(pos,through,1e5,vec3f(0),false)/(eta*eta);
+  // Unresolved surface slopes spread the refracted ray across the
+  // bottom. Linearize Snell's law around this facet and project that
+  // cone through the water column. A submerged observer bypasses it.
+  let variance = slopeVariance(footprint);
+  let sensitivity = 1.-cosI/sqrt(eta*eta-1.+cosI*cosI);
+  let blur = 1.28*sqrt(variance)*sensitivity*max(0.,bed+pos.y)/max(.2,-through.y);
+  var body = below(pos,through,1e5,vec3f(0),false,blur)/(eta*eta);
   // Water seen through the surface receives a directional component too.
   // Integrate the direct beam over a homogeneous column, accounting for
   // extinction along both its incoming path and the submerged view ray.
